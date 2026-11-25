@@ -73,6 +73,9 @@ I/O, and the JIT (mmap, dlsym).
   other symbols.
 - Inline assembly with GCC-style constraints (its own AT&T assembler for
   the common instructions), asm goto, and real atomics.
+- Bit counts (`av_ctz`, `av_clz`, `av_popcount`) and byte swaps
+  (`av_bswap`) as instructions; `av_undef` marks a variable dead where a
+  C local's declaration is reached again, so loops do not carry it.
 - An x86-64 encoder, a linear-scan register allocator, and a linker for
   executables: static, or dynamic with an interpreter, GOT, PLT and
   DT_NEEDED. It links objects made by gcc and pulls members from `.a`

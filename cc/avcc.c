@@ -3269,8 +3269,9 @@ static void switchstmt(cp_node *s)
     for (int i = 0; i < cs.n; i++) {
         cp_node *c = cs.c[i];
         int64_t lo = constof(c->a), hi = c->b ? constof(c->b) : lo;
-        if (hi - lo > 100000) {
-            // a huge range: compare
+        if (hi - lo >= 64) {
+            // a wide range: one compare (a case for each value would make
+            // phis with an input for each)
             av_val d = av_sub(F, v, av_int(F, m.t, lo));
             av_label next = av_newlabel(F);
             av_br(F, av_ule(F, d, av_int(F, m.t, hi - lo)), lbl(c), next);
@@ -3285,7 +3286,7 @@ static void switchstmt(cp_node *s)
     for (int i = 0; i < cs.n; i++) {
         cp_node *c = cs.c[i];
         int64_t lo = constof(c->a), hi = c->b ? constof(c->b) : lo;
-        if (hi - lo > 100000) continue;
+        if (hi - lo >= 64) continue;
         for (int64_t x = lo; x <= hi; x++) {
             vals[k] = x;
             ls[k++] = lbl(c);
