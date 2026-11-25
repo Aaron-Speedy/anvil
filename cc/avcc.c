@@ -2694,6 +2694,10 @@ static void initval(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, c
         c->fn(c, t, off, boff, bw, v);
         return;
     }
+    if (v->kind == CP_E_INITLIST && isarr(t) && v->list && !v->list->next && v->list->a
+            && v->list->a->kind != CP_E_INITLIST && isstrlit(v->list->a) && isint(t->base)) {
+        v = v->list->a;   // char s[] = {"..."}: the braces are optional
+    }
     if (v->kind == CP_E_INITLIST) {
         if (isagg(t)) initagg(c, t, off, v->list, 1);
         else if (v->list) initval(c, t, off, boff, bw, v->list->a);
