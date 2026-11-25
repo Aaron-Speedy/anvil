@@ -1531,6 +1531,7 @@ static av_val update(cp_node *e, cp_node *lhs, int op, cp_node *rhs, int post)
         old = keep;
     }
     lvstore(lv, nv, e);
+    if (lv.k == LV_BIT && !post) nv = lvload(lv, e);   // the value as the field holds it
     return post ? old : nv;
 }
 

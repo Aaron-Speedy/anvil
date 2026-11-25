@@ -1,13 +1,2 @@
 build_avcc=ok
-ctime_avcc=620
-build_gcc0=ok
-ctime_gcc0=6707
-build_gcc2=ok
-ctime_gcc2=55965
-build_clang2=ok
-ctime_clang2=33131
-tests=1/1
-agree=yes
-rtime_avcc=908
-rtime_gcc2=251
-rtime_clang2=294
+ctime_avcc=1244
