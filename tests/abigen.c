@@ -28,12 +28,14 @@ static unsigned rnd(unsigned n)
 }
 
 enum { SC, ST, UN, AR };
-enum { SCHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, FLOAT, DOUBLE, PTR, NSC };
+enum { SCHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, FLOAT, DOUBLE, PTR, LDOUBLE, NSC };
 static char const *cname[] = {
     "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned",
-    "long", "float", "double", "void *",
+    "long", "float", "double", "void *", "long double",
 };
-static av_type avsc[] = {AV_I8, AV_U8, AV_I16, AV_U16, AV_I32, AV_I32, AV_I64, AV_F32, AV_F64, AV_PTR};
+static av_type avsc[] = {AV_I8, AV_U8, AV_I16, AV_U16, AV_I32, AV_I32, AV_I64, AV_F32, AV_F64,
+                         AV_PTR, AV_F80};
+static int isfp(int sc) { return sc == FLOAT || sc == DOUBLE || sc == LDOUBLE; }
 
 typedef struct T T;
 struct T {
@@ -57,6 +59,7 @@ static T *gentype(int depth, int allowagg)
 {
     if (!allowagg || depth > 2 || rnd(3) == 0) {
         int sc = (int)rnd(NSC);
+        if (sc == LDOUBLE && rnd(2)) sc = DOUBLE;   // less often
         return scalar(sc);
     }
     T *t = &types[ntypes++];
@@ -173,6 +176,7 @@ static void cconst(FILE *o, int sc, unsigned seed)
     constant(sc, seed, &iv, &dv);
     if (sc == FLOAT) fprintf(o, "(float)%.17g", dv);
     else if (sc == DOUBLE) fprintf(o, "(double)%.17g", dv);
+    else if (sc == LDOUBLE) fprintf(o, "(long double)%.17g", dv);
     else if (sc == PTR) fprintf(o, "(void *)%lldL", iv);
     else if (sc == LONG) fprintf(o, "%lldLL", iv);
     else if (sc == UINT) fprintf(o, "%lluU", (unsigned long long)iv);
@@ -193,9 +197,9 @@ static void gensig(void)
     if (variadic && nparams < nfixed) nparams = nfixed;
     for (int i = 0; i < nparams; i++) {
         if (i >= nfixed) {
-            static const int va[] = {INT, LONG, DOUBLE, PTR};
-            int k = (int)rnd(6);
-            if (k < 4) params[i] = scalar(va[k]);
+            static const int va[] = {INT, LONG, DOUBLE, PTR, LDOUBLE};
+            int k = (int)rnd(7);
+            if (k < 5) params[i] = scalar(va[k]);
             else {
                 // a record (scalars would be promoted)
                 T *t;
@@ -252,8 +256,8 @@ static void writec(FILE *o)
         int n = leaves_of(m, params[i]);
         for (int k = 0; k < n; k++) {
             Leaf *l = &leaves[k];
-            fprintf(o, "    rec_%c((%s)p%d%s);\n", l->sc >= FLOAT && l->sc <= DOUBLE ? 'd' : 'i',
-                    l->sc >= FLOAT && l->sc <= DOUBLE ? "double" : "long long", i, l->path);
+            fprintf(o, "    rec_%c((%s)p%d%s);\n", isfp(l->sc) ? 'd' : 'i',
+                    isfp(l->sc) ? "double" : "long long", i, l->path);
         }
     }
     if (variadic) fprintf(o, "    va_end(ap);\n");
@@ -295,7 +299,7 @@ static void writec(FILE *o)
         int n = leaves_of(m, ret);
         for (int k = 0; k < n; k++) {
             Leaf *l = &leaves[k];
-            int f = l->sc >= FLOAT && l->sc <= DOUBLE;
+            int f = isfp(l->sc);
             fprintf(o, "    rec_%c((%s)r%s);\n", f ? 'd' : 'i', f ? "double" : "long long", l->path);
         }
     }
@@ -309,9 +313,9 @@ static void writec(FILE *o)
 
 static void rec(av_fn *f, int sc, av_val v)
 {
-    int isf = sc == FLOAT || sc == DOUBLE;
+    int isf = isfp(sc);
     av_val x;
-    if (isf) x = sc == FLOAT ? av_cast(f, AV_F64, v) : v;
+    if (isf) x = sc != DOUBLE ? av_cast(f, AV_F64, v) : v;
     else if (sc == UINT) x = av_ucast(f, AV_I64, v);
     else if (sc == PTR) x = av_bitcast(f, AV_I64, v);
     else x = av_cast(f, AV_I64, v);
@@ -323,7 +327,7 @@ static av_val leafconst(av_fn *f, int sc, unsigned seed)
     long long iv = 0;
     double dv = 0;
     constant(sc, seed, &iv, &dv);
-    if (sc == FLOAT || sc == DOUBLE) return av_float(f, avsc[sc], dv);
+    if (isfp(sc)) return av_float(f, avsc[sc], dv);
     if (sc == PTR) return av_bitcast(f, AV_PTR, av_int(f, AV_I64, iv));
     return av_int(f, avsc[sc], iv);
 }

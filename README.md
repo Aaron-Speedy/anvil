@@ -61,8 +61,9 @@ I/O, and the JIT (mmap, dlsym).
 
 ## What it does
 
-- Types i8 to i64, f32, f64, pointers, and structs, unions and arrays with
-  C layout, passed and returned by value as C does.
+- Types i8 to i64, f32, f64, the x87 80-bit float (C's long double),
+  pointers, and structs, unions and arrays with C layout, passed and
+  returned by value as C does.
 - Calls of every shape: direct, indirect, variadic both ways, many
   arguments, mixed integer and float aggregates.
 - Globals, constants, strings, thread-locals, and data that points at
@@ -107,8 +108,8 @@ into memory with `-run`:
 It builds and passes the tests of zlib, Lua 5.4 (its full test suite) and
 SQLite (the shell, with results matching a gcc build), runs the
 c-testsuite and tcc's tests, and agrees with gcc on csmith programs. It
-does not support long double, `_Complex`, `__int128`, vector types or
-inline assembly; it reports them instead of guessing.
+does not support `_Complex`, `__int128`, vector types or inline assembly;
+it reports them instead of guessing.
 Atomic builtins work but are not atomic.
 
 ## Limits

@@ -24,9 +24,9 @@
 // thread-local variables, and glibc's asm("name") symbol renames.
 // Executables are linked against libc and libm.
 //
-// Not supported, and reported as errors: long double, _Complex,
-// __int128, _BitInt wider than 64, vector types, inline assembly,
-// __builtin_frame_address. Atomic builtins and
+// long double is the x87 80-bit type. Not supported, and reported as
+// errors: _Complex, __int128, _BitInt wider than 64, vector types, inline
+// assembly, __builtin_frame_address. Atomic builtins and
 // _Atomic compile to ordinary loads and stores (fine single-threaded,
 // not atomic). Bit-field types promote as cparse types them, which for
 // fields wider than int differs from gcc.
@@ -194,6 +194,7 @@ static av_type sty(cp_type *t, cp_node *where)
         case CP_BT_LONG: case CP_BT_ULONG: case CP_BT_LLONG: case CP_BT_ULLONG: return AV_I64;
         case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
         case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
+        case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return AV_F80;
         case CP_BT_NULLPTR: return AV_PTR;
         }
         break;
@@ -374,7 +375,7 @@ static av_dtype dtype(cp_type *t)
     av_str nm = {name.data, name.len};
     switch (t->kind) {
     case CP_T_BUILTIN: case CP_T_ENUM: case CP_T_BITINT:
-        if (t->kind == CP_T_BUILTIN && (t->basic == CP_BT_LDOUBLE || (t->flags & CP_TF_COMPLEX)
+        if (t->kind == CP_T_BUILTIN && ((t->flags & CP_TF_COMPLEX)
                                        || t->basic == CP_BT_INT128 || t->basic == CP_BT_UINT128)) break;
         d = av_dt_scalar(M, nm, sty(t, 0));
         break;
@@ -417,7 +418,7 @@ static void dtvalue(av_val v, cp_type *t)
 
 // ---------------------------------------------------------------- values
 
-static int aflt(av_type t) { return t == AV_F32 || t == AV_F64; }
+static int aflt(av_type t) { return t == AV_F32 || t == AV_F64 || t == AV_F80; }
 
 static av_val I64(int64_t v) { return av_int(F, AV_I64, v); }
 static av_val I32(int64_t v) { return av_int(F, AV_I32, v); }
@@ -460,6 +461,7 @@ static MT promote(MT a)
 
 static MT common(MT a, MT b)
 {
+    if (a.t == AV_F80 || b.t == AV_F80) return (MT){AV_F80, 0};
     if (a.t == AV_F64 || b.t == AV_F64) return (MT){AV_F64, 0};
     if (a.t == AV_F32 || b.t == AV_F32) return (MT){AV_F32, 0};
     a = promote(a);
@@ -1280,7 +1282,7 @@ static av_val builtin(cp_node *e, int *done)
             || namedis(c, "__builtin_signbitf") || namedis(c, "__builtin_fabs")
             || namedis(c, "__builtin_fabsf")) {
         av_val x = rval(a0);
-        x = sty(a0->ty, e) == AV_F32 ? av_cast(F, AV_F64, x) : x;
+        x = sty(a0->ty, e) != AV_F64 ? av_cast(F, AV_F64, x) : x;
         av_val bits = av_bitcast(F, AV_I64, x);
         av_val mag = av_and(F, bits, I64(INT64_MAX));
         av_val inf = I64(0x7ff0000000000000);
@@ -1391,20 +1393,125 @@ static av_val condexpr(cp_node *e)
     return r;
 }
 
-static av_val floatlit(cp_node *e)
+// a long double as its 80 bits (the host is x86-64 too)
+static void ldbits(long double v, uint64_t *mant, uint16_t *se)
+{
+    unsigned char b[16] = {0};
+    memcpy(b, &v, 10);
+    memcpy(mant, b, 8);
+    memcpy(se, b + 8, 2);
+}
+
+static long double ldlit(cp_node *e)
 {
     char buf[128];
     size_t n = (size_t)e->text.len < sizeof(buf) - 1 ? (size_t)e->text.len : sizeof(buf) - 1;
     memcpy(buf, e->text.data, n);
     buf[n] = 0;
-    return av_float(F, vty(e->ty, e), strtod(buf, 0));
+    return strtold(buf, 0);
+}
+
+// cparse folds floating constants in double; where long double is
+// involved, fold again here in long double
+static int isldt(cp_type *t)
+{
+    t = ST(t);
+    return t && t->kind == CP_T_BUILTIN && (t->basic == CP_BT_LDOUBLE || t->basic == CP_BT_FLOAT64X);
+}
+
+static int involvesld(cp_node *e)
+{
+    if (!e || e->kind == CP_E_SIZEOF || e->kind == CP_E_ALIGNOF) return 0;
+    if (isldt(e->ty)) return 1;
+    return involvesld(e->a) || involvesld(e->b) || involvesld(e->c);
+}
+
+static int ldeval(cp_node *e, long double *v)
+{
+    long double x, y;
+    cp_type *t = ST(e->ty);
+    switch (e->kind) {
+    case CP_E_FLOAT: *v = ldlit(e); return 1;
+    case CP_E_UNARY:
+        if (e->op == CP_K_EXTENSION || e->op == CP_PLUS) return ldeval(e->a, v);
+        if (e->op == CP_MINUS && ldeval(e->a, &x)) { *v = -x; return 1; }
+        break;
+    case CP_E_BINARY:
+        if (!ldeval(e->a, &x) || !ldeval(e->b, &y)) break;
+        switch (e->op) {
+        case CP_PLUS:  *v = x + y; return 1;
+        case CP_MINUS: *v = x - y; return 1;
+        case CP_STAR:  *v = x * y; return 1;
+        case CP_SLASH: *v = x / y; return 1;
+        }
+        break;
+    case CP_E_CAST:
+        if (!ldeval(e->a, &x)) break;
+        if (isldt(t)) *v = x;
+        else if (sty(t, e) == AV_F64) *v = (double)x;
+        else if (sty(t, e) == AV_F32) *v = (float)x;
+        else if (isint(t)) *v = isuns(t) ? (long double)(uint64_t)x : (long double)(int64_t)x;
+        else break;
+        return 1;
+    }
+    if (e->isconst == 1 && isint(t)) {
+        *v = isuns(t) ? (long double)(uint64_t)e->cval : (long double)e->cval;
+        return 1;
+    }
+    if (e->isconst == 2) {
+        *v = e->fval;
+        return 1;
+    }
+    return 0;
+}
+
+// the value of a constant involving long double, in e's own type
+static int ldconst(cp_node *e, av_val *r)
+{
+    long double v;
+    cp_type *t = ST(e->ty);
+    if (!involvesld(e) || !ldeval(e, &v)) return 0;
+    av_type at = vty(t, e);
+    if (at == AV_F80) {
+        uint64_t m;
+        uint16_t se;
+        ldbits(v, &m, &se);
+        *r = av_float80(F, m, se);
+    } else if (aflt(at)) {
+        *r = av_float(F, at, (double)v);
+    } else if (isint(t)) {
+        *r = av_int(F, at, isuns(t) ? (int64_t)(uint64_t)v : (int64_t)v);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static av_val floatlit(cp_node *e)
+{
+    av_type t = vty(e->ty, e);
+    long double v = e->kind == CP_E_FLOAT ? ldlit(e) : (long double)e->fval;
+    if (t == AV_F80) {
+        uint64_t m;
+        uint16_t se;
+        ldbits(v, &m, &se);
+        return av_float80(F, m, se);
+    }
+    return av_float(F, t, (double)v);
 }
 
 static av_val rval(cp_node *e)
 {
     cp_type *t = ST(e->ty);
+    if (e->isconst) {
+        av_val r;
+        if (ldconst(e, &r)) return r;
+    }
     if (e->isconst == 1 && t && (isint(t) || isptr(t))) return av_int(F, vty(t, e), e->cval);
-    if (e->isconst == 2 && t && isflt(t)) return av_float(F, vty(t, e), e->fval);
+    if (e->isconst == 2 && t && isflt(t)) {
+        if (vty(t, e) == AV_F80) return floatlit(e);
+        return av_float(F, vty(t, e), e->fval);
+    }
     switch (e->kind) {
     case CP_E_IDENT: {
         cp_sym *s = e->ref ? e->ref->sym : 0;
@@ -1860,8 +1967,28 @@ static void sfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
     }
     av_type at = sty(t, v);
     uint64_t bits;
+    long double ldv;
+    if (involvesld(v) && ldeval(v, &ldv)) {
+        if (at == AV_F80) {
+            memcpy(c->b + off, &ldv, 10);
+            return;
+        }
+        if (at == AV_F64) { double d = (double)ldv; memcpy(&bits, &d, 8); }
+        else if (at == AV_F32) { float f = (float)ldv; uint32_t u; memcpy(&u, &f, 4); bits = u; }
+        else if (isbool(t)) bits = ldv != 0;
+        else bits = isuns(t) ? (uint64_t)ldv : (uint64_t)(int64_t)ldv;
+        if (bw > 0) goto bitfield;
+        putbytes(c, off, bits, t->size);
+        return;
+    }
     if (v->isconst == 2 || (v->isconst == 1 && aflt(at))) {
         double d = v->isconst == 2 ? v->fval : isuns(v->ty) ? (double)(uint64_t)v->cval : (double)v->cval;
+        if (at == AV_F80) {
+            long double ld = (long double)d;
+            if (v->isconst == 1) ld = isuns(v->ty) ? (long double)(uint64_t)v->cval : (long double)v->cval;
+            memcpy(c->b + off, &ld, 10);
+            return;
+        }
         if (at == AV_F32) { float f = (float)d; uint32_t u; memcpy(&u, &f, 4); bits = u; }
         else if (at == AV_F64) memcpy(&bits, &d, 8);
         else if (isbool(t)) bits = d != 0;
@@ -1890,6 +2017,7 @@ static void sfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
         if (isbool(t)) bits = bits != 0;
     }
     if (bw > 0) {
+bitfield:
         for (int i = 0; i < bw; i++) {
             int64_t bit = boff + i;
             uint8_t *p = &c->b[bit / 8];
