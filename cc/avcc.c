@@ -831,6 +831,18 @@ static int symattrflags(cp_sym *s, int fl)
 static int isatomicq(cp_type *t);
 static av_val upaddr(cp_sym *v);
 static cp_sym *ownerof(cp_sym *v);
+typedef struct Block Block;
+struct Block {
+    cp_node *lit;         // the CP_E_BLOCK
+    cp_sym  *owner;       // the function it appears in
+    char const *name;     // its invoke function
+    cp_sym **vars; int64_t *offs; int *byref; int nvars;
+    int64_t size;
+};
+static Block *curblock;
+static av_val blocklit(cp_node *e);
+static Map blockcap;
+static av_val blockself;
 static av_val nestaddr(cp_sym *fn);
 static av_val envof(cp_sym *fn);
 static void envexit(void);
@@ -953,6 +965,12 @@ static LV lval(cp_node *e)
             error(e, "undeclared identifier '%.*s'", (int)e->text.len, e->text.data);
             lv.k = LV_VAR;
             lv.p = av_var(F, vty(e->ty, e));
+            return lv;
+        }
+        if (curblock && mapget(&blockcap, s)) {   // captured by the block being compiled
+            int i = (int)(intptr_t)mapget(&blockcap, s) - 1;
+            av_val at = av_add(F, blockself, I64(curblock->offs[i]));
+            lv.p = curblock->byref[i] ? av_load(F, AV_PTR, at) : at;
             return lv;
         }
         if (s->func && s->kind == CP_SYM_FUNC) {   // a nested function
@@ -1612,7 +1630,11 @@ static av_val call(cp_node *e)
     cp_node *c = e->a;
     cp_type *ct = ST(c->ty);
     cp_type *ft = isptr(ct) ? ptarget(ct) : ct;
-    av_val callee;
+    av_val callee, blk = AV_NONE;
+    if (ST(ct) && ST(ct)->kind == CP_T_BLOCKPTR) {   // a block: invoke(block, args)
+        ft = ST(ST(ct)->base);
+        blk = rval(c);
+    }
     cp_sym *cs = c->kind == CP_E_IDENT && c->ref ? c->ref->sym : 0;
     av_val chain = AV_NONE;
     if (cs && cs->kind == CP_SYM_FUNC && cs->func) {   // a nested function: pass the chain
@@ -1621,12 +1643,17 @@ static av_val call(cp_node *e)
     } else if (cs && cs->kind == CP_SYM_FUNC) callee = av_sym(F, avs(linkname(cs)));
     else if (c->kind == CP_E_IDENT && !c->ref) {
         callee = av_sym(F, avs(xstrdup(c->text.data, (size_t)c->text.len)));   // implicit
-    } else callee = rval(c);
+    } else if (blk.id) callee = av_load(F, AV_PTR, av_add(F, blk, I64(16)));
+    else callee = rval(c);
     int n = 0;
     for (cp_node *a = e->list; a; a = a->next) n++;
-    av_val *args = xalloc(sizeof(av_val) * (size_t)(n + 1));
+    av_val *args = xalloc(sizeof(av_val) * (size_t)(n + 2));
     int proto = ft && ft->kind == CP_T_FUNC && !(ft->flags & CP_TF_NOPROTO);
     int i = 0;
+    if (blk.id) {   // the block goes first
+        args[0] = blk;
+        args++;
+    }
     for (cp_node *a = e->list; a; a = a->next, i++) {
         cp_type *at = ST(a->ty);
         cp_type *pt0 = proto && i < ft->nargs ? ST(ft->args[i]) : 0;
@@ -1644,6 +1671,10 @@ static av_val call(cp_node *e)
     }
     cp_type *rt = ft && ft->kind == CP_T_FUNC ? ST(ft->base) : 0;
     av_type art = isvoid(rt) ? AV_VOID : isrec(rt) ? rect(rt, e) : sty(rt, e);
+    if (blk.id) {
+        args--;
+        n++;
+    }
     r = chain.id ? av_callc(F, callee, chain, art, n, args) : av_call(F, callee, art, n, args);
     free(args);
     if (isrec(rt)) return av_addrof(F, r);
@@ -2462,6 +2493,7 @@ static av_val rval(cp_node *e)
         if (e->ref) return rval(e->ref->a);
         break;
     case CP_E_STMTEXPR: return stmtexpr(e);
+    case CP_E_BLOCK: return blocklit(e);
     case CP_E_LABELADDR: {
         cp_node *l = e->ref;
         void *ix = mapget(&addrlabels, l);
@@ -3143,7 +3175,7 @@ static void localdecl(cp_node *d)
             l->v = av_add(F, envp, I64((intptr_t)mapget(&curenv->off, s) - 1));
             mapput(&curenv->live, s, (void *)1);
         } else if (!isagg(t) && !iscplx(t) && !isbig(t) && !(s->flags & CP_YF_ADDRTAKEN) && !returns_twice
-                   && !symattr(s, "cleanup")
+                   && !symattr(s, "cleanup") && !symattr(s, "__block")
                    && !isvolatile(m->ty)) {
             evalvla(m->type);
             l->v = av_var(F, sty(t, m));
@@ -3612,6 +3644,185 @@ static int32_t prescan(void *ctx, cp_node *n, cp_node *parent)
     return 1;
 }
 
+
+// ---------------------------------------------------------------- Clang blocks
+//
+// A block literal is a stack object: isa, flags, reserved, invoke, the
+// descriptor (reserved, size), then the captured variables, copied (or,
+// for __block variables, their addresses). The invoke function takes
+// the block first. A minimal runtime (weak, so a real one wins) supplies
+// _NSConcreteStackBlock and friends, _Block_copy and _Block_release.
+
+static Block *blocksq;       // met in the current function, compiled after it
+static int nblocks, cblocks, useblocks;
+static Map blockinner;       // symbols declared inside the block being scanned
+
+static int32_t blkdecls(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)ctx;
+    (void)parent;
+    if ((n->kind == CP_D_DECLARATOR || n->kind == CP_D_FUNC) && n->sym) mapput(&blockinner, n->sym, (void *)1);
+    return 1;
+}
+
+static int32_t blkcaps(void *ctx, cp_node *n, cp_node *parent)
+{
+    Block *b = ctx;
+    (void)parent;
+    if (n->kind != CP_E_IDENT || !n->ref || !n->ref->sym) return 1;
+    cp_sym *v = n->ref->sym;
+    if ((v->kind != CP_SYM_VAR && v->kind != CP_SYM_PARAM) || mapget(&blockinner, v) || !ownerof(v)) return 1;
+    if (mapget(&gnames, v)) return 1;   // static locals are global
+    for (int i = 0; i < b->nvars; i++) if (b->vars[i] == v) return 1;
+    b->vars = realloc(b->vars, sizeof(*b->vars) * (size_t)(b->nvars + 1));
+    b->offs = realloc(b->offs, sizeof(*b->offs) * (size_t)(b->nvars + 1));
+    b->byref = realloc(b->byref, sizeof(*b->byref) * (size_t)(b->nvars + 1));
+    int byref = symattr(v, "__block") != 0;
+    cp_type *t = ST(v->ty);
+    int64_t sz = byref ? 8 : t && t->size > 0 ? t->size : 8, al = byref ? 8 : t && t->align > 0 ? t->align : 8;
+    b->size = (b->size + al - 1) & -al;
+    b->vars[b->nvars] = v;
+    b->offs[b->nvars] = b->size;
+    b->byref[b->nvars++] = byref;
+    b->size += sz;
+    return 1;
+}
+
+// a block literal: its object on the stack
+static av_val blocklit(cp_node *e)
+{
+    if (nblocks == cblocks) blocksq = realloc(blocksq, sizeof(*blocksq) * (size_t)(cblocks = cblocks*2 + 8));
+    Block *b = &blocksq[nblocks++];
+    memset(b, 0, sizeof(*b));
+    b->lit = e;
+    b->owner = curfnsym;
+    b->name = fmt("%.*s.block.%d", curfnsym ? (int)curfnsym->name.len : 0,
+                  curfnsym ? curfnsym->name.data : "", nanon++);
+    b->size = 32;
+    mapclear(&blockinner);
+    cp_type *syn = e->type;
+    for (cp_node *p = syn ? syn->params : 0; p; p = p->next) {
+        for (cp_node *m = p->kind == CP_D_DECL ? p->list : 0; m; m = m->next) {
+            if (m->sym) mapput(&blockinner, m->sym, (void *)1);
+        }
+    }
+    cp_walk(e->a, blkdecls, 0);
+    cp_walk(e->a, blkcaps, b);
+    b->size = (b->size + 7) & -8;
+    useblocks = 1;
+    av_val p = av_local(F, av_opaque(M, b->size, 8));
+    av_store(F, p, av_sym(F, AV_S("_NSConcreteStackBlock")));
+    av_store(F, av_add(F, p, I64(8)), I32(0));
+    av_store(F, av_add(F, p, I64(12)), I32(0));
+    av_store(F, av_add(F, p, I64(16)), av_sym(F, avs(b->name)));
+    av_data *d = av_global(M, avs(fmt("%s.desc", b->name)), AV_STATIC | AV_RDONLY);
+    av_dint(d, AV_I64, 0);
+    av_dint(d, AV_I64, b->size);
+    av_store(F, av_add(F, p, I64(24)), av_sym(F, avs(fmt("%s.desc", b->name))));
+    for (int i = 0; i < b->nvars; i++) {
+        cp_sym *v = b->vars[i];
+        cp_node id = {0};
+        id.kind = CP_E_IDENT;
+        id.ty = v->ty;
+        id.sym = v;
+        id.text = v->name;
+        av_val at = av_add(F, p, I64(b->offs[i]));
+        if (b->byref[i]) {
+            av_store(F, at, addr(&id));
+        } else if (isrec(v->ty)) {
+            av_copy(F, at, rval(&id), rect(v->ty, e));
+        } else {
+            av_store(F, at, rval(&id));
+        }
+    }
+    return p;
+}
+
+// the type a block returns: written, or that of its first return
+static int32_t blkret(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)parent;
+    if (n->kind == CP_E_BLOCK) return 0;
+    if (n->kind == CP_S_RETURN && n->a && !*(cp_type **)ctx) *(cp_type **)ctx = n->a->ty;
+    return 1;
+}
+
+static void blockfn(Block *b)
+{
+    cp_node *e = b->lit;
+    cp_type *ft = ST(ST(e->ty)->base);
+    fnret = ST(ft->base);
+    if (isvoid(fnret)) {   // an unwritten return type: from the returns
+        cp_type *rt = 0;
+        cp_walk(e->a, blkret, &rt);
+        if (rt) fnret = ST(rt);
+    }
+    av_type rt = isvoid(fnret) ? AV_VOID : isrec(fnret) ? rect(fnret, e) : sty(fnret, e);
+    F = av_func(M, avs(b->name), rt);
+    av_symflags(M, avs(b->name), AV_STATIC);
+    mapclear(&locals);
+    mapclear(&labels);
+    mapclear(&vlasz);
+    returns_twice = 0;
+    nvlasp = brkh = conth = 0;
+    ncln = bdepth = brkc = contc = 0;
+    curenv = 0;
+    chainv = AV_NONE;
+    gotovar = AV_NONE;
+    blockself = av_param(F, AV_PTR);
+    for (cp_node *p = e->type ? e->type->params : 0; p; p = p->next) {
+        for (cp_node *m = p->kind == CP_D_DECL ? p->list : 0; m; m = m->next) {
+            if (m->kind != CP_D_DECLARATOR || isvoid(m->ty) || !m->sym) continue;
+            cp_type *t = ST(m->ty);
+            av_val v = av_param(F, isrec(t) ? rect(t, m) : sty(t, m));
+            Local *l = xalloc(sizeof(*l));
+            if (isrec(t)) {
+                l->mem = 1;
+                l->v = av_addrof(F, v);
+            } else {
+                l->mem = 1;
+                l->v = av_local(F, av_typeof(F, v));
+                av_store(F, l->v, v);
+            }
+            mapput(&locals, m->sym, l);
+        }
+    }
+    curblock = b;
+    mapclear(&blockcap);
+    for (int i = 0; i < b->nvars; i++) mapput(&blockcap, b->vars[i], (void *)(intptr_t)(i + 1));
+    stmt(e->a);
+    if (isvoid(fnret)) av_ret(F, AV_NONE);
+    else if (isrec(fnret)) av_ret(F, av_load(F, rt, av_local(F, rt)));
+    else av_ret(F, zero(rt));
+    curblock = 0;
+    F = 0;
+}
+
+// _NSConcrete*Block, _Block_copy and _Block_release, weak
+static void emitblockrt(void)
+{
+    static char const *isas[] = {"_NSConcreteStackBlock", "_NSConcreteGlobalBlock", "_NSConcreteMallocBlock"};
+    for (int i = 0; i < 3; i++) {
+        av_data *d = av_global(M, avs(isas[i]), AV_WEAK);
+        av_dzero(d, 32);
+    }
+    av_fn *f = av_func(M, AV_S("_Block_copy"), AV_PTR);
+    av_symflags(M, AV_S("_Block_copy"), AV_WEAK);
+    av_val b = av_param(f, AV_PTR);
+    av_val size = av_load(f, AV_I64, av_add(f, av_load(f, AV_PTR, av_add(f, b, av_int(f, AV_I64, 24))), av_int(f, AV_I64, 8)));
+    av_val n = av_call(f, av_sym(f, AV_S("malloc")), AV_PTR, 1, &size);
+    av_val args[3] = {n, b, size};
+    av_call(f, av_sym(f, AV_S("memcpy")), AV_PTR, 3, args);
+    av_store(f, n, av_sym(f, AV_S("_NSConcreteMallocBlock")));
+    av_ret(f, n);
+    f = av_func(M, AV_S("_Block_release"), AV_VOID);
+    av_symflags(M, AV_S("_Block_release"), AV_WEAK);
+    b = av_param(f, AV_PTR);
+    av_if(f, av_eq(f, av_load(f, AV_PTR, b), av_sym(f, AV_S("_NSConcreteMallocBlock"))));
+        av_call(f, av_sym(f, AV_S("free")), AV_VOID, 1, &b);
+    av_end(f);
+    av_ret(f, AV_NONE);
+}
 // ---------------------------------------------------------------- nested functions
 
 static cp_sym *scanfn;
@@ -3852,6 +4063,7 @@ static void funcdef(cp_node *d)
     curenv = env->size ? env : 0;
     if (curenv) mapput(&envs, s, env);
     nnest = 0;
+    nblocks = 0;
     mapclear(&locals);
     mapclear(&labels);
     mapclear(&vlasz);
@@ -3966,7 +4178,12 @@ static void funcdef(cp_node *d)
         free(ls);
     }
     F = 0;
-    // then the nested functions met in the body
+    // then the blocks and the nested functions met in the body
+    int nb = nblocks;
+    Block *bq = xalloc(sizeof(*bq) * (size_t)(nb + 1));
+    memcpy(bq, blocksq, sizeof(*bq) * (size_t)nb);
+    for (int i = 0; i < nb; i++) blockfn(&bq[i]);
+    free(bq);
     int nq = nnest;
     cp_node **q = xalloc(sizeof(*q) * (size_t)(nq + 1));
     memcpy(q, nestq, sizeof(*q) * (size_t)nq);
@@ -4443,12 +4660,14 @@ static int compileunit(void)
     for (int i = 0; i < nwork; i++) cp_walk(work[i]->a, needwalk, 0);
     usetramp = 0;
     usebig = 0;
+    useblocks = 0;
     mapclear(&envs);
     for (cp_node *d = U->decls; d; d = d->next) {
         if (d->kind == CP_D_FUNC && d->list && mapget(&needed, d->list->sym)) funcdef(d);
     }
     if (usetramp) emittramp();
     if (usebig) emitbig();
+    if (useblocks) emitblockrt();
     // weak references, and aliases
     for (cp_sym *s = U->syms; s; s = s->next) {
         if (s->depth || (s->kind != CP_SYM_FUNC && s->kind != CP_SYM_VAR)) continue;
