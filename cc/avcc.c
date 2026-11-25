@@ -1398,6 +1398,7 @@ static av_val rval(cp_node *e)
     switch (e->kind) {
     case CP_E_IDENT: {
         cp_sym *s = e->ref ? e->ref->sym : 0;
+        if (!s && e->text.len == 7 && !memcmp(e->text.data, "nullptr", 7)) return av_int(F, AV_PTR, 0);
         if (!s && e->text.len > 8 && e->text.data[0] == '_' && e->text.data[1] == '_'
                 && (startswith(e->text, "__func__") || startswith(e->text, "__FUNCTION__")
                     || startswith(e->text, "__PRETTY_FUNCTION__"))) return addr(e);
@@ -2491,16 +2492,17 @@ int main(int argc, char **argv)
 {
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0};
     char *out = 0;
-    int compileonly = 0, preprocess = 0, run = 0, isstatic = 0;
+    int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
-        if (run && srcs.n) {
+        if (runfile) {   // after -run FILE: the program's arguments
             push(&runargs, a);
             continue;
         }
         if (a[0] != '-' || !a[1]) {
             if (endswith(a, ".c") || endswith(a, ".i")) push(&srcs, a);
             else push(&objs, a);
+            if (run) runfile = 1;
             continue;
         }
         if (!strcmp(a, "-c")) compileonly = 1;
@@ -2532,11 +2534,17 @@ int main(int argc, char **argv)
     av_str *objbytes = xalloc(sizeof(av_str) * (size_t)(srcs.n + objs.n + 2));
     int nob = 0;
     av_module *last = 0;
+    // the host configuration (asks cc for its macros) once for all files
+    cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
+    cp_config *cfg = srcs.n ? cp_hostconfig(&cfga, ppargs.n, ppargs.v) : 0;
     for (int i = 0; i < srcs.n; i++) {
         curfile = srcs.v[i];
         CA = cp_newarena((ptrdiff_t)1 << 32);
         if (!CA.beg) CA = cp_newarena((ptrdiff_t)1 << 30);
-        U = cp_parsefile(&CA, srcs.v[i], ppargs.n, ppargs.v);
+        char *cabase = CA.beg;
+        cp_str path = {srcs.v[i], (ptrdiff_t)strlen(srcs.v[i])};
+        cp_str src = cfg ? cp_readfile(0, path, &CA) : (cp_str){0, 0};
+        U = src.data ? cp_parse(&CA, src, path, cfg) : 0;
         if (!U) {
             fprintf(stderr, "avcc: cannot read %s\n", srcs.v[i]);
             return 1;
@@ -2574,6 +2582,11 @@ int main(int argc, char **argv)
         } else {
             last = M;
         }
+        mapclear(&typemap);
+        mapclear(&fieldmap);
+        mapclear(&memsmap);
+        mapclear(&dtmap);
+        free(cabase);   // nothing anvil keeps points into cparse's arena
     }
     if (compileonly || preprocess) return 0;
     for (int i = 0; i < objs.n; i++) {
@@ -2596,6 +2609,7 @@ int main(int argc, char **argv)
         if (objbytes[nob].data && !isstatic) nob++;
     }
     if (run) {
+        dlopen_("libm.so.6", 0x102);
         for (int i = 0; i < libs.n; i++) {
             char *n = fmt("lib%s.so", libs.v[i]);
             if (!dlopen_(n, 0x102)) dlopen_(fmt("lib%s.so.6", libs.v[i]), 0x102);
@@ -2620,12 +2634,15 @@ int main(int argc, char **argv)
     lo.objs = objbytes;
     lo.nobjs = nob;
     Strs needed = {0};
-    if (libs.n && !isstatic) {
+    if (!isstatic) {
+        // libm always: gcc inlines fabs and friends, so programs call
+        // them without -lm
         push(&needed, "libc.so.6");
+        push(&needed, "libm.so.6");
         for (int i = 0; i < libs.n; i++) {
             char *l = libs.v[i];
             if (!strcmp(l, "c") || !strcmp(l, "pthread") || !strcmp(l, "dl") || !strcmp(l, "rt")) continue;
-            push(&needed, !strcmp(l, "m") ? "libm.so.6" : fmt("lib%s.so", l));
+            if (strcmp(l, "m")) push(&needed, fmt("lib%s.so", l));
         }
         av_str *ls = xalloc(sizeof(av_str) * (size_t)needed.n);
         for (int i = 0; i < needed.n; i++) ls[i] = avs(needed.v[i]);

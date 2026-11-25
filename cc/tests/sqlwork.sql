@@ -1,0 +1,32 @@
+-- a deterministic SQLite workload: results compared with a gcc build
+create table t(a integer primary key, b text, c real, d blob);
+with recursive n(i) as (select 1 union all select i+1 from n where i < 30000)
+insert into t select i, 'row' || (i * 7919 % 30000), i * 1.5 - 7, zeroblob(i % 7) from n;
+select count(*), sum(a), avg(c), max(b), min(length(b)), total(length(d)) from t;
+create index tb on t(b);
+create index tc on t(c desc);
+select a, b from t where b between 'row100' and 'row1005' order by a desc limit 5;
+select printf('%.3f|%e|%d|%s|%x|%q', 3.14159, 1e300, 42, 'x', 255, 'it''s'), typeof(1.0), 7/2, 7.0/2, -7%3;
+select group_concat(b, ',') from (select b from t where a % 5000 = 0 order by b);
+select b, count(*) over (partition by length(b)), rank() over (order by c desc) from t where a < 6 order by a;
+select sum(c) filter (where a % 2), max(a) filter (where b like 'row1%') from t;
+with s(x) as (select 0.1 union all select x * 1.7 from s where x < 1e6) select count(*), sum(x), max(x) from s;
+select abs(-5), round(2.675, 2), upper('abc'), lower('ÀB'), substr('hello', 2, 3), replace('aaa', 'a', 'bb'), instr('hello', 'll'), trim('  x  '), length('héllo'), unicode('é'), char(65, 66);
+select date('2024-02-28', '+1 day'), datetime(0, 'unixepoch'), strftime('%Y-%j', '2023-12-31'), julianday('2000-01-01');
+select json_object('a', 1, 'b', json_array(1, 2, 'x')), json_extract('{"x":{"y":[5,6]}}', '$.x.y[1]');
+create table u(k integer, v text);
+insert into u select a % 100, b from t where a <= 1000;
+select k, count(*), min(v), max(v) from u group by k having count(*) > 9 order by k limit 4;
+select t.a, u.k from t join u on t.a = u.k + 900 where t.a between 900 and 905 order by t.a, u.k limit 6;
+create trigger tr after insert on u begin update t set c = c + 1 where a = new.k; end;
+insert into u values (3, 'x'), (4, 'y');
+select a, c from t where a in (3, 4);
+create view vv as select k, v from u where k < 3;
+select count(*), max(v) from vv;
+delete from t where a % 3 = 0;
+update t set b = b || '!' where a % 1000 = 1;
+select count(*), sum(a % 97), max(b) from t;
+select quote(x'00ff'), hex(cast('abc' as blob)), cast(3.9 as integer), cast('12abc' as integer), 1e308 * 10, -0.0, 0.1 + 0.2;
+select a, b from t where b glob 'row2?' order by a;
+vacuum;
+pragma integrity_check;

@@ -429,6 +429,14 @@ int32_t av_printerrors(av_module *);
 #include <setjmp.h>
 #include <stdarg.h>
 
+// Out of memory unwinds with longjmp to the public entry point, which
+// returns at once without touching its locals, so GCC's warning that they
+// might be clobbered does not apply.
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+
 // Short names for the implementation only; undefined again at the end.
 #define i8  int8_t
 #define i16 int16_t
@@ -7155,4 +7163,7 @@ int32_t av_printerrors(av_module *m)
 #undef FGUARD
 #undef IDX
 #undef TAG
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC diagnostic pop
+#endif
 #endif  // ANVIL_IMPLEMENTATION
