@@ -3640,6 +3640,13 @@ static void av_paramabi_(av_cg *g)
         av_abi ab = av_classify_(g->m, t);
         i32 ni = 0, ns = 0;
         for (i32 k = 0; k < ab.n; k++) ab.cls[k] == CL_INT ? ni++ : ns++;
+        if (av_isagg_(t) && !ab.n && !ab.mem) {
+            // empty: nothing is passed; its address is where it would be
+            pa->mem = 1;
+            pa->stk = stk;
+            f->slots[f->vals[v].ref].off = (i32)(16 + stk);
+            continue;
+        }
         if (ab.mem || ngp + ni > 6 || nsse + ns > 8) {
             i64 al = av_isagg_(t) && av_ti_(g->m, t)->align > 8 ? 16 : 8;
             stk = (stk + al - 1) & -al;
@@ -5599,6 +5606,7 @@ typedef struct {
     i32    obj, sym;  // definition, obj < 0 if none
     b32    strong;    // some reference or definition is not weak
     b32    import;
+    b32    synth;     // defined by the linker
     i32    got, plt, dyn;
     u64    addr;
     u8     type;
@@ -5816,10 +5824,12 @@ static b32 av_linkprep_(av_image *L)
         }
     }
     if (m->errors) return 0;
+    i32 gotsym = av_findgsym_(L, S("_GLOBAL_OFFSET_TABLE_"));
+    if (gotsym >= 0 && L->g[gotsym].obj < 0) L->g[gotsym].synth = 1;
     // imports
     for (i32 gi = 0; gi < L->ng; gi++) {
         av_gsym *g = &L->g[gi];
-        if (g->obj >= 0) continue;
+        if (g->obj >= 0 || g->synth) continue;
         if (L->jit) {
             void *p = L->resolve ? L->resolve(L->ctx, g->name) : 0;
             if (!p && g->strong) {
@@ -5836,7 +5846,7 @@ static b32 av_linkprep_(av_image *L)
     if (m->errors) return 0;
     if (L->dynamic && !L->jit) {
         for (i32 gi = 0; gi < L->ng; gi++) {
-            if (L->g[gi].obj < 0) L->g[gi].import = 1;
+            if (L->g[gi].obj < 0 && !L->g[gi].synth) L->g[gi].import = 1;
         }
     }
     // GOT, PLT and dynamic relocations
@@ -6099,6 +6109,8 @@ static b32 av_linkprep_(av_image *L)
             av_osym *s = &L->objs[g->obj].syms[g->sym];
             if (s->sec == SEC_ABS) g->addr = (u64)s->value;   // absolute: fixed later
             else g->addr = av_symaddr2_(L, g->obj, g->sym);
+        } else if (g->synth) {
+            g->addr = ls[LS_GOT].addr;
         } else if (g->obj < 0 && g->plt >= 0) {
             g->addr = ls[LS_PLT].addr + 8*(u64)g->plt;   // calls go through the PLT
         } else if (g->obj < 0 && !L->jit) {
@@ -6175,7 +6187,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
                 u64 S = av_symaddr2_(L, oi, r->sym);
                 b32 isabs = sym->sec == SEC_ABS || (g && g->obj >= 0
                          && L->objs[g->obj].syms[g->sym].sec == SEC_ABS);
-                b32 undef = g && g->obj < 0;
+                b32 undef = g && g->obj < 0 && !g->synth;
                 if (!alloc) {
                     // debug sections: addresses are absolute, offsets plain
                 } else if (isabs) {
