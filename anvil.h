@@ -349,6 +349,10 @@ av_val av_callc(av_fn *, av_val callee, av_val chain, av_type ret, int32_t n, av
 typedef struct { av_str constraint; av_val val; } av_asmop;
 void av_inlineasm(av_fn *, av_str text, int32_t nout, av_asmop const *out,
                   int32_t nin, av_asmop const *in, av_str clobbers);
+// asm goto: the text may also jump to the labels, as %l<N> where N counts
+// from the first label after the operands (%l[name] is the front end's).
+void av_inlineasmgoto(av_fn *, av_str text, int32_t nout, av_asmop const *out, int32_t nin,
+                      av_asmop const *in, av_str clobbers, int32_t nlabels, av_label const *labels);
 
 // Variadic functions: ap is the address of an AV_VALIST object. av_vaarg
 // takes scalars and aggregates (passed by value as C does).
@@ -753,6 +757,8 @@ struct av_asmrec {
     av_str      text, clobbers;
     av_asmopnd *op;
     i32         nout, nin;
+    i32        *labels;   // asm goto: its targets
+    i32         nlabels;
 };
 
 struct av_fn {
@@ -776,6 +782,7 @@ struct av_fn {
     i64       *cases;  i32 ncases, ccases;   // open switches: value, label
     struct av_asmrec *asms; i32 nasms, casms;  // inline assembly
     b32        hasasm;
+    b32        hasasmgoto; // not optimized: the asm jumps to the labels itself
     b32        has128;     // uses I128 (lowered before code generation)
     b32        optimized;
     av_ins     scratch;                      // target for unreachable code
@@ -2660,6 +2667,49 @@ void av_inlineasm(av_fn *f, av_str text, int32_t nout, av_asmop const *out,
         cp->dst = vars[i];
         cp->a = x;
     }
+}
+
+static i32 av_newlbl_(av_fn *f);
+static void av_place_(av_fn *f, i32 l);
+
+void av_inlineasmgoto(av_fn *f, av_str text, int32_t nout, av_asmop const *out, int32_t nin,
+                      av_asmop const *in, av_str clobbers, int32_t nlabels, av_label const *labels)
+{
+    FGUARD(f, );
+    if (nlabels < 0 || nlabels > 64 || (nlabels && !labels)) {
+        av_ferr_(f, "av_inlineasmgoto: bad label count");
+        return;
+    }
+    i32 ids[64];
+    for (i32 i = 0; i < nlabels; i++) {
+        ids[i] = av_uselabel_(f, labels[i], "av_inlineasmgoto");
+        if (!ids[i]) return;
+    }
+    i32 nasm = f->nasms;
+    av_inlineasm(f, text, nout, out, nin, in, clobbers);
+    if (f->nasms == nasm) return;
+    struct av_asmrec *r = &f->asms[f->nasms - 1];
+    r->labels = NEW(f->m, nlabels + 1, i32);
+    r->nlabels = nlabels;
+    for (i32 i = 0; i < nlabels; i++) r->labels[i] = ids[i];
+    f->hasasmgoto = 1;
+    // the asm's edges: a switch that emits no code (sub 1), on to the
+    // fallthrough or any label
+    i32 fall = av_newlbl_(f);
+    GROW(f->m, f->pool, f->npool, f->cpool, f->npool + 1 + 2*nlabels);
+    i32 at = f->npool;
+    f->pool[f->npool++] = nlabels;
+    for (i32 i = 0; i < nlabels; i++) {
+        f->pool[f->npool++] = i + 1;
+        f->pool[f->npool++] = ids[i];
+    }
+    av_ins *sw = av_emit_(f, O_SWITCH);
+    sw->sub  = 1;
+    sw->type = AV_I32;
+    sw->a    = av_intval_(f, AV_I32, 0);
+    sw->b    = fall;
+    sw->imm  = at;
+    av_place_(f, fall);
 }
 
 void av_vastart(av_fn *f, av_val ap)
@@ -5688,6 +5738,10 @@ static void av_genswitch_(av_cg *g, av_ins *in)
 {
     av_fn *f = g->f;
     av_asm *a = &g->a;
+    if (in->sub == 1) {   // asm goto's edges: the asm did the jumping
+        av_jumpto_(g, g->lblk[in->b]);
+        return;
+    }
     i32 sz = av_is64_(in->type) ? 8 : 4;
     av_ldi_(g, RAX, in->a);
     i64 n = f->pool[in->imm];
@@ -5802,6 +5856,14 @@ static b32 av_asmop_(av_asmp *A, av_aop *o)
         return o->reg >= 0;
     }
     if (*A->p == '*') A->p++;   // indirect jump operand
+    if (*A->p == '@') {   // an asm goto label
+        A->p++;
+        i64 k = 0;
+        av_asmnum_(A, &k);
+        o->kind = AO_LBL;
+        o->lbl = 100 + (i32)k;
+        return 1;
+    }
     // a numeric label reference: 1b or 1f
     if (A->end - A->p >= 2 && *A->p >= '0' && *A->p <= '9' && (A->p[1] == 'b' || A->p[1] == 'f')) {
         o->kind = AO_LBL;
@@ -5945,6 +6007,13 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
     if (!sz) sz = 8;
     if (which >= 1000 || (which == 36 && dst->kind == AO_LBL)) {   // jumps to local labels
         iz at = which >= 1000 ? av_jcc32_(a, which - 1000) : av_jmp32_(a);
+        if (dst->lbl >= 100) {   // to a label of the function
+            struct av_asmrec *rec = &A->g->f->asms[A->g->f->ins[A->at].imm];
+            struct { iz at; i32 blk; } *fx = (void *)PUSH(A->g->m, A->g->fix, A->g->nfix, A->g->cfix);
+            fx->at = at;
+            fx->blk = A->g->lblk[rec->labels[dst->lbl - 100]];
+            return 1;
+        }
         if (dst->back) {
             if (A->lbloff[dst->lbl] < 0) return 0;
             av_patch32_(a, at, A->lbloff[dst->lbl]);
@@ -6230,6 +6299,18 @@ static void av_genasm_(av_cg *g, av_ins *in, i32 at)
         if (i + 1 < tx.len && (tx.data[i + 1] == '%' || tx.data[i + 1] == '=')) {
             av_put1_(m, &t, '%');
             i++;
+            continue;
+        }
+        if (i + 2 < tx.len && tx.data[i + 1] == 'l' && tx.data[i + 2] >= '0' && tx.data[i + 2] <= '9') {
+            i += 2;   // a label: numbered after the operands
+            i32 k = tx.data[i] - '0';
+            if (i + 1 < tx.len && tx.data[i + 1] >= '0' && tx.data[i + 1] <= '9') k = k*10 + tx.data[++i] - '0';
+            k -= n;
+            if (k < 0 || k >= r->nlabels) {
+                av_cgerr_(g, at, "inline asm: no label %%l%d", k + n);
+                return;
+            }
+            av_fmt_(m, &t, "@%d", k);
             continue;
         }
         char mod = 0;
@@ -9294,7 +9375,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
             f->has128 = 0;
             av_lower128_(f);
         }
-        if (m->opt && !f->optimized) {
+        if (m->opt && !f->optimized && !f->hasasmgoto) {
             f->optimized = 1;
             av_optcount_++;
             if (av_optcount_ >= av_optfirst_ && av_optcount_ <= av_optlast_) av_optimize_(m, f, out->debug);

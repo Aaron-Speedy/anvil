@@ -3320,11 +3320,16 @@ static void asmstmt(cp_node *s)
     int nout = 0, nin = 0;
     for (cp_node *o = s->b; o && nout < 30; o = o->next) if (o->kind == CP_S_ASMOPERAND) ops[nout++] = o;
     for (cp_node *o = s->c; o && nout + nin < 30; o = o->next) if (o->kind == CP_S_ASMOPERAND) ops[nout + nin++] = o;
-    if (s->list) {
-        error(s, "asm goto is not supported");
-        return;
+    // asm goto: its labels, numbered after the operands
+    av_label glabels[64];
+    cp_node *gnodes[64];
+    int nglab = 0;
+    for (cp_node *l = s->list; l && nglab < 64; l = l->next) {
+        if (!l->ref) { error(l, "asm goto: unknown label"); return; }
+        gnodes[nglab] = l;
+        glabels[nglab++] = lbl(l->ref);
     }
-    // %[name] -> %N
+    // %[name] -> %N, %l[name] -> %lN
     for (ptrdiff_t i = 0; i < tmpl.len && bn + 8 < sizeof(buf); i++) {
         char c = tmpl.data[i];
         if (c == '%' && i + 1 < tmpl.len && tmpl.data[i + 1] == '[') {
@@ -3337,6 +3342,19 @@ static void asmstmt(cp_node *s)
             }
             if (k < 0) { error(s, "asm: no operand named %.*s", (int)nm.len, nm.data); return; }
             bn += (size_t)snprintf(buf + bn, sizeof(buf) - bn, "%%%d", k);
+            i = e;
+            continue;
+        }
+        if (c == '%' && i + 2 < tmpl.len && tmpl.data[i + 2] == '[' && tmpl.data[i + 1] == 'l') {
+            ptrdiff_t e = i + 3;
+            while (e < tmpl.len && tmpl.data[e] != ']') e++;
+            cp_str nm = {tmpl.data + i + 3, e - i - 3};
+            int k = -1;
+            for (int x = 0; x < nglab; x++) {
+                if (gnodes[x]->text.len == nm.len && !memcmp(gnodes[x]->text.data, nm.data, (size_t)nm.len)) k = x;
+            }
+            if (k < 0) { error(s, "asm: no label named %.*s", (int)nm.len, nm.data); return; }
+            bn += (size_t)snprintf(buf + bn, sizeof(buf) - bn, "%%l%d", nout + nin + k);
             i = e;
             continue;
         }
@@ -3413,8 +3431,13 @@ static void asmstmt(cp_node *s)
             clob[cn++] = ',';
         }
     }
-    av_inlineasm(F, (av_str){buf, (ptrdiff_t)bn}, nout, aops, nin, aops + nout,
-                 (av_str){clob, (ptrdiff_t)cn});
+    if (nglab) {
+        av_inlineasmgoto(F, (av_str){buf, (ptrdiff_t)bn}, nout, aops, nin, aops + nout,
+                         (av_str){clob, (ptrdiff_t)cn}, nglab, glabels);
+    } else {
+        av_inlineasm(F, (av_str){buf, (ptrdiff_t)bn}, nout, aops, nin, aops + nout,
+                     (av_str){clob, (ptrdiff_t)cn});
+    }
     for (int i = 0; i < nout; i++) {
         if (tmpv[i].id) lvstore(outlv[i], cvt(tmpv[i], ops[i]->a->ty, ops[i]->a->ty, s), s);
     }
