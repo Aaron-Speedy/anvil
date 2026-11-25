@@ -194,7 +194,14 @@ static void gensig(void)
     for (int i = 0; i < nparams; i++) {
         if (i >= nfixed) {
             static const int va[] = {INT, LONG, DOUBLE, PTR};
-            params[i] = scalar(va[rnd(4)]);
+            int k = (int)rnd(6);
+            if (k < 4) params[i] = scalar(va[k]);
+            else {
+                // a record (scalars would be promoted)
+                T *t;
+                do t = gentype(0, 1); while (t->kind == SC);
+                params[i] = t;
+            }
         } else {
             params[i] = gentype(0, rnd(2));
         }
@@ -337,7 +344,7 @@ static void buildav(av_module *m)
     }
     for (int i = 0; i < nparams; i++) {
         T *t = params[i];
-        if (i >= nfixed) pv[i] = av_vaarg(f, avsc[t->sc], ap);
+        if (i >= nfixed) pv[i] = av_vaarg(f, avtype(m, t), ap);
         if (t->kind == SC) {
             rec(f, t->sc, pv[i]);
             continue;

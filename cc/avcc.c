@@ -25,8 +25,8 @@
 // Executables are linked against libc and libm.
 //
 // Not supported, and reported as errors: long double, _Complex,
-// __int128, _BitInt wider than 64, vector types, inline assembly, va_arg
-// of a struct or union, __builtin_frame_address. Atomic builtins and
+// __int128, _BitInt wider than 64, vector types, inline assembly,
+// __builtin_frame_address. Atomic builtins and
 // _Atomic compile to ordinary loads and stores (fine single-threaded,
 // not atomic). Bit-field types promote as cparse types them, which for
 // fields wider than int differs from gcc.
@@ -1225,10 +1225,7 @@ static av_val builtin(cp_node *e, int *done)
     if (namedis(c, "__builtin_va_arg")) {
         cp_type *t = ST(e->ty);
         av_val ap = rval(a0);
-        if (isrec(t)) {
-            error(e, "va_arg of a struct or union is not supported");
-            return av_local(F, rect(t, e));
-        }
+        if (isrec(t)) return av_addrof(F, av_vaarg(F, rect(t, e), ap));
         return av_vaarg(F, sty(t, e), ap);
     }
     if (namedis(c, "__builtin_expect") || namedis(c, "__builtin_expect_with_probability")

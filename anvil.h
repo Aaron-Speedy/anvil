@@ -285,7 +285,8 @@ av_val av_call(av_fn *, av_val callee, av_type ret, int32_t n, av_val const *arg
 #define AV_ARGS(...) \
     (int32_t)(sizeof((av_val[]){__VA_ARGS__})/sizeof(av_val)), (av_val[]){__VA_ARGS__}
 
-// Variadic functions: ap is the address of an AV_VALIST object.
+// Variadic functions: ap is the address of an AV_VALIST object. av_vaarg
+// takes scalars and aggregates (passed by value as C does).
 void   av_vastart(av_fn *, av_val ap);
 av_val av_vaarg(av_fn *, av_type, av_val ap);
 
@@ -2266,12 +2267,18 @@ av_val av_vaarg(av_fn *f, av_type t, av_val ap)
 {
     FGUARD(f, AV_NONE);
     i32 a = av_addrarg_(f, ap, "av_vaarg");
-    if (!av_validtype_(f->m, t) || av_isagg_(t)) {
-        av_ferr_(f, "av_vaarg: type %T is not a scalar", t);
+    if (!av_validtype_(f->m, t) || t == AV_VALIST) {
+        av_ferr_(f, "av_vaarg: bad type %d", t);
         return av_mkh_(f, av_dummy_(f, AV_I32));
     }
     if (!a) return av_mkh_(f, av_dummy_(f, t));
-    i32 r = av_newval_(f, t, V_REG);
+    i32 r;
+    if (av_isagg_(t)) {
+        r = av_newval_(f, t, V_SLOT);
+        f->vals[r].ref = av_newslot_(f, t);
+    } else {
+        r = av_newval_(f, t, V_REG);
+    }
     av_ins *in = av_emit_(f, O_VAARG);
     in->type = t;
     in->dst  = r;
@@ -4481,10 +4488,62 @@ static void av_genstore_(av_cg *g, av_ins *in)
     }
 }
 
+// va_arg of an aggregate: from the register save area if all its
+// eightbytes still fit there, else from the overflow area
+static void av_genvaargagg_(av_cg *g, av_ins *in)
+{
+    av_asm *a = &g->a;
+    av_type t = in->type;
+    av_tinfo *ti = av_ti_(g->m, t);
+    i64 size8 = (ti->size + 7) & -8;
+    av_abi ab = av_classify_(g->m, t);
+    av_rm d = av_slotrm_(g, in->dst, 0);
+    av_ldi_(g, RDX, in->a);
+    iz tomem = -1, tomem2 = -1, done = -1;
+    if (!ab.mem && ab.n) {
+        i32 ni = 0, ns = 0;
+        for (i32 k = 0; k < ab.n; k++) ab.cls[k] == CL_INT ? ni++ : ns++;
+        if (ni) {
+            av_load_(a, 4, RAX, av_M_(RDX, 0));
+            av_alui_(a, 7, 4, av_R_(RAX), 48 - 8*ni);
+            tomem = av_jcc32_(a, CC_A);
+        }
+        if (ns) {
+            av_load_(a, 4, RAX, av_M_(RDX, 4));
+            av_alui_(a, 7, 4, av_R_(RAX), 176 - 16*ns);
+            tomem2 = av_jcc32_(a, CC_A);
+        }
+        for (i32 k = 0; k < ab.n; k++) {
+            i32 field = ab.cls[k] == CL_INT ? 0 : 4;
+            av_load_(a, 4, RAX, av_M_(RDX, field));
+            av_alu_(a, 0, 8, RAX, av_M_(RDX, 16));
+            av_load_(a, 8, RAX, av_M_(RAX, 0));
+            av_store_(a, 8, av_rmoff_(d, 8*k), RAX);
+            av_alui_(a, 0, 4, av_M_(RDX, field), ab.cls[k] == CL_INT ? 8 : 16);
+        }
+        done = av_jmp32_(a);
+    }
+    if (tomem >= 0) av_patch32_(a, tomem, a->b->len);
+    if (tomem2 >= 0) av_patch32_(a, tomem2, a->b->len);
+    av_load_(a, 8, RCX, av_M_(RDX, 8));
+    if (ti->align > 8) {
+        av_alui_(a, 0, 8, av_R_(RCX), 15);
+        av_alui_(a, 4, 8, av_R_(RCX), -16);
+    }
+    av_lea_(a, RAX, av_M_(RCX, (i32)size8));
+    av_store_(a, 8, av_M_(RDX, 8), RAX);
+    av_memcpy_(g, d, av_M_(RCX, 0), ti->size);
+    if (done >= 0) av_patch32_(a, done, a->b->len);
+}
+
 static void av_genvaarg_(av_cg *g, av_ins *in)
 {
     av_asm *a = &g->a;
     av_type t = in->type;
+    if (av_isagg_(t)) {
+        av_genvaargagg_(g, in);
+        return;
+    }
     b32 flt = av_isflt_(t);
     av_ldi_(g, RDX, in->a);
     av_load_(a, 4, RAX, av_M_(RDX, flt ? 4 : 0));

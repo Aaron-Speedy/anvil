@@ -78,7 +78,7 @@ branches. Code is about as fast as `gcc -O0`.
 
 ## Tests
 
-    tests/run.sh          about a minute
+    tests/run.sh          a few minutes
     tests/run.sh full     more random seeds, more fuzzing
 
 - QBE's test suite through a QBE IL to anvil translator, with QBE itself
@@ -107,8 +107,8 @@ into memory with `-run`:
 It builds and passes the tests of zlib, Lua 5.4 (its full test suite) and
 SQLite (the shell, with results matching a gcc build), runs the
 c-testsuite and tcc's tests, and agrees with gcc on csmith programs. It
-does not support long double, `_Complex`, `__int128`, vector types, inline
-assembly, or `va_arg` of a struct; it reports them instead of guessing.
+does not support long double, `_Complex`, `__int128`, vector types or
+inline assembly; it reports them instead of guessing.
 Atomic builtins work but are not atomic.
 
 ## Limits

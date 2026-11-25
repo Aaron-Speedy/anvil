@@ -1,6 +1,6 @@
 #!/bin/sh
 # All tests: tests/run.sh [full]
-# Fast by default (about a minute). "full" runs more random seeds and
+# A few minutes by default. "full" runs more random seeds and
 # builds the test tools with sanitizers. Optional suites run when their
 # inputs are found:
 #   QBE=dir       a built QBE source tree (its test suite, QBE as oracle)
@@ -35,7 +35,7 @@ S=100; P=100; A=5; F=300
 tests/abi.sh 1 $S > $T/abi 2>&1; r=$(last $T/abi); case "$r" in *" 0 failed") note "ABI vs gcc ($S seeds)" ok;; *) note "ABI vs gcc" "$r";; esac
 tests/prog.sh 1 $P > $T/prog 2>&1; r=$(last $T/prog); case "$r" in *" 0 failed") note "random programs vs gcc ($P)" ok;; *) note "random programs" "$r";; esac
 fuzz/asm.sh $A 2000 > $T/asm 2>&1 && note "assembler vs GNU as ($A x 2000)" ok || note "assembler vs GNU as" "$(last $T/asm)"
-tests/gdb.sh > $T/gdb 2>&1; r=$(last $T/gdb); case "$r" in *ok*|*skipped*) note "gdb" "$r";; *) note "gdb" FAIL; cat $T/gdb | head -20;; esac
+tests/gdb.sh > $T/gdb 2>&1; r=$(last $T/gdb); case "$r" in *ok) note "gdb" ok;; *skipped*) note "gdb" skipped;; *) note "gdb" FAIL; head -20 $T/gdb;; esac
 
 # fuzz regressions and random API use, under sanitizers
 if cc -std=c99 -g -O1 -DANVIL_DEBUG -fsanitize=address,undefined -fno-sanitize-recover=all -w -o $T/apifuzz fuzz/apifuzz.c 2>/dev/null; then
