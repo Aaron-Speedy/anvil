@@ -7,9 +7,10 @@ with its own linker. It targets Linux and the System V ABI, so the code it
 makes calls C and is called by C, structs and varargs included. Give it
 source locations and gdb can step through the result.
 
-There is no text IR to print and parse back, and no SSA to build. Values
-are handles, variables can be assigned any number of times, and control
-flow is either structured (if, loop, switch) or plain labels and jumps.
+There is no text IR to print and parse back. Values are handles,
+variables can be assigned any number of times, and control flow is
+either structured (if, loop, switch) or plain labels and jumps. The
+optimizer builds SSA form internally; the API never shows it.
 
 It's written in C99, allocates only from arenas you give it, and needs
 nothing from libc in the core. The API is documented in `anvil.h`.
@@ -61,21 +62,34 @@ I/O, and the JIT (mmap, dlsym).
 
 ## What it does
 
-- Types i8 to i64, f32, f64, the x87 80-bit float (C's long double),
-  pointers, and structs, unions and arrays with C layout, passed and
-  returned by value as C does.
+- Types i8 to i64, i128, f32, f64, the x87 80-bit float (C's long
+  double), pointers, vectors, complex numbers, and structs, unions and
+  arrays with C layout, passed and returned by value as C does.
 - Calls of every shape: direct, indirect, variadic both ways, many
-  arguments, mixed integer and float aggregates.
-- Globals, constants, strings, thread-locals, and data that points at
+  arguments, mixed integer and float aggregates, a static chain for
+  nested functions.
+- Globals, constants, strings, thread-locals, named sections, aliases,
+  weak symbols, constructors and destructors, and data that points at
   other symbols.
+- Inline assembly with GCC-style constraints (its own AT&T assembler for
+  the common instructions), asm goto, and real atomics.
 - An x86-64 encoder, a linear-scan register allocator, and a linker for
   executables: static, or dynamic with an interpreter, GOT, PLT and
-  DT_NEEDED. It links objects made by gcc too.
+  DT_NEEDED. It links objects made by gcc and pulls members from `.a`
+  archives, checks imports against the shared libraries, and writes
+  `.eh_frame_hdr`.
+- A JIT with thread-local storage and unwind information registered, so
+  backtraces and exceptions cross JIT code.
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), and `.eh_frame` for unwinding.
 
-It does no optimization beyond picking registers and fusing compares into
-branches. Code is about as fast as `gcc -O0`.
+Optimization levels (`av_optlevel`): 0 compiles fastest and gives about
+`gcc -O0` code; 1 adds SSA-based constant propagation (sparse
+conditional), copy propagation, value numbering, loop-invariant code
+motion, dead code removal, algebraic simplification, branch and block
+cleanup, folding of copies and address arithmetic into instructions, and
+register hints; 2 also inlines small functions. Code at level 2 is
+roughly 1.5 to 3 times slower than `gcc -O2`; see `cc/CORPUS.md`.
 
 ## Tests
 
@@ -105,15 +119,20 @@ into memory with `-run`:
     ./avcc -g -o prog main.c util.c
     ./avcc -run prog.c arg1 arg2
 
-It builds and passes the tests of zlib, Lua 5.4 (its full test suite) and
-SQLite (the shell, with results matching a gcc build), runs the
-c-testsuite and tcc's tests, and agrees with gcc on csmith programs. It
-does not support `_Complex`, `__int128`, vector types or inline assembly;
-it reports them instead of guessing.
-Atomic builtins work but are not atomic.
+It builds real projects and runs their own tests (see `cc/CORPUS.md`:
+SQLite, Lua, QuickJS, zstd, zlib, Wren, LMDB, chibicc and more), runs the
+c-testsuite and tcc's tests, and agrees with gcc on csmith programs. GNU C
+is covered broadly: nested functions with trampolines, `__int128`,
+`_Complex`, vectors, inline assembly and asm goto, attributes
+(constructor, section, alias, weak, cleanup and others), C23 including
+`_BitInt` of any width, Clang blocks, and the MSVC extensions that make
+sense on Linux. `cc/CORPUS.md` has the coverage table.
+
+    cc/tests/lang.sh ./avcc        one test per language feature, against gcc
 
 ## Limits
 
 - One target: x86-64 Linux, System V ABI, ELF.
-- The JIT does not support thread-local storage.
-- Static executables cannot use libc (there is no archive reader).
+- No AVX code generation, so x86 SIMD intrinsics (`__builtin_ia32_*`)
+  are not compiled; GNU vector code is, lane by lane.
+- Static executables cannot use glibc (it needs IFUNC relocations).

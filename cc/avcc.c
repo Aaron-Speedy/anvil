@@ -20,15 +20,20 @@
 // unions (anonymous members too), bit-fields, VLAs, compound literals,
 // designated initializers, static initializers with addresses, switch
 // with GNU case ranges, goto and computed goto, setjmp, varargs,
-// statement expressions, _Generic, typeof, the common GNU builtins,
-// thread-local variables, and glibc's asm("name") symbol renames.
+// statement expressions, _Generic, typeof, the GNU builtins, thread-local
+// variables, glibc's asm("name") symbol renames, __int128, _Complex,
+// GNU vectors, _BitInt of any width, nested functions (trampolines for
+// their addresses), inline assembly and asm goto, the codegen attributes
+// (constructor, destructor, section, alias, weak, cleanup, used,
+// aligned, noinline, always_inline), Clang blocks, and the MSVC forms
+// that mean something on Linux (__int64, __declspec, __try/__finally).
 // Executables are linked against libc and libm.
 //
-// long double is the x87 80-bit type. Not supported, and reported as
-// errors: _Complex, _BitInt wider than 64, vector types. The atomic
-// builtins and _Atomic objects are real atomics (sequentially
-// consistent). Bit-field types promote as cparse types them, which for
-// fields wider than int differs from gcc.
+// long double is the x87 80-bit type. The atomic builtins and _Atomic
+// objects are real atomics (sequentially consistent). Not supported:
+// x86 SIMD intrinsics (__builtin_ia32_*), MSVC inline assembly, catching
+// hardware exceptions with __except. Bit-field types promote as cparse
+// types them, which for fields wider than int differs from gcc.
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
 #include "../../cparse/cparse.h"
