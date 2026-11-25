@@ -210,6 +210,10 @@ void    av_set(av_fn *, av_val var, av_val);
 av_val  av_local(av_fn *, av_type);
 // Stack memory allocated at run time, freed on return. size is I64.
 av_val  av_alloca(av_fn *, av_val size, int32_t align);
+// Save the stack position, and later free every av_alloca made since
+// (for C's variable length arrays, which die at the end of their block).
+av_val  av_stacksave(av_fn *);
+void    av_stackrestore(av_fn *, av_val saved);
 
 // Name a value for av_dump and the debugger.
 void    av_name(av_fn *, av_val, av_str);
@@ -1347,7 +1351,7 @@ void av_daddr(av_data *d, av_str sym, int64_t addend)
 
 enum {
     O_LABEL, O_COPY, O_BIN, O_UN, O_CMP, O_CAST, O_LOAD, O_STORE,
-    O_COPYMEM, O_ALLOCA, O_CALL, O_VASTART, O_VAARG,
+    O_COPYMEM, O_ALLOCA, O_CALL, O_VASTART, O_VAARG, O_SPSAVE, O_SPRESTORE,
     // terminators
     O_JMP, O_BR, O_SWITCH, O_RET, O_UNREACH,
 };
@@ -1649,6 +1653,7 @@ av_val av_local(av_fn *f, av_type t)
 static b32 av_isaddr_(av_type t) { return t == AV_PTR || t == AV_I64; }
 
 static i32 av_cast_(av_fn *f, u8 kind, av_type t, i32 v);
+static i32 av_addrarg_(av_fn *f, av_val a, char const *what);
 
 av_val av_alloca(av_fn *f, av_val size, int32_t align)
 {
@@ -1670,6 +1675,25 @@ av_val av_alloca(av_fn *f, av_val size, int32_t align)
     in->a    = s;
     in->imm  = align;
     return av_mkh_(f, r);
+}
+
+av_val av_stacksave(av_fn *f)
+{
+    FGUARD(f, AV_NONE);
+    i32 r = av_newval_(f, AV_PTR, V_REG);
+    av_ins *in = av_emit_(f, O_SPSAVE);
+    in->type = AV_PTR;
+    in->dst  = r;
+    return av_mkh_(f, r);
+}
+
+void av_stackrestore(av_fn *f, av_val saved)
+{
+    FGUARD(f, );
+    i32 s = av_addrarg_(f, saved, "av_stackrestore");
+    if (!s) return;
+    av_ins *in = av_emit_(f, O_SPRESTORE);
+    in->a = s;
 }
 
 void av_name(av_fn *f, av_val v, av_str name)
@@ -2580,6 +2604,8 @@ static void av_dumpfn_(av_module *m, av_buf *b, av_fn *f)
             av_put1_(m, b, ')');
             break;
         case O_VASTART: av_putstr_(m, b, S("vastart ")); av_dumpval_(m, b, f, in->a); break;
+        case O_SPSAVE: av_putstr_(m, b, S("stacksave")); break;
+        case O_SPRESTORE: av_putstr_(m, b, S("stackrestore ")); av_dumpval_(m, b, f, in->a); break;
         case O_VAARG: av_putstr_(m, b, S("vaarg ")); av_dumpval_(m, b, f, in->a); break;
         case O_JMP: av_fmt_(m, b, "jmp @%D", in->imm); break;
         case O_BR:
@@ -4583,6 +4609,11 @@ static void av_genins_(av_cg *g, i32 i)
         av_sti_(g, in->dst, RSP);
         break;
     case O_CALL:    av_gencall_(g, in, i); break;
+    case O_SPSAVE:  av_sti_(g, in->dst, RSP); break;
+    case O_SPRESTORE:
+        av_ldi_(g, RAX, in->a);
+        av_mov_rr_(a, 8, RSP, RAX);
+        break;
     case O_VASTART: {
         av_rm x = av_addr_(g, in->a, RDX, 0);
         av_movmi_(a, 4, x, 8*g->vgp);

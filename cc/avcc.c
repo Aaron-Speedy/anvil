@@ -417,6 +417,8 @@ static Map vlasz;        // VLA semantic type -> I64 variable with its size
 static Map gnames;       // cp_sym -> link name
 static Map addrlabels;   // label statement -> index for computed goto
 static av_label brklbl, contlbl;
+static av_val vlasp[256];          // stack saves of blocks holding VLAs
+static int nvlasp, brkh, conth;   // and the depth a break/continue returns to
 static int returns_twice, nanon;
 static cp_type *fnret;
 static cp_node *curfn;
@@ -508,6 +510,15 @@ static av_val lvload(LV lv, cp_node *where)
     }
     // bit-field: load the bytes covering it, shift and mask in 64 bits
     int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
+    if (sh + lv.bw > 64) {   // packed: spans nine bytes
+        av_val p = av_add(F, lv.p, I64(b0));
+        av_val lo = av_load(F, AV_I64, p);
+        av_val hi = av_ucast(F, AV_I64, av_load(F, AV_U8, av_add(F, p, I64(8))));
+        av_val x = av_or(F, av_ushr(F, lo, I64(sh)), av_shl(F, hi, I64(64 - sh)));
+        x = av_shl(F, x, I64(64 - lv.bw));
+        x = isuns(lv.t) ? av_ushr(F, x, I64(64 - lv.bw)) : av_shr(F, x, I64(64 - lv.bw));
+        return av_cast(F, t, x);
+    }
     int u = sh + lv.bw <= 8 ? 1 : sh + lv.bw <= 16 ? 2 : sh + lv.bw <= 32 ? 4 : 8;
     av_type ut = u == 1 ? AV_U8 : u == 2 ? AV_U16 : u == 4 ? AV_I32 : AV_I64;
     av_val p = av_add(F, lv.p, I64(b0));
@@ -529,6 +540,20 @@ static void lvstore(LV lv, av_val v, cp_node *where)
         return;
     }
     int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
+    if (sh + lv.bw > 64) {   // packed: spans nine bytes
+        av_val p = av_add(F, lv.p, I64(b0));
+        av_val y = av_ucast(F, AV_I64, v);
+        uint64_t lomask = ~0ull << sh, himask = (1ull << (sh + lv.bw - 64)) - 1;
+        av_val lo = av_load(F, AV_I64, p);
+        lo = av_or(F, av_and(F, lo, I64((int64_t)~lomask)), av_shl(F, y, I64(sh)));
+        av_store(F, p, lo);
+        av_val hp = av_add(F, p, I64(8));
+        av_val hi = av_ucast(F, AV_I64, av_load(F, AV_U8, hp));
+        hi = av_or(F, av_and(F, hi, I64((int64_t)~himask)),
+                   av_and(F, av_ushr(F, y, I64(64 - sh)), I64((int64_t)himask)));
+        av_store(F, hp, av_cast(F, AV_U8, hi));
+        return;
+    }
     int u = sh + lv.bw <= 8 ? 1 : sh + lv.bw <= 16 ? 2 : sh + lv.bw <= 32 ? 4 : 8;
     av_type ut = u == 1 ? AV_U8 : u == 2 ? AV_U16 : u == 4 ? AV_I32 : AV_I64;
     av_val p = av_add(F, lv.p, I64(b0));
@@ -665,6 +690,16 @@ static av_val addr(cp_node *e)
     case CP_E_IDENT: {
         cp_sym *s = e->ref ? e->ref->sym : 0;
         if (s && s->kind == CP_SYM_FUNC) return av_sym(F, avs(linkname(s)));
+        if (!s && (startswith(e->text, "__func__") || startswith(e->text, "__FUNCTION__")
+                   || startswith(e->text, "__PRETTY_FUNCTION__"))) {
+            cp_sym *fs = curfn->list->sym;
+            char const *n = fmt(".Lfn%d", nanon++);
+            av_data *d = av_global(M, avs(n), AV_STATIC | AV_RDONLY);
+            av_dalign(d, 1);
+            av_dbytes(d, fs->name.data, fs->name.len);
+            av_dint(d, AV_I8, 0);
+            return av_sym(F, avs(n));
+        }
         break;
     }
     case CP_E_UNARY:
@@ -1307,6 +1342,9 @@ static av_val rval(cp_node *e)
     switch (e->kind) {
     case CP_E_IDENT: {
         cp_sym *s = e->ref ? e->ref->sym : 0;
+        if (!s && e->text.len > 8 && e->text.data[0] == '_' && e->text.data[1] == '_'
+                && (startswith(e->text, "__func__") || startswith(e->text, "__FUNCTION__")
+                    || startswith(e->text, "__PRETTY_FUNCTION__"))) return addr(e);
         if (isarr(t) || isrec(t) || (s && s->kind == CP_SYM_FUNC) || isfunc(t)) return addr(e);
         return lvload(lval(e), e);
     }
@@ -1660,6 +1698,10 @@ static int cvalue(cp_node *e, char const **sym, int64_t *off)
         break;
     case CP_E_COMMA:
         return cvalue(e->b, sym, off);
+    case CP_E_LABELADDR:   // computed goto: labels are numbered
+        *sym = 0;
+        *off = (intptr_t)mapget(&addrlabels, e->ref);
+        return 1;
     }
     return 0;
 }
@@ -1987,9 +2029,12 @@ static void switchstmt(cp_node *s)
     free(cs.c);
     deadend();
     av_label saved = brklbl;
+    int hb = brkh;
     brklbl = brk;
+    brkh = nvlasp;
     stmt(s->b);
     brklbl = saved;
+    brkh = hb;
     av_place(F, brk);
 }
 
@@ -2012,11 +2057,26 @@ static void retstmt(cp_node *s)
 static void loopbody(cp_node *body, av_label brk, av_label cont)
 {
     av_label sb = brklbl, sc = contlbl;
+    int hb = brkh, hc = conth;
     brklbl = brk;
     contlbl = cont;
+    brkh = conth = nvlasp;
     stmt(body);
     brklbl = sb;
     contlbl = sc;
+    brkh = hb;
+    conth = hc;
+}
+
+static int hasvla(cp_node *block)
+{
+    for (cp_node *x = block->list; x; x = x->next) {
+        if (x->kind != CP_D_DECL || (x->flags & (CP_SC_TYPEDEF | CP_SC_STATIC | CP_SC_EXTERN))) continue;
+        for (cp_node *m = x->list; m; m = m->next) {
+            if (m->kind == CP_D_DECLARATOR && isvla(m->ty)) return 1;
+        }
+    }
+    return 0;
 }
 
 static void stmt(cp_node *s)
@@ -2024,9 +2084,13 @@ static void stmt(cp_node *s)
     if (!s) return;
     if (s->kind != CP_S_COMPOUND && s->kind != CP_D_DECL) loc(s);
     switch (s->kind) {
-    case CP_S_COMPOUND:
+    case CP_S_COMPOUND: {
+        int vla = hasvla(s) && nvlasp < 256;
+        if (vla) vlasp[nvlasp++] = av_stacksave(F);
         for (cp_node *x = s->list; x; x = x->next) stmt(x);
+        if (vla) av_stackrestore(F, vlasp[--nvlasp]);
         return;
+    }
     case CP_D_DECL: localdecl(s); return;
     case CP_D_STATICASSERT: case CP_D_EMPTY: case CP_S_NULL: case CP_S_ATTR:
     case CP_S_LOCALLABEL:
@@ -2118,10 +2182,12 @@ static void stmt(cp_node *s)
         return;
     }
     case CP_S_BREAK:
+        if (nvlasp > brkh) av_stackrestore(F, vlasp[brkh]);
         av_jmp(F, brklbl);
         deadend();
         return;
     case CP_S_CONTINUE:
+        if (nvlasp > conth) av_stackrestore(F, vlasp[conth]);
         av_jmp(F, contlbl);
         deadend();
         return;
@@ -2196,6 +2262,7 @@ static void funcdef(cp_node *d)
     mapclear(&vlasz);
     mapclear(&addrlabels);
     returns_twice = 0;
+    nvlasp = brkh = conth = 0;
     cp_walk(d->a, prescan, 0);
     loc(d);
     // parameters
@@ -2281,12 +2348,17 @@ static void asmlabels(void)
         for (cp_symref *r = s->decls; r; r = r->next) {
             for (cp_attr *a = r->node ? r->node->attrs : 0; a; a = a->next) {
                 if (a->kind != CP_A_ASMLABEL) continue;
-                for (int32_t k = a->beg; k < a->end; k++) {
+                char buf[512];
+                size_t n = 0;
+                for (int32_t k = a->beg; k < a->end; k++) {   // "" "name": concatenated
                     cp_token *t = &U->toks[k];
                     if (t->kind != CP_STRLIT || t->text.len < 2) continue;
-                    mapput(&gnames, s, xstrdup(t->text.data + 1, (size_t)t->text.len - 2));
-                    break;
+                    size_t l = (size_t)t->text.len - 2;
+                    if (n + l >= sizeof(buf)) break;
+                    memcpy(buf + n, t->text.data + 1, l);
+                    n += l;
                 }
+                if (n) mapput(&gnames, s, xstrdup(buf, n));
             }
         }
     }
@@ -2387,7 +2459,7 @@ int main(int argc, char **argv)
         return 2;
     }
     av_arena aa = av_newarena(1 << 24);
-    av_str *objbytes = xalloc(sizeof(av_str) * (size_t)(srcs.n + objs.n + 1));
+    av_str *objbytes = xalloc(sizeof(av_str) * (size_t)(srcs.n + objs.n + 2));
     int nob = 0;
     av_module *last = 0;
     for (int i = 0; i < srcs.n; i++) {
@@ -2441,6 +2513,17 @@ int main(int argc, char **argv)
         }
     }
     if (!last) last = av_new(&aa);
+    // glibc keeps atexit in libc_nonshared.a; provide it (weak)
+    {
+        av_module *rt = av_new(&aa);
+        av_fn *f = av_func(rt, AV_S("atexit"), AV_I32);
+        av_val fn = av_param(f, AV_PTR);
+        av_ret(f, av_call(f, av_sym(f, AV_S("__cxa_atexit")), AV_I32,
+                          AV_ARGS(fn, av_int(f, AV_PTR, 0), av_int(f, AV_PTR, 0))));
+        av_symflags(rt, AV_S("atexit"), AV_WEAK);
+        objbytes[nob] = av_object(&aa, rt);
+        if (objbytes[nob].data && !isstatic) nob++;
+    }
     if (run) {
         for (int i = 0; i < libs.n; i++) {
             char *n = fmt("lib%s.so", libs.v[i]);
