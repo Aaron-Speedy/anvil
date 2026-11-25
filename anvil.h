@@ -6110,6 +6110,15 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
     case 25:  // imul
         if (nop == 1) av_f7_(a, 5, sz, av_aoprm_(dst));
         else if (nop == 2 && dst->kind == AO_REG && src->kind != AO_IMM) av_imul_(a, sz, dst->reg, av_aoprm_(src));
+        else if ((nop == 2 || nop == 3) && dst->kind == AO_REG && op[0].kind == AO_IMM) {
+            // imul $k, [r/m,] reg
+            av_rm x = nop == 3 ? av_aoprm_(&op[1]) : av_R_(dst->reg);
+            b32 small = av_fits8_(op[0].imm);
+            av_enc_(a, sz == 2 ? 0x66 : 0, sz == 8, 0, small ? 0x6b : 0x69, dst->reg, x, small ? 1 : sz == 2 ? 2 : 4);
+            if (small) av_e1_(a, op[0].imm);
+            else if (sz == 2) { av_e1_(a, op[0].imm); av_e1_(a, op[0].imm >> 8); }
+            else av_e4_(a, op[0].imm);
+        }
         else return 0;
         return 1;
     case 28: case 29: case 30: case 31: case 32: case 33: {   // shifts and rotates
@@ -6243,8 +6252,10 @@ static void av_genasm_(av_cg *g, av_ins *in, i32 at)
             taken |= 1u << r16;
         }
     }
-    // fixed registers first, then the rest
-    for (i32 pass = 0; pass < 3; pass++) {
+    // fixed registers, then free ones, then matching operands take theirs
+    static const i32 passes[] = {0, 2, 1};
+    for (i32 pi = 0; pi < 3; pi++) {
+        i32 pass = passes[pi];
         for (i32 i = 0; i < n; i++) {
             av_str c = r->op[i].cons;
             i32 fixed = -1, k = 0, tie = -1;

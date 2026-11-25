@@ -641,6 +641,7 @@ static Map labels;       // label/case statement node -> av_label id
 static Map vlasz;        // VLA semantic type -> I64 variable with its size
 static Map gnames;       // cp_sym -> link name
 static Map addrlabels;   // label statement -> index for computed goto
+static Map asmmem;       // variables named by asm memory operands
 static av_label brklbl, contlbl;
 
 // GNU C nested functions. A function whose variables nested functions
@@ -3219,7 +3220,7 @@ static void localdecl(cp_node *d)
             l->v = av_add(F, envp, I64((intptr_t)mapget(&curenv->off, s) - 1));
             mapput(&curenv->live, s, (void *)1);
         } else if (!isagg(t) && !isboxed(t) && !(s->flags & CP_YF_ADDRTAKEN) && !returns_twice
-                   && !symattr(s, "cleanup") && !symattr(s, "__block")
+                   && !symattr(s, "cleanup") && !symattr(s, "__block") && !mapget(&asmmem, s)
                    && !isvolatile(m->ty)) {
             evalvla(m->type);
             l->v = av_var(F, sty(t, m));
@@ -3715,6 +3716,18 @@ static int32_t prescan(void *ctx, cp_node *n, cp_node *parent)
             returns_twice = 1;
         }
     }
+    if (n->kind == CP_S_ASM) {   // memory operands that name variables: keep those in memory
+        for (cp_node *l = n->b; l; l = l == n->b ? n->c : 0) {
+            for (cp_node *o = l; o; o = o->next) {
+                if (o->kind != CP_S_ASMOPERAND || !o->b || !o->a) continue;
+                cp_str c = strval(o->b);
+                if (!memchr(c.data, 'm', (size_t)c.len)) continue;
+                cp_node *x = o->a;
+                while (x->kind == CP_E_CAST || (x->kind == CP_E_UNARY && x->op == CP_K_EXTENSION)) x = x->a;
+                if (x->kind == CP_E_IDENT && x->ref && x->ref->sym) mapput(&asmmem, x->ref->sym, (void *)1);
+            }
+        }
+    }
     if (n->kind == CP_E_LABELADDR && n->ref && !mapget(&addrlabels, n->ref)) {
         mapput(&addrlabels, n->ref, (void *)(intptr_t)(addrlabels.n + 1));
     }
@@ -4086,6 +4099,7 @@ static void funcdef(cp_node *d)
     mapclear(&labels);
     mapclear(&vlasz);
     mapclear(&addrlabels);
+    mapclear(&asmmem);
     returns_twice = 0;
     nvlasp = brkh = conth = 0;
     ncln = bdepth = brkc = contc = 0;
@@ -4152,7 +4166,7 @@ static void funcdef(cp_node *d)
                 MT pm = defpromote(t, m);
                 v = mcvt(v, pm, mt(t, m));
             }
-            if ((ps_->flags & CP_YF_ADDRTAKEN) || returns_twice || isvolatile(m->ty)) {
+            if ((ps_->flags & CP_YF_ADDRTAKEN) || returns_twice || isvolatile(m->ty) || mapget(&asmmem, ps_)) {
                 l->mem = 1;
                 l->v = av_local(F, av_typeof(F, v));
                 av_store(F, l->v, v);
