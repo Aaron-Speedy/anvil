@@ -1,0 +1,2492 @@
+// avcc: a C compiler built from cparse (front end) and anvil (back end)
+//
+// A demonstration of anvil: cparse preprocesses, parses and type-checks
+// C; this file walks cparse's typed tree and builds anvil functions and
+// data from it; anvil makes objects, executables, or runs the code. Only
+// the public APIs of the two libraries are used.
+//
+//   avcc [options] file.c... [file.o...]
+//     -c            compile only, to file.o (or -o)
+//     -o FILE       output name (default a.out)
+//     -run          compile and run main in process; the rest are its arguments
+//     -g            debug info
+//     -E            preprocess only
+//     -I -D -U -include -std=   as for cc (cparse's preprocessor)
+//     -l NAME       link against libNAME (shared)
+//     -static       a static executable (only for programs not using libc)
+//     -O*, -W*, -f*, -m*, -pipe and other cc flags are accepted and ignored
+//
+// See README for what is and is not supported.
+#define CPARSE_IMPLEMENTATION
+#define CPARSE_HOSTED
+#include "../../cparse/cparse.h"
+#define ANVIL_IMPLEMENTATION
+#define ANVIL_HOSTED
+#include "../anvil.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+
+// ---------------------------------------------------------------- utility
+
+static cp_unit *U;
+static av_module *M;
+static av_fn *F;
+static cp_arena CA;     // for cparse's string helpers
+static int nerrors, gdebug;
+static char const *curfile;
+
+static void *xalloc(size_t n)
+{
+    void *p = calloc(1, n ? n : 1);
+    if (!p) { fprintf(stderr, "avcc: out of memory\n"); exit(1); }
+    return p;
+}
+
+static char *xstrdup(char const *s, size_t n)
+{
+    char *r = xalloc(n + 1);
+    memcpy(r, s, n);
+    return r;
+}
+
+static char *fmt(char const *f, ...)
+{
+    va_list ap;
+    va_start(ap, f);
+    int n = vsnprintf(0, 0, f, ap);
+    va_end(ap);
+    char *s = xalloc((size_t)n + 1);
+    va_start(ap, f);
+    vsnprintf(s, (size_t)n + 1, f, ap);
+    va_end(ap);
+    return s;
+}
+
+static void error(cp_node *n, char const *f, ...)
+{
+    va_list ap;
+    va_start(ap, f);
+    if (n) {
+        cp_loc l = cp_locof(U, n);
+        fprintf(stderr, "%.*s:%d:%d: error: ", (int)l.file.len, l.file.data, l.line, l.col);
+    } else {
+        fprintf(stderr, "%s: error: ", curfile);
+    }
+    vfprintf(stderr, f, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    nerrors++;
+}
+
+static int startswith(cp_str s, char const *p)
+{
+    size_t n = strlen(p);
+    return (size_t)s.len >= n && !memcmp(s.data, p, n);
+}
+
+static av_str avs(char const *s) { av_str r = {(char *)s, (ptrdiff_t)strlen(s)}; return r; }
+
+// pointer-keyed hash map
+typedef struct { void const *k; void *v; } MapE;
+typedef struct { MapE *e; size_t cap, n; } Map;
+
+static void **mapref(Map *m, void const *k, int add)
+{
+    if (add && (m->n + 1) * 2 > m->cap) {
+        Map nm = {0, m->cap ? m->cap * 2 : 64, 0};
+        nm.e = xalloc(nm.cap * sizeof(MapE));
+        for (size_t i = 0; i < m->cap; i++) {
+            if (m->e[i].k) *mapref(&nm, m->e[i].k, 1) = m->e[i].v;
+        }
+        free(m->e);
+        *m = nm;
+    }
+    if (!m->cap) return 0;
+    size_t h = ((uintptr_t)k * 0x9e3779b97f4a7c15ull) >> 7;
+    for (size_t i = h & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
+        if (m->e[i].k == k) return &m->e[i].v;
+        if (!m->e[i].k) {
+            if (!add) return 0;
+            m->e[i].k = k;
+            m->n++;
+            return &m->e[i].v;
+        }
+    }
+}
+
+static void *mapget(Map *m, void const *k) { void **p = mapref(m, k, 0); return p ? *p : 0; }
+static void mapput(Map *m, void const *k, void *v) { *mapref(m, k, 1) = v; }
+
+static void mapclear(Map *m)
+{
+    free(m->e);
+    m->e = 0;
+    m->cap = m->n = 0;
+}
+
+// handles stored in maps
+static void *hv(av_val v) { return (void *)(intptr_t)v.id; }
+static av_val vh(void *p) { av_val v = {(int32_t)(intptr_t)p}; return v; }
+
+// ---------------------------------------------------------------- types
+
+static cp_type *ST(cp_type *t) { return t ? cp_strip(t) : 0; }
+
+static int isint(cp_type *t)  { return cp_typeis(t, CP_IS_INTEGER) || cp_typeis(t, CP_IS_ENUM); }
+static int isflt(cp_type *t)  { return cp_typeis(t, CP_IS_FLOATING); }
+static int isptr(cp_type *t)  { return cp_typeis(t, CP_IS_POINTER); }
+static int isrec(cp_type *t)  { return cp_typeis(t, CP_IS_RECORD); }
+static int isarr(cp_type *t)  { return cp_typeis(t, CP_IS_ARRAY); }
+static int isfunc(cp_type *t) { return cp_typeis(t, CP_IS_FUNC); }
+static int isvoid(cp_type *t) { return !t || cp_typeis(t, CP_IS_VOID); }
+static int isbool(cp_type *t) { return cp_typeis(t, CP_IS_BOOL); }
+static int isvla(cp_type *t)  { t = ST(t); return t && t->kind == CP_T_ARRAY && ((t->flags & CP_TF_VLA) || t->size < 0); }
+
+static int isuns(cp_type *t)
+{
+    t = ST(t);
+    if (!t) return 0;
+    if (t->kind == CP_T_POINTER) return 1;
+    if (t->kind == CP_T_ENUM) return t->base ? isuns(t->base) : 0;
+    return cp_typeis(t, CP_IS_UNSIGNED) || cp_typeis(t, CP_IS_BOOL);
+}
+
+
+// scalar anvil type of a C type (arrays and functions decay to PTR)
+static av_type sty(cp_type *t, cp_node *where)
+{
+    t = ST(t);
+    if (!t) return AV_I32;
+    switch (t->kind) {
+    case CP_T_POINTER: case CP_T_ARRAY: case CP_T_FUNC: case CP_T_BLOCKPTR: return AV_PTR;
+    case CP_T_ENUM: return t->base ? sty(t->base, where) : AV_I32;
+    case CP_T_BITINT:
+        if (t->len <= 8) return isuns(t) ? AV_U8 : AV_I8;
+        if (t->len <= 16) return isuns(t) ? AV_U16 : AV_I16;
+        if (t->len <= 32) return AV_I32;
+        if (t->len <= 64) return AV_I64;
+        break;
+    case CP_T_BUILTIN:
+        if (t->flags & CP_TF_COMPLEX) break;
+        switch (t->basic) {
+        case CP_BT_VOID: return AV_VOID;
+        case CP_BT_BOOL: case CP_BT_UCHAR: return AV_U8;
+        case CP_BT_CHAR: case CP_BT_SCHAR: return AV_I8;
+        case CP_BT_SHORT: return AV_I16;
+        case CP_BT_USHORT: return AV_U16;
+        case CP_BT_INT: case CP_BT_UINT: return AV_I32;
+        case CP_BT_LONG: case CP_BT_ULONG: case CP_BT_LLONG: case CP_BT_ULLONG: return AV_I64;
+        case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
+        case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
+        case CP_BT_NULLPTR: return AV_PTR;
+        }
+        break;
+    }
+    cp_str n = cp_typename(&CA, U, t);
+    error(where, "type '%.*s' is not supported", (int)n.len, n.data);
+    return AV_I64;
+}
+
+static Map typemap;   // record/array cp_type -> av_type + 1
+
+static av_type rect(cp_type *t, cp_node *where);
+
+// An anvil aggregate laid out like the C one: fields at cparse's offsets,
+// bit-field storage and gaps as byte arrays.
+typedef struct { av_type *f; int n, cap; int64_t at; } FieldList;
+
+static void addfield(FieldList *fl, av_type t)
+{
+    if (fl->n == fl->cap) fl->f = realloc(fl->f, sizeof(av_type) * (size_t)(fl->cap = fl->cap*2 + 8));
+    fl->f[fl->n++] = t;
+    fl->at += av_sizeof(M, t);
+}
+
+static void padto(FieldList *fl, int64_t off)
+{
+    if (off > fl->at) addfield(fl, av_array(M, AV_U8, off - fl->at));
+}
+
+static av_type mtype(cp_type *t, cp_node *where)
+{
+    t = ST(t);
+    if (isrec(t) || isarr(t)) return rect(t, where);
+    return sty(t, where);
+}
+
+static cp_field *member(cp_type *t, cp_str name);
+
+// An anonymous struct or union member is a declaration without
+// declarators; its offset is found through its first named field.
+static cp_type *anonrec(cp_node *d)
+{
+    if (d->kind != CP_D_DECL || d->list || !d->type) return 0;
+    cp_type *t = ST(d->type->sem ? d->type->sem : d->type);
+    return t && isrec(t) ? t : 0;
+}
+
+static int anonoff(cp_type *outer, cp_type *anon, int64_t *off)
+{
+    cp_field *f;
+    int32_t n = cp_fields(&CA, anon, &f);
+    if (n <= 0) return 0;
+    cp_field *g = member(outer, f[0].name);
+    if (!g) return 0;
+    *off = g->offset - f[0].offset;
+    return 1;
+}
+
+static void recfields(FieldList *fl, cp_type *t, int64_t base, cp_node *where)
+{
+    for (cp_node *d = t->members; d; d = d->next) {
+        cp_type *an = anonrec(d);
+        if (an) {
+            int64_t off;
+            if (!anonoff(t, an, &off) || base + off < fl->at) continue;
+            padto(fl, base + off);
+            addfield(fl, rect(an, where));
+            continue;
+        }
+        if (d->kind != CP_D_DECL) continue;
+        for (cp_node *m = d->list; m; m = m->next) {
+            if (m->kind != CP_D_DECLARATOR || !m->ty) continue;
+            int64_t off = base + m->offset;
+            if (m->bitwidth >= 0) {
+                if (m->bitwidth == 0) continue;
+                int64_t lo = base*8 + m->bitoffset, hi = lo + m->bitwidth;
+                int64_t b0 = lo / 8, b1 = (hi + 7) / 8;
+                if (b1 <= fl->at) continue;          // already covered
+                if (b0 < fl->at) b0 = fl->at;
+                padto(fl, b0);
+                addfield(fl, av_array(M, AV_U8, b1 - b0));
+                continue;
+            }
+            cp_type *mt = ST(m->ty);
+            if (off < fl->at) {
+                return;   // overlapping layout: give up, caller falls back
+            }
+            padto(fl, off);
+            if (isarr(mt) && mt->size == 0) continue;   // flexible array
+            addfield(fl, mtype(mt, where));
+        }
+    }
+}
+
+static av_type rect(cp_type *t, cp_node *where)
+{
+    t = ST(t);
+    void *c = mapget(&typemap, t);
+    if (c) return (av_type)(intptr_t)c - 1;
+    av_type r;
+    if (t->kind == CP_T_ARRAY) {
+        if (t->size < 0) {
+            r = av_array(M, AV_U8, 0);   // a VLA: sized at run time
+        } else {
+            av_type e = mtype(t->base, where);
+            int64_t es = av_sizeof(M, e);
+            r = av_array(M, e, es ? t->size / es : 0);
+        }
+    } else if (t->kind == CP_T_UNION) {
+        av_type f[512];
+        int n = 0;
+        for (cp_node *d = t->members; d; d = d->next) {
+            if (d->kind != CP_D_DECL) continue;
+            cp_type *an = anonrec(d);
+            if (an && n < 512) f[n++] = rect(an, where);
+            for (cp_node *m = d->list; m && n < 512; m = m->next) {
+                if (m->kind != CP_D_DECLARATOR || !m->ty) continue;
+                if (m->bitwidth >= 0) {
+                    if (m->bitwidth) f[n++] = sty(m->ty, where);
+                    continue;
+                }
+                cp_type *mt = ST(m->ty);
+                if (isarr(mt) && mt->size == 0) continue;
+                f[n++] = mtype(mt, where);
+            }
+        }
+        r = av_union(M, n, f);
+    } else if (t->kind == CP_T_STRUCT) {
+        FieldList fl = {0};
+        recfields(&fl, t, 0, where);
+        r = av_struct(M, fl.n, fl.f);
+        free(fl.f);
+    } else {
+        r = av_opaque(M, t->size > 0 ? t->size : 0, (int)(t->align > 0 ? t->align : 1));
+    }
+    int64_t size = t->size > 0 ? t->size : 0;
+    int32_t align = (int32_t)(t->align > 0 ? t->align : 1);
+    if (av_sizeof(M, r) > size && t->kind != CP_T_ARRAY) {
+        r = av_opaque(M, size, align);   // packed or odd layouts
+    }
+    if (av_alignof(M, r) < align) r = av_aligned(M, r, align);
+    if (av_sizeof(M, r) < size) {
+        av_type f[2] = {r, av_array(M, AV_U8, size - av_sizeof(M, r))};
+        r = av_struct(M, 2, f);
+        if (av_alignof(M, r) < align) r = av_aligned(M, r, align);
+    }
+    if (av_sizeof(M, r) != size) r = av_opaque(M, size, align);
+    mapput(&typemap, t, (void *)(intptr_t)(r + 1));
+    return r;
+}
+
+// value type: what an expression of type t yields after decay
+static av_type vty(cp_type *t, cp_node *where)
+{
+    t = ST(t);
+    if (isrec(t)) return AV_PTR;   // records are handled by address
+    return sty(t, where);
+}
+
+static cp_type *ptarget(cp_type *t)
+{
+    t = ST(t);
+    return t ? ST(cp_target(t)) : 0;
+}
+
+// ---------------------------------------------------------------- values
+
+static int aflt(av_type t) { return t == AV_F32 || t == AV_F64; }
+
+static av_val I64(int64_t v) { return av_int(F, AV_I64, v); }
+static av_val I32(int64_t v) { return av_int(F, AV_I32, v); }
+
+// Convert value v of C type from to C type to.
+static av_val cvt(av_val v, cp_type *from, cp_type *to, cp_node *where)
+{
+    from = ST(from);
+    to = ST(to);
+    if (isvoid(to)) return v;
+    if (isrec(to) || isrec(from)) return v;
+    av_type ft = vty(from, where), tt = vty(to, where);
+    if (isbool(to) && !isbool(from)) {
+        av_val z = isflt(from) ? av_float(F, ft, 0) : av_int(F, ft, 0);
+        return av_cast(F, AV_U8, av_ne(F, v, z));
+    }
+    if (ft == tt) return v;
+    if (aflt(ft) && aflt(tt)) return av_cast(F, tt, v);
+    if (aflt(ft)) return isuns(to) ? av_ucast(F, tt, v) : av_cast(F, tt, v);
+    return isuns(from) ? av_ucast(F, tt, v) : av_cast(F, tt, v);
+}
+
+// integer promotion of a C type (as anvil type and signedness)
+typedef struct { av_type t; int uns; } MT;
+
+static MT mt(cp_type *t, cp_node *where)
+{
+    MT r = {vty(t, where), isuns(t)};
+    return r;
+}
+
+static MT promote(MT a)
+{
+    if (a.t == AV_I8 || a.t == AV_U8 || a.t == AV_I16 || a.t == AV_U16) {
+        a.t = AV_I32;
+        a.uns = 0;
+    }
+    return a;
+}
+
+static MT common(MT a, MT b)
+{
+    if (a.t == AV_F64 || b.t == AV_F64) return (MT){AV_F64, 0};
+    if (a.t == AV_F32 || b.t == AV_F32) return (MT){AV_F32, 0};
+    a = promote(a);
+    b = promote(b);
+    if (a.t == AV_PTR || b.t == AV_PTR) return (MT){AV_PTR, 1};
+    if (a.t == b.t) return (MT){a.t, a.uns | b.uns};
+    return a.t == AV_I64 ? a : b;
+}
+
+static av_val mcvt(av_val v, MT from, MT to)
+{
+    if (from.t == to.t) return v;
+    if (aflt(from.t) && aflt(to.t)) return av_cast(F, to.t, v);
+    if (aflt(from.t)) return to.uns ? av_ucast(F, to.t, v) : av_cast(F, to.t, v);
+    return from.uns ? av_ucast(F, to.t, v) : av_cast(F, to.t, v);
+}
+
+// ---------------------------------------------------------------- function state
+
+typedef struct { int mem; av_val v; } Local;   // mem: v is the address
+static Map locals;       // cp_sym -> Local
+static Map labels;       // label/case statement node -> av_label id
+static Map vlasz;        // VLA semantic type -> I64 variable with its size
+static Map gnames;       // cp_sym -> link name
+static Map addrlabels;   // label statement -> index for computed goto
+static av_label brklbl, contlbl;
+static int returns_twice, nanon;
+static cp_type *fnret;
+static cp_node *curfn;
+
+static void stmt(cp_node *s);
+static av_val rval(cp_node *e);
+static av_val addr(cp_node *e);
+static void discard(cp_node *e);
+static void initlocal(av_val base, cp_type *t, cp_node *init);
+static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *name);
+
+static av_label lbl(cp_node *n)
+{
+    void *p = mapget(&labels, n);
+    if (p) { av_label l = {(int32_t)(intptr_t)p}; return l; }
+    av_label l = av_newlabel(F);
+    mapput(&labels, n, (void *)(intptr_t)l.id);
+    return l;
+}
+
+// a fresh label placed now: code after a jump becomes reachable again
+static void deadend(void) { av_place(F, av_newlabel(F)); }
+
+static void loc(cp_node *n)
+{
+    if (!gdebug || !n) return;
+    cp_loc l = cp_locof(U, n);
+    if (!l.line) return;
+    av_srcfile(M, (av_str){l.file.data, l.file.len});
+    av_loc(F, l.line, l.col);
+}
+
+// runtime byte size of a type
+static av_val sizeval(cp_type *t, cp_node *where)
+{
+    t = ST(t);
+    if (isvla(t)) {
+        void *p = mapget(&vlasz, t);
+        if (p) return vh(p);
+        // an array of VLAs whose length is known
+        if (t->len >= 0 && t->base) return av_mul(F, I64(t->len), sizeval(t->base, where));
+        error(where, "size of variable length array not available here");
+        return I64(1);
+    }
+    return I64(t && t->size > 0 ? t->size : (isvoid(t) || isfunc(t)) ? 1 : 0);
+}
+
+// evaluate the sizes of variable length arrays in a syntactic type
+static void evalvla(cp_type *syn)
+{
+    for (; syn; syn = syn->base) {
+        if (syn->kind == CP_T_ARRAY) {
+            evalvla(syn->base);
+            cp_type *sem = ST(syn->sem);
+            if (syn->expr && sem && isvla(sem) && !mapget(&vlasz, sem)) {
+                av_val n0 = rval(syn->expr);
+                av_val n = isuns(syn->expr->ty) ? av_ucast(F, AV_I64, n0) : av_cast(F, AV_I64, n0);
+                av_val sz = av_var(F, AV_I64);
+                av_set(F, sz, av_mul(F, n, sizeval(sem->base, syn->expr)));
+                mapput(&vlasz, sem, hv(sz));
+            }
+            return;
+        }
+        if (syn->kind != CP_T_POINTER && syn->kind != CP_T_FUNC) return;
+    }
+}
+
+
+static char const *linkname(cp_sym *s)
+{
+    char const *n = mapget(&gnames, s);
+    if (n) return n;
+    if (startswith(s->name, "__builtin_")) return xstrdup(s->name.data + 10, (size_t)s->name.len - 10);
+    return xstrdup(s->name.data, (size_t)s->name.len);
+}
+
+// ---------------------------------------------------------------- lvalues
+
+enum { LV_VAR, LV_MEM, LV_BIT };
+typedef struct { int k; av_val p; cp_type *t; int64_t boff; int bw; } LV;
+
+static av_val lvload(LV lv, cp_node *where)
+{
+    if (lv.k == LV_VAR) return lv.p;
+    av_type t = sty(lv.t, where);
+    if (lv.k == LV_MEM) {
+        if (isrec(lv.t) || isarr(lv.t)) return lv.p;
+        return av_load(F, t, lv.p);
+    }
+    // bit-field: load the bytes covering it, shift and mask in 64 bits
+    int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
+    int u = sh + lv.bw <= 8 ? 1 : sh + lv.bw <= 16 ? 2 : sh + lv.bw <= 32 ? 4 : 8;
+    av_type ut = u == 1 ? AV_U8 : u == 2 ? AV_U16 : u == 4 ? AV_I32 : AV_I64;
+    av_val p = av_add(F, lv.p, I64(b0));
+    av_val x = av_ucast(F, AV_I64, av_load(F, ut, p));
+    x = av_shl(F, x, I64(64 - sh - lv.bw));
+    x = isuns(lv.t) || isbool(lv.t) ? av_ushr(F, x, I64(64 - lv.bw)) : av_shr(F, x, I64(64 - lv.bw));
+    return av_cast(F, t, x);
+}
+
+static void lvstore(LV lv, av_val v, cp_node *where)
+{
+    if (lv.k == LV_VAR) {
+        av_set(F, lv.p, v);
+        return;
+    }
+    if (lv.k == LV_MEM) {
+        if (isrec(lv.t)) av_copy(F, lv.p, v, rect(lv.t, where));
+        else av_store(F, lv.p, v);
+        return;
+    }
+    int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
+    int u = sh + lv.bw <= 8 ? 1 : sh + lv.bw <= 16 ? 2 : sh + lv.bw <= 32 ? 4 : 8;
+    av_type ut = u == 1 ? AV_U8 : u == 2 ? AV_U16 : u == 4 ? AV_I32 : AV_I64;
+    av_val p = av_add(F, lv.p, I64(b0));
+    uint64_t mask = (lv.bw == 64 ? ~0ull : ((1ull << lv.bw) - 1)) << sh;
+    av_val x = av_ucast(F, AV_I64, av_load(F, ut, p));
+    av_val y = av_ucast(F, AV_I64, v);
+    y = av_and(F, av_shl(F, y, I64(sh)), I64((int64_t)mask));
+    x = av_or(F, av_and(F, x, I64((int64_t)~mask)), y);
+    av_store(F, p, av_cast(F, ut, x));
+}
+
+static Local *local(cp_sym *s) { return mapget(&locals, s); }
+
+// a named member of record t (anonymous members flattened), cached
+typedef struct { cp_field *f; int32_t n; } Fields;
+static Map fieldmap;
+
+static cp_field *member(cp_type *t, cp_str name)
+{
+    t = ST(t);
+    Fields *fs = mapget(&fieldmap, t);
+    if (!fs) {
+        fs = xalloc(sizeof(*fs));
+        fs->n = cp_fields(&CA, t, &fs->f);
+        mapput(&fieldmap, t, fs);
+    }
+    for (int32_t i = 0; i < fs->n; i++) {
+        cp_field *f = &fs->f[i];
+        if (f->name.len == name.len && !memcmp(f->name.data, name.data, (size_t)name.len)) return f;
+    }
+    return 0;
+}
+
+static LV lval(cp_node *e)
+{
+    LV lv = {LV_MEM, AV_NONE, e->ty, 0, 0};
+    switch (e->kind) {
+    case CP_E_IDENT: {
+        cp_sym *s = e->ref ? e->ref->sym : e->sym;
+        Local *l = s ? local(s) : 0;
+        if (l) {
+            lv.k = l->mem ? LV_MEM : LV_VAR;
+            lv.p = l->v;
+            return lv;
+        }
+        if (!s) {
+            error(e, "undeclared identifier '%.*s'", (int)e->text.len, e->text.data);
+            lv.k = LV_VAR;
+            lv.p = av_var(F, vty(e->ty, e));
+            return lv;
+        }
+        lv.p = av_sym(F, avs(linkname(s)));
+        return lv;
+    }
+    case CP_E_INDEX: {
+        cp_node *a = e->a, *b = e->b;
+        if (!isptr(a->ty) && !isarr(a->ty)) { cp_node *t = a; a = b; b = t; }
+        av_val base = rval(a);
+        av_val i = rval(b);
+        i = isuns(b->ty) ? av_ucast(F, AV_I64, i) : av_cast(F, AV_I64, i);
+        av_val es = sizeval(ptarget(a->ty), e);
+        lv.p = av_add(F, base, av_mul(F, i, es));
+        return lv;
+    }
+    case CP_E_MEMBER: {
+        av_val base;
+        cp_type *rt;
+        if (e->op == CP_ARROW) {
+            base = rval(e->a);
+            rt = ptarget(e->a->ty);
+        } else {
+            base = addr(e->a);
+            rt = ST(e->a->ty);
+        }
+        cp_field *f = member(rt, e->text);
+        int64_t off = f ? f->offset : 0;
+        if (!f) error(e, "no member '%.*s'", (int)e->text.len, e->text.data);
+        if (f && f->bitwidth >= 0) {
+            lv.k = LV_BIT;
+            lv.p = base;
+            lv.boff = f->bitoffset;
+            lv.bw = f->bitwidth;
+            return lv;
+        }
+        lv.p = off ? av_add(F, base, I64(off)) : base;
+        return lv;
+    }
+    case CP_E_UNARY:
+        if (e->op == CP_STAR) {
+            lv.p = rval(e->a);
+            return lv;
+        }
+        if (e->op == CP_K_EXTENSION) return lval(e->a);
+        break;
+    case CP_E_COMPOUND: case CP_E_STRING: case CP_E_CALL: case CP_E_STMTEXPR:
+    case CP_E_COND: case CP_E_ASSIGN: case CP_E_COMMA: case CP_E_CAST:
+        lv.p = addr(e);
+        return lv;
+    case CP_E_GENERIC:
+        if (e->ref) return lval(e->ref->a);
+        break;
+    }
+    error(e, "not an lvalue");
+    lv.k = LV_VAR;
+    lv.p = av_var(F, AV_I64);
+    return lv;
+}
+
+// address of an object: lvalues, records and arrays, string literals
+static av_val addr(cp_node *e)
+{
+    cp_type *t = ST(e->ty);
+    switch (e->kind) {
+    case CP_E_STRING: {
+        char const *n = staticobj(t, e, AV_STATIC | AV_RDONLY, 0);
+        return av_sym(F, avs(n));
+    }
+    case CP_E_COMPOUND: {
+        if (!F) break;
+        av_val p = av_local(F, rect(t, e));
+        if (isrec(t) || isarr(t)) initlocal(p, t, e->a);
+        else initlocal(p, t, e->a);
+        return p;
+    }
+    case CP_E_CALL: case CP_E_STMTEXPR: case CP_E_COND: case CP_E_ASSIGN: case CP_E_COMMA:
+    case CP_E_CAST: {
+        if (isrec(t)) return rval(e);
+        // a scalar rvalue whose address is needed: spill it
+        av_val v = rval(e);
+        av_val p = av_local(F, sty(t, e));
+        av_store(F, p, v);
+        return p;
+    }
+    case CP_E_IDENT: {
+        cp_sym *s = e->ref ? e->ref->sym : 0;
+        if (s && s->kind == CP_SYM_FUNC) return av_sym(F, avs(linkname(s)));
+        break;
+    }
+    case CP_E_UNARY:
+        if (e->op == CP_STAR && isfunc(t)) return rval(e->a);
+        break;
+    }
+    LV lv = lval(e);
+    if (lv.k == LV_VAR) {
+        error(e, "internal: address of a register variable");
+        return av_local(F, AV_I64);
+    }
+    if (lv.k == LV_BIT) error(e, "address of a bit-field");
+    return lv.p;
+}
+
+// ---------------------------------------------------------------- expressions
+
+static int isptrlike(cp_type *t) { t = ST(t); return isptr(t) || isarr(t) || isfunc(t); }
+
+static av_val zero(av_type t) { return aflt(t) ? av_float(F, t, 0) : av_int(F, t, 0); }
+
+// value as a branch condition (nonzero test)
+static av_val truth(av_val v, cp_type *t, cp_node *where)
+{
+    av_type at = vty(t, where);
+    if (aflt(at)) return av_ne(F, v, zero(at));
+    return v;
+}
+
+static void cond(cp_node *e, av_label t, av_label f);
+
+static av_val boolval(cp_node *e)
+{
+    av_label t = av_newlabel(F), f = av_newlabel(F), done = av_newlabel(F);
+    av_val r = av_var(F, AV_I32);
+    cond(e, t, f);
+    av_place(F, t);
+    av_set(F, r, I32(1));
+    av_jmp(F, done);
+    av_place(F, f);
+    av_set(F, r, I32(0));
+    av_place(F, done);
+    return r;
+}
+
+static void cond(cp_node *e, av_label t, av_label f)
+{
+    if (e->isconst == 1) {
+        av_jmp(F, e->cval ? t : f);
+        deadend();
+        return;
+    }
+    if (e->kind == CP_E_BINARY && (e->op == CP_ANDAND || e->op == CP_OROR)) {
+        av_label mid = av_newlabel(F);
+        if (e->op == CP_ANDAND) cond(e->a, mid, f);
+        else cond(e->a, t, mid);
+        av_place(F, mid);
+        cond(e->b, t, f);
+        return;
+    }
+    if (e->kind == CP_E_UNARY && e->op == CP_NOT) {
+        cond(e->a, f, t);
+        return;
+    }
+    av_val v = truth(rval(e), e->ty, e);
+    av_br(F, v, t, f);
+    deadend();
+}
+
+static int cmpop(int op, int uns)
+{
+    switch (op) {
+    case CP_EQ: return AV_EQ;
+    case CP_NE: return AV_NE;
+    case CP_LT: return uns ? AV_ULT : AV_LT;
+    case CP_LE: return uns ? AV_ULE : AV_LE;
+    case CP_GT: return uns ? AV_UGT : AV_GT;
+    default:    return uns ? AV_UGE : AV_GE;
+    }
+}
+
+// a op b in machine type m (operands already converted)
+static av_val arith(int op, av_val a, av_val b, MT m, cp_node *where)
+{
+    switch (op) {
+    case CP_PLUS: case CP_ADDEQ:   return av_add(F, a, b);
+    case CP_MINUS: case CP_SUBEQ:  return av_sub(F, a, b);
+    case CP_STAR: case CP_MULEQ:   return av_mul(F, a, b);
+    case CP_SLASH: case CP_DIVEQ:  return m.uns && !aflt(m.t) ? av_udiv(F, a, b) : av_div(F, a, b);
+    case CP_PERCENT: case CP_MODEQ: return m.uns ? av_urem(F, a, b) : av_rem(F, a, b);
+    case CP_AMP: case CP_ANDEQ:    return av_and(F, a, b);
+    case CP_OR: case CP_OREQ:      return av_or(F, a, b);
+    case CP_XOR: case CP_XOREQ:    return av_xor(F, a, b);
+    case CP_SHL: case CP_SHLEQ:    return av_shl(F, a, b);
+    case CP_SHR: case CP_SHREQ:    return m.uns ? av_ushr(F, a, b) : av_shr(F, a, b);
+    }
+    error(where, "unsupported operator");
+    return a;
+}
+
+static av_val toi64(av_val v, cp_type *t)
+{
+    return isuns(t) ? av_ucast(F, AV_I64, v) : av_cast(F, AV_I64, v);
+}
+
+// pointer p plus or minus integer i (of type it), scaled by the pointee
+static av_val ptradd(av_val p, cp_type *pt, av_val i, cp_type *it, int sub, cp_node *where)
+{
+    av_val off = av_mul(F, toi64(i, it), sizeval(ptarget(pt), where));
+    return sub ? av_sub(F, p, off) : av_add(F, p, off);
+}
+
+static av_val binary(cp_node *e)
+{
+    int op = e->op;
+    cp_node *a = e->a, *b = e->b;
+    if (op == CP_ANDAND || op == CP_OROR) return boolval(e);
+    if (op == CP_PLUS || op == CP_MINUS) {
+        int pa = isptrlike(a->ty), pb = isptrlike(b->ty);
+        if (pa && pb) {
+            av_val d = av_sub(F, av_cast(F, AV_I64, rval(a)), av_cast(F, AV_I64, rval(b)));
+            return av_div(F, d, sizeval(ptarget(a->ty), e));
+        }
+        if (pa) { av_val p = rval(a); return ptradd(p, a->ty, rval(b), b->ty, op == CP_MINUS, e); }
+        if (pb) { av_val i = rval(a); return ptradd(rval(b), b->ty, i, a->ty, 0, e); }
+    }
+    if (op == CP_EQ || op == CP_NE || op == CP_LT || op == CP_LE || op == CP_GT || op == CP_GE) {
+        MT ma = mt(a->ty, a), mb = mt(b->ty, b);
+        if (isptrlike(a->ty) || isptrlike(b->ty)) {
+            ma.t = isptrlike(a->ty) ? AV_PTR : ma.t;
+            mb.t = isptrlike(b->ty) ? AV_PTR : mb.t;
+            MT c = {AV_PTR, 1};
+            av_val x = mcvt(rval(a), ma, c);
+            av_val y = mcvt(rval(b), mb, c);
+            return av_cmp(F, cmpop(op, 1), x, y);
+        }
+        MT c = common(ma, mb);
+        av_val x = mcvt(rval(a), ma, c);
+        av_val y = mcvt(rval(b), mb, c);
+        return av_cmp(F, cmpop(op, c.uns && !aflt(c.t)), x, y);
+    }
+    MT r = mt(e->ty, e);
+    if (op == CP_SHL || op == CP_SHR) {
+        av_val x = mcvt(rval(a), mt(a->ty, a), r);
+        av_val y = rval(b);
+        MT mb = promote(mt(b->ty, b));
+        y = mcvt(y, mt(b->ty, b), mb);
+        return arith(op, x, y, r, e);
+    }
+    av_val x = mcvt(rval(a), mt(a->ty, a), r);
+    av_val y = mcvt(rval(b), mt(b->ty, b), r);
+    return arith(op, x, y, r, e);
+}
+
+// lhs op= rhs, ++ and --; returns the new value (or old for postfix)
+static av_val update(cp_node *e, cp_node *lhs, int op, cp_node *rhs, int post)
+{
+    LV lv = lval(lhs);
+    cp_type *lt = ST(lhs->ty);
+    av_val old = lvload(lv, lhs);
+    av_val nv;
+    if (isptr(lt)) {
+        av_val i;
+        cp_type *it;
+        if (rhs) { i = rval(rhs); it = rhs->ty; }
+        else { i = I64(1); it = 0; }
+        nv = ptradd(old, lt, i, it, op == CP_SUBEQ || op == CP_DEC, e);
+    } else if (isbool(lt) && !rhs) {
+        nv = op == CP_INC ? av_int(F, AV_U8, 1)
+                          : av_cast(F, AV_U8, av_eq(F, av_cast(F, AV_I32, old), I32(0)));
+    } else {
+        MT ml = mt(lt, lhs), c;
+        av_val y;
+        if (!rhs) {
+            c = promote(ml);
+            y = aflt(c.t) ? av_float(F, c.t, 1) : av_int(F, c.t, 1);
+            op = op == CP_INC ? CP_ADDEQ : CP_SUBEQ;
+        } else if (op == CP_SHLEQ || op == CP_SHREQ) {
+            c = promote(ml);
+            MT mb = promote(mt(rhs->ty, rhs));
+            y = mcvt(rval(rhs), mt(rhs->ty, rhs), mb);
+        } else {
+            MT mr = mt(rhs->ty, rhs);
+            c = common(ml, mr);
+            y = mcvt(rval(rhs), mr, c);
+        }
+        av_val r = arith(op, mcvt(old, ml, c), y, c, e);
+        if (isbool(lt)) {
+            nv = av_cast(F, AV_U8, av_ne(F, r, zero(c.t)));
+        } else {
+            nv = mcvt(r, c, ml);
+        }
+    }
+    if (post && lv.k == LV_VAR) {
+        av_val keep = av_var(F, av_typeof(F, old));
+        av_set(F, keep, old);
+        old = keep;
+    }
+    lvstore(lv, nv, e);
+    return post ? old : nv;
+}
+
+static av_val assign(cp_node *e)
+{
+    if (e->op != CP_ASSIGN) return update(e, e->a, e->op, e->b, 0);
+    cp_type *lt = ST(e->a->ty);
+    if (isrec(lt)) {
+        av_val src = rval(e->b);
+        av_val dst = addr(e->a);
+        av_copy(F, dst, src, rect(lt, e));
+        return dst;
+    }
+    LV lv = lval(e->a);
+    av_val v = cvt(rval(e->b), e->b->ty, lt, e);
+    if (lv.k == LV_BIT) {
+        // the value of the assignment is the truncated one
+        lvstore(lv, v, e);
+        return lvload(lv, e);
+    }
+    lvstore(lv, v, e);
+    return v;
+}
+
+// ---------------------------------------------------------------- calls
+
+static int namedis(cp_node *callee, char const *name)
+{
+    if (!callee || callee->kind != CP_E_IDENT) return 0;
+    size_t n = strlen(name);
+    return (size_t)callee->text.len == n && !memcmp(callee->text.data, name, n);
+}
+
+
+static cp_node *argn(cp_node *e, int i)
+{
+    cp_node *a = e->list;
+    while (a && i--) a = a->next;
+    return a;
+}
+
+static MT defpromote(cp_type *t, cp_node *where)
+{
+    MT m = mt(t, where);
+    if (m.t == AV_F32) m.t = AV_F64;
+    return promote(m);
+}
+
+static av_val builtin(cp_node *e, int *done);
+
+static av_val call(cp_node *e)
+{
+    int done = 0;
+    av_val r = builtin(e, &done);
+    if (done) return r;
+    cp_node *c = e->a;
+    cp_type *ct = ST(c->ty);
+    cp_type *ft = isptr(ct) ? ptarget(ct) : ct;
+    av_val callee;
+    cp_sym *cs = c->kind == CP_E_IDENT && c->ref ? c->ref->sym : 0;
+    if (cs && cs->kind == CP_SYM_FUNC) callee = av_sym(F, avs(linkname(cs)));
+    else if (c->kind == CP_E_IDENT && !c->ref) {
+        callee = av_sym(F, avs(xstrdup(c->text.data, (size_t)c->text.len)));   // implicit
+    } else callee = rval(c);
+    int n = 0;
+    for (cp_node *a = e->list; a; a = a->next) n++;
+    av_val *args = xalloc(sizeof(av_val) * (size_t)(n + 1));
+    int proto = ft && ft->kind == CP_T_FUNC && !(ft->flags & CP_TF_NOPROTO);
+    int i = 0;
+    for (cp_node *a = e->list; a; a = a->next, i++) {
+        cp_type *at = ST(a->ty);
+        if (isrec(at)) {
+            args[i] = av_load(F, rect(at, a), rval(a));
+        } else if (proto && i < ft->nargs) {
+            cp_type *pt = ST(ft->args[i]);
+            if (isarr(pt)) pt = 0;   // adjusted to a pointer
+            args[i] = pt ? cvt(rval(a), at, pt, a) : rval(a);
+        } else {
+            args[i] = mcvt(rval(a), mt(at, a), defpromote(at, a));
+        }
+    }
+    cp_type *rt = ft && ft->kind == CP_T_FUNC ? ST(ft->base) : 0;
+    av_type art = isvoid(rt) ? AV_VOID : isrec(rt) ? rect(rt, e) : sty(rt, e);
+    r = av_call(F, callee, art, n, args);
+    free(args);
+    if (isrec(rt)) return av_addrof(F, r);
+    if (isvoid(rt)) return av_int(F, AV_I32, 0);
+    return r;
+}
+
+// ---------------------------------------------------------------- builtins
+
+// loop helpers for the bit-counting builtins: x is I64, bits its width
+static av_val countbits(int kind, av_val x, int bits)
+{
+    // kind: 0 popcount, 1 ctz, 2 clz
+    av_val v = av_var(F, AV_I64), n = av_var(F, AV_I64);
+    av_set(F, v, x);
+    av_set(F, n, I64(0));
+    if (kind == 2 && bits < 64) av_set(F, v, av_shl(F, v, I64(64 - bits)));
+    av_loop(F);
+    if (kind == 0) {
+        av_breakif(F, av_eq(F, v, I64(0)));
+        av_set(F, v, av_and(F, v, av_sub(F, v, I64(1))));
+    } else if (kind == 1) {
+        av_breakif(F, av_ne(F, av_and(F, v, I64(1)), I64(0)));
+        av_breakif(F, av_ge(F, n, I64(bits)));
+        av_set(F, v, av_ushr(F, v, I64(1)));
+    } else {
+        av_breakif(F, av_lt(F, v, I64(0)));
+        av_breakif(F, av_ge(F, n, I64(bits)));
+        av_set(F, v, av_shl(F, v, I64(1)));
+    }
+    av_set(F, n, av_add(F, n, I64(1)));
+    av_end(F);
+    return av_cast(F, AV_I32, n);
+}
+
+static av_val bswap(av_val x, int bytes)
+{
+    av_val r = I64(0);
+    for (int i = 0; i < bytes; i++) {
+        av_val b = av_and(F, av_ushr(F, x, I64(8*i)), I64(0xff));
+        r = av_or(F, r, av_shl(F, b, I64(8*(bytes - 1 - i))));
+    }
+    return r;
+}
+
+static char const *libcbuiltins[] = {
+    "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp",
+    "strcpy", "strncpy", "strcat", "strncat", "strchr", "strrchr", "strstr", "strdup",
+    "abort", "exit", "_exit", "malloc", "calloc", "realloc", "free", "printf", "fprintf",
+    "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf", "puts", "putchar",
+    "fputs", "fputc", "fwrite", "abs", "labs", "llabs", "sqrt", "sqrtf", "sin", "cos", "tan",
+    "exp", "log", "log2", "log10", "pow", "floor", "ceil", "round", "trunc", "fmod", "fmin",
+    "fmax", "floorf", "ceilf", "roundf", "truncf", "fabsf", "fabs", "copysign", "copysignf",
+    "isdigit", "isalpha", "isspace", "toupper", "tolower", "ldexp", "frexp", "modf", "atan2",
+    "asin", "acos", "atan", "sinh", "cosh", "tanh", "hypot", "cbrt", "expm1", "log1p",
+    "strspn", "strcspn", "strpbrk", "bzero", "stpcpy", "mempcpy", "index", "rindex", 0,
+};
+
+// atomic and __sync builtins, not atomic: a single-threaded rendering
+static av_val atomicop(cp_node *e, cp_str name, int *done)
+{
+    char n[64];
+    if (name.len >= 64) return AV_NONE;
+    memcpy(n, name.data, (size_t)name.len);
+    n[name.len] = 0;
+    cp_node *a0 = argn(e, 0), *a1 = argn(e, 1), *a2 = argn(e, 2);
+    if (!strcmp(n, "__sync_synchronize") || !strcmp(n, "__atomic_thread_fence")
+            || !strcmp(n, "__atomic_signal_fence")) {
+        if (a0) discard(a0);
+        *done = 1;
+        return I32(0);
+    }
+    if (!a0) return AV_NONE;
+    cp_type *pt = ptarget(a0->ty);
+    if (!pt || (!isint(pt) && !isptr(pt))) return AV_NONE;
+    av_type t = sty(pt, e);
+    MT m = mt(pt, e);
+    static const struct { char const *name; int op, fetchfirst; } rmw[] = {
+        {"add", CP_PLUS, 1}, {"sub", CP_MINUS, 1}, {"or", CP_OR, 1}, {"and", CP_AMP, 1},
+        {"xor", CP_XOR, 1}, {"nand", 0, 1},
+    };
+    for (int k = 0; k < 6; k++) {
+        char f1[48], f2[48], f3[48], f4[48];
+        snprintf(f1, sizeof f1, "__sync_fetch_and_%s", rmw[k].name);
+        snprintf(f2, sizeof f2, "__sync_%s_and_fetch", rmw[k].name);
+        snprintf(f3, sizeof f3, "__atomic_fetch_%s", rmw[k].name);
+        snprintf(f4, sizeof f4, "__atomic_%s_fetch", rmw[k].name);
+        int fetchfirst = !strcmp(n, f1) || !strcmp(n, f3);
+        if (!fetchfirst && strcmp(n, f2) && strcmp(n, f4)) continue;
+        av_val p = rval(a0);
+        av_val v = mcvt(rval(a1), mt(a1->ty, a1), m);
+        if (a2) discard(a2);
+        av_val old = av_load(F, t, p);
+        av_val nv;
+        if (!rmw[k].op) nv = av_not(F, av_and(F, old, v));
+        else if (isptr(pt)) nv = rmw[k].op == CP_PLUS ? av_add(F, old, v) : av_sub(F, old, v);
+        else nv = arith(rmw[k].op, old, v, m, e);
+        av_store(F, p, nv);
+        *done = 1;
+        return fetchfirst ? old : nv;
+    }
+    if (!strcmp(n, "__atomic_load_n") || !strcmp(n, "__atomic_load")) {
+        av_val p = rval(a0);
+        av_val v = av_load(F, t, p);
+        *done = 1;
+        if (n[13] == 0 && a1) {   // __atomic_load(p, ret, order)
+            av_store(F, rval(a1), v);
+            return I32(0);
+        }
+        return v;
+    }
+    if (!strcmp(n, "__atomic_store_n") || !strcmp(n, "__atomic_store")
+            || !strcmp(n, "__sync_lock_release")) {
+        av_val p = rval(a0);
+        av_val v;
+        if (n[2] == 's' && n[7] == 'l') v = av_int(F, t, 0);
+        else if (!strcmp(n, "__atomic_store")) v = av_load(F, t, rval(a1));
+        else v = mcvt(rval(a1), mt(a1->ty, a1), m);
+        av_store(F, p, v);
+        *done = 1;
+        return I32(0);
+    }
+    if (!strcmp(n, "__atomic_exchange_n") || !strcmp(n, "__sync_lock_test_and_set")) {
+        av_val p = rval(a0);
+        av_val v = mcvt(rval(a1), mt(a1->ty, a1), m);
+        av_val old = av_load(F, t, p);
+        av_store(F, p, v);
+        *done = 1;
+        return old;
+    }
+    if (!strcmp(n, "__sync_bool_compare_and_swap") || !strcmp(n, "__sync_val_compare_and_swap")
+            || !strcmp(n, "__atomic_compare_exchange_n") || !strcmp(n, "__atomic_compare_exchange")) {
+        int atomic = n[2] == 'a';
+        av_val p = rval(a0);
+        av_val expp = atomic ? rval(a1) : AV_NONE;
+        av_val expected = atomic ? av_load(F, t, expp) : mcvt(rval(a1), mt(a1->ty, a1), m);
+        av_val desired = !strcmp(n, "__atomic_compare_exchange") ? av_load(F, t, rval(a2))
+                       : mcvt(rval(a2), mt(a2->ty, a2), m);
+        for (cp_node *x = argn(e, 3); x; x = x->next) discard(x);
+        av_val old = av_load(F, t, p);
+        av_val ok = av_eq(F, old, expected);
+        av_if(F, ok);
+            av_store(F, p, desired);
+        if (atomic) {
+        av_else(F);
+            av_store(F, expp, old);
+        }
+        av_end(F);
+        *done = 1;
+        return n[7] == 'v' ? old : ok;
+    }
+    return AV_NONE;
+}
+
+static av_val builtin(cp_node *e, int *done)
+{
+    cp_node *c = e->a;
+    if (!c || c->kind != CP_E_IDENT) return AV_NONE;
+    cp_str name = c->text;
+    cp_node *a0 = argn(e, 0), *a1 = argn(e, 1);
+    *done = 1;
+    if (namedis(c, "__builtin_va_start") || namedis(c, "__builtin_c23_va_start")) {
+        av_vastart(F, rval(a0));
+        return I32(0);
+    }
+    if (namedis(c, "__builtin_va_end")) { discard(a0); return I32(0); }
+    if (namedis(c, "__builtin_va_copy")) {
+        av_val d = rval(a0);
+        av_copy(F, d, rval(a1), AV_VALIST);
+        return I32(0);
+    }
+    if (namedis(c, "__builtin_va_arg")) {
+        cp_type *t = ST(e->ty);
+        av_val ap = rval(a0);
+        if (isrec(t)) {
+            error(e, "va_arg of a struct or union is not supported");
+            return av_local(F, rect(t, e));
+        }
+        return av_vaarg(F, sty(t, e), ap);
+    }
+    if (namedis(c, "__builtin_expect") || namedis(c, "__builtin_expect_with_probability")
+            || namedis(c, "__builtin_assume_aligned")) {
+        av_val v = rval(a0);
+        for (cp_node *x = a1; x; x = x->next) discard(x);
+        return cvt(v, a0->ty, e->ty, e);
+    }
+    if (namedis(c, "__builtin_unreachable") || namedis(c, "__builtin_trap")) {
+        av_unreachable(F);
+        deadend();
+        return I32(0);
+    }
+    if (namedis(c, "__builtin_alloca") || namedis(c, "alloca")
+            || namedis(c, "__builtin_alloca_with_align")) {
+        return av_alloca(F, toi64(rval(a0), a0->ty), 16);
+    }
+    if (namedis(c, "__builtin_constant_p")) return I32(a0 && a0->isconst ? 1 : 0);
+    if (startswith(name, "__builtin_bswap")) {
+        int bits = atoi(name.data + 15);
+        av_val x = av_ucast(F, AV_I64, rval(a0));
+        return av_cast(F, sty(e->ty, e), bswap(x, bits / 8));
+    }
+    if (namedis(c, "__builtin_popcount") || namedis(c, "__builtin_popcountl")
+            || namedis(c, "__builtin_popcountll") || namedis(c, "__builtin_ctz")
+            || namedis(c, "__builtin_ctzl") || namedis(c, "__builtin_ctzll")
+            || namedis(c, "__builtin_clz") || namedis(c, "__builtin_clzl")
+            || namedis(c, "__builtin_clzll") || namedis(c, "__builtin_ffs")
+            || namedis(c, "__builtin_ffsl") || namedis(c, "__builtin_ffsll")
+            || namedis(c, "__builtin_parity") || namedis(c, "__builtin_parityl")
+            || namedis(c, "__builtin_parityll")) {
+        int bits = (int)ST(a0->ty)->size * 8;
+        av_val x = av_ucast(F, AV_I64, rval(a0));
+        char k = name.data[10];
+        if (k == 'p' && name.data[11] == 'o') return countbits(0, x, bits);
+        if (k == 'p') return av_and(F, countbits(0, x, bits), I32(1));
+        if (k == 'c' && name.data[11] == 't') return countbits(1, x, bits);
+        if (k == 'c') return countbits(2, x, bits);
+        av_val r = av_var(F, AV_I32);
+        av_set(F, r, I32(0));
+        av_if(F, av_ne(F, x, I64(0)));
+            av_set(F, r, av_add(F, countbits(1, x, bits), I32(1)));
+        av_end(F);
+        return r;
+    }
+    if (namedis(c, "__builtin_isnan")) {
+        av_val x = rval(a0);
+        return av_ne(F, x, x);
+    }
+    if (namedis(c, "__builtin_isinf") || namedis(c, "__builtin_isinf_sign")
+            || namedis(c, "__builtin_isfinite") || namedis(c, "__builtin_signbit")
+            || namedis(c, "__builtin_signbitf") || namedis(c, "__builtin_fabs")
+            || namedis(c, "__builtin_fabsf")) {
+        av_val x = rval(a0);
+        x = sty(a0->ty, e) == AV_F32 ? av_cast(F, AV_F64, x) : x;
+        av_val bits = av_bitcast(F, AV_I64, x);
+        av_val mag = av_and(F, bits, I64(INT64_MAX));
+        av_val inf = I64(0x7ff0000000000000);
+        if (name.data[10] == 'f') {
+            av_val r = av_bitcast(F, AV_F64, mag);
+            return sty(e->ty, e) == AV_F32 ? av_cast(F, AV_F32, r) : r;
+        }
+        if (name.data[10] == 's') return av_cast(F, AV_I32, av_ushr(F, bits, I64(63)));
+        if (name.data[12] == 'f') return av_lt(F, mag, inf);
+        av_val isinf = av_eq(F, mag, inf);
+        if (name.len > 18) {   // isinf_sign
+            av_val neg = av_lt(F, bits, I64(0));
+            return av_mul(F, isinf, av_sub(F, I32(1), av_mul(F, neg, I32(2))));
+        }
+        return isinf;
+    }
+    if (namedis(c, "__builtin_huge_val") || namedis(c, "__builtin_inf")) return av_float(F, AV_F64, 1e308 * 10);
+    if (namedis(c, "__builtin_huge_valf") || namedis(c, "__builtin_inff")) return av_float(F, AV_F32, 1e308 * 10);
+    if (namedis(c, "__builtin_nan")) return av_bitcast(F, AV_F64, I64(0x7ff8000000000000));
+    if (namedis(c, "__builtin_nanf")) return av_bitcast(F, AV_F32, I32(0x7fc00000));
+    if (namedis(c, "__builtin_frame_address") || namedis(c, "__builtin_return_address")) {
+        error(e, "%.*s is not supported", (int)name.len, name.data);
+        return av_int(F, AV_PTR, 0);
+    }
+    if (namedis(c, "__builtin_add_overflow") || namedis(c, "__builtin_sub_overflow")
+            || namedis(c, "__builtin_mul_overflow")) {
+        // compute in 64 bits; check the result fits the destination
+        cp_node *a2 = argn(e, 2);
+        cp_type *rt = ptarget(a2->ty);
+        av_val x = toi64(rval(a0), a0->ty), y = toi64(rval(a1), a1->ty);
+        av_val p = rval(a2);
+        char k = name.data[10];
+        av_val r = k == 'a' ? av_add(F, x, y) : k == 's' ? av_sub(F, x, y) : av_mul(F, x, y);
+        av_val res = av_cast(F, sty(rt, e), r);
+        av_store(F, p, res);
+        av_val back = toi64(res, rt);
+        av_val ovf = av_ne(F, back, r);
+        if (ST(rt)->size == 8 || ST(a0->ty)->size == 8 || ST(a1->ty)->size == 8) {
+            // 64-bit operands: detect wraparound of the 64-bit operation itself
+            int uns = isuns(rt);
+            av_val o = av_var(F, AV_I32);
+            av_set(F, o, ovf);
+            if (k == 'a') {
+                if (uns) av_set(F, o, av_or(F, o, av_ult(F, r, x)));
+                else av_set(F, o, av_or(F, o, av_lt(F, av_and(F, av_xor(F, r, x), av_xor(F, r, y)), I64(0))));
+            } else if (k == 's') {
+                if (uns) av_set(F, o, av_or(F, o, av_ult(F, x, y)));
+                else av_set(F, o, av_or(F, o, av_lt(F, av_and(F, av_xor(F, x, y), av_xor(F, x, r)), I64(0))));
+            } else {
+                av_if(F, av_ne(F, x, I64(0)));
+                    av_val q = uns ? av_udiv(F, r, x) : av_div(F, r, x);
+                    av_set(F, o, av_or(F, o, av_ne(F, q, y)));
+                    if (!uns) av_set(F, o, av_or(F, o, av_and(F, av_eq(F, x, I64(-1)),
+                                                            av_eq(F, y, I64(INT64_MIN)))));
+                av_end(F);
+            }
+            return o;
+        }
+        return ovf;
+    }
+    *done = 0;
+    av_val r = atomicop(e, name, done);
+    if (*done) return r;
+    // __builtin_foo: the C library's foo
+    if (startswith(name, "__builtin_")) {
+        for (int i = 0; libcbuiltins[i]; i++) {
+            if ((size_t)name.len == 10 + strlen(libcbuiltins[i])
+                    && !memcmp(name.data + 10, libcbuiltins[i], (size_t)name.len - 10)) {
+                return AV_NONE;   // handled as a call: see linkname
+            }
+        }
+        cp_sym *s = c->ref ? c->ref->sym : 0;
+        if (!s || (s->flags & CP_YF_IMPLICIT)) {
+            *done = 1;
+            error(e, "builtin %.*s is not supported", (int)name.len, name.data);
+            return av_int(F, vty(e->ty, e) ? vty(e->ty, e) : AV_I32, 0);
+        }
+    }
+    return AV_NONE;
+}
+
+// ---------------------------------------------------------------- rvalues
+
+static av_val stmtexpr(cp_node *e);
+
+static av_val condexpr(cp_node *e)
+{
+    cp_type *t = ST(e->ty);
+    int isv = isvoid(t);
+    av_type rt = isv ? AV_I32 : vty(t, e);
+    av_val r = av_var(F, rt);
+    av_label yes = av_newlabel(F), no = av_newlabel(F), done = av_newlabel(F);
+    if (!e->b) {   // a ?: c
+        av_val x = rval(e->a);
+        av_set(F, r, isv ? I32(0) : cvt(x, e->a->ty, t, e));
+        av_br(F, truth(x, e->a->ty, e), done, no);
+    } else {
+        cond(e->a, yes, no);
+        av_place(F, yes);
+        if (isv) discard(e->b);
+        else av_set(F, r, cvt(rval(e->b), e->b->ty, t, e));
+        av_jmp(F, done);
+    }
+    av_place(F, no);
+    if (isv) discard(e->c);
+    else av_set(F, r, cvt(rval(e->c), e->c->ty, t, e));
+    av_place(F, done);
+    return r;
+}
+
+static av_val floatlit(cp_node *e)
+{
+    char buf[128];
+    size_t n = (size_t)e->text.len < sizeof(buf) - 1 ? (size_t)e->text.len : sizeof(buf) - 1;
+    memcpy(buf, e->text.data, n);
+    buf[n] = 0;
+    return av_float(F, vty(e->ty, e), strtod(buf, 0));
+}
+
+static av_val rval(cp_node *e)
+{
+    cp_type *t = ST(e->ty);
+    if (e->isconst == 1 && t && (isint(t) || isptr(t))) return av_int(F, vty(t, e), e->cval);
+    if (e->isconst == 2 && t && isflt(t)) return av_float(F, vty(t, e), e->fval);
+    switch (e->kind) {
+    case CP_E_IDENT: {
+        cp_sym *s = e->ref ? e->ref->sym : 0;
+        if (isarr(t) || isrec(t) || (s && s->kind == CP_SYM_FUNC) || isfunc(t)) return addr(e);
+        return lvload(lval(e), e);
+    }
+    case CP_E_INT: case CP_E_CHAR: return av_int(F, vty(t, e), e->ival);
+    case CP_E_FLOAT: return floatlit(e);
+    case CP_E_STRING: return addr(e);
+    case CP_E_CALL: return call(e);
+    case CP_E_INDEX: case CP_E_MEMBER:
+        if (isarr(t) || isrec(t) || isfunc(t)) return addr(e);
+        return lvload(lval(e), e);
+    case CP_E_UNARY:
+        switch (e->op) {
+        case CP_STAR:
+            if (isarr(t) || isrec(t) || isfunc(t)) return addr(e);
+            return lvload(lval(e), e);
+        case CP_AMP: return addr(e->a);
+        case CP_K_EXTENSION: return rval(e->a);
+        case CP_PLUS: case CP_MINUS: case CP_TILDE: {
+            MT m = mt(e->ty, e);
+            av_val v = mcvt(rval(e->a), mt(e->a->ty, e->a), m);
+            if (e->op == CP_PLUS) return v;
+            return e->op == CP_MINUS ? av_neg(F, v) : av_not(F, v);
+        }
+        case CP_NOT: {
+            av_val v = rval(e->a);
+            av_type at = vty(e->a->ty, e);
+            return av_eq(F, v, zero(at));
+        }
+        case CP_INC: case CP_DEC: return update(e, e->a, e->op, 0, 0);
+        }
+        break;
+    case CP_E_POSTFIX: return update(e, e->a, e->op, 0, 1);
+    case CP_E_SIZEOF: {
+        cp_type *ot = e->a ? e->a->ty : e->type ? e->type->sem : 0;
+        if (!e->a && e->type) evalvla(e->type);
+        return cvt(sizeval(ot, e), 0, 0, e);
+    }
+    case CP_E_ALIGNOF: {
+        cp_type *ot = ST(e->a ? e->a->ty : e->type ? e->type->sem : 0);
+        return I64(ot ? ot->align : 1);
+    }
+    case CP_E_CAST: {
+        if (e->type) evalvla(e->type);
+        if (isvoid(t)) {
+            discard(e->a);
+            return I32(0);
+        }
+        if (isrec(t)) return rval(e->a);
+        return cvt(rval(e->a), e->a->ty, t, e);
+    }
+    case CP_E_COMPOUND: {
+        av_val p = addr(e);
+        if (isarr(t) || isrec(t)) return p;
+        return av_load(F, sty(t, e), p);
+    }
+    case CP_E_BINARY: return binary(e);
+    case CP_E_ASSIGN: return assign(e);
+    case CP_E_COND: return condexpr(e);
+    case CP_E_COMMA:
+        discard(e->a);
+        return rval(e->b);
+    case CP_E_GENERIC:
+        if (e->ref) return rval(e->ref->a);
+        break;
+    case CP_E_STMTEXPR: return stmtexpr(e);
+    case CP_E_LABELADDR: {
+        cp_node *l = e->ref;
+        void *ix = mapget(&addrlabels, l);
+        return av_int(F, AV_PTR, (intptr_t)ix);
+    }
+    }
+    cp_str k = cp_nodename(e->kind);
+    error(e, "unsupported expression (%.*s)", (int)k.len, k.data);
+    return av_int(F, t && !isvoid(t) ? vty(t, e) : AV_I32, 0);
+}
+
+static void discard(cp_node *e)
+{
+    if (!e) return;
+    if (e->kind == CP_E_CAST && isvoid(e->ty)) {
+        discard(e->a);
+        return;
+    }
+    if (e->isconst) return;
+    if (e->kind == CP_E_COMMA) {
+        discard(e->a);
+        discard(e->b);
+        return;
+    }
+    rval(e);
+}
+
+// ---------------------------------------------------------------- initializers
+
+// The members of a record that initializers fill, in order: named members
+// and anonymous records, not unnamed bit-fields.
+typedef struct { cp_type *t; int64_t off; int64_t boff; int bw; cp_str name; } Mem;
+typedef struct { Mem *m; int n; } Mems;
+static Map memsmap;
+
+static Mems *members(cp_type *t)
+{
+    t = ST(t);
+    Mems *ms = mapget(&memsmap, t);
+    if (ms) return ms;
+    ms = xalloc(sizeof(*ms));
+    int cap = 0;
+    for (cp_node *d = t->members; d; d = d->next) {
+        cp_type *an = anonrec(d);
+        int64_t aoff;
+        if (an && anonoff(t, an, &aoff)) {
+            if (ms->n == cap) ms->m = realloc(ms->m, sizeof(Mem) * (size_t)(cap = cap*2 + 8));
+            Mem *x = &ms->m[ms->n++];
+            x->t = an;
+            x->off = aoff;
+            x->boff = -1;
+            x->bw = -1;
+            x->name.data = 0;
+            x->name.len = 0;
+            continue;
+        }
+        if (d->kind != CP_D_DECL) continue;
+        for (cp_node *m = d->list; m; m = m->next) {
+            if (m->kind != CP_D_DECLARATOR || !m->ty) continue;
+            if (m->bitwidth >= 0 && !m->text.len) continue;
+            if (!m->text.len && !isrec(m->ty)) continue;
+            if (ms->n == cap) ms->m = realloc(ms->m, sizeof(Mem) * (size_t)(cap = cap*2 + 8));
+            Mem *x = &ms->m[ms->n++];
+            x->t = ST(m->ty);
+            x->off = m->offset;
+            x->boff = m->bitwidth >= 0 ? m->bitoffset : -1;
+            x->bw = m->bitwidth;
+            x->name = m->text;
+        }
+    }
+    mapput(&memsmap, t, ms);
+    return ms;
+}
+
+// index of the member holding name: directly, or inside an anonymous record
+static int findmem(Mems *ms, cp_str name, int *direct)
+{
+    for (int i = 0; i < ms->n; i++) {
+        if (ms->m[i].name.len == name.len && !memcmp(ms->m[i].name.data, name.data, (size_t)name.len)) {
+            *direct = 1;
+            return i;
+        }
+    }
+    for (int i = 0; i < ms->n; i++) {
+        if (!ms->m[i].name.len && member(ms->m[i].t, name)) {
+            *direct = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+typedef struct { int64_t off; char const *sym; int64_t add; } Rel;
+typedef struct InitCtx InitCtx;
+struct InitCtx {
+    void (*fn)(InitCtx *, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v);
+    av_val base;   // dynamic: the object's address
+    uint8_t *b;    // static: the bytes
+    int64_t size;
+    Rel *r;
+    int nr, cr;
+    int ok;
+};
+
+static int isstrlit(cp_node *v)
+{
+    while (v && v->kind == CP_E_UNARY && v->op == CP_K_EXTENSION) v = v->a;
+    return v && v->kind == CP_E_STRING;
+}
+
+static int isagg(cp_type *t) { return isrec(t) || isarr(t); }
+
+static int fits(cp_node *v, cp_type *t)
+{
+    t = ST(t);
+    if (v->kind == CP_E_INITLIST) return 1;
+    if (isarr(t)) return isstrlit(v);
+    if (isrec(t)) return v->ty && cp_sametype(v->ty, t);
+    return 1;
+}
+
+static int64_t constof(cp_node *e)
+{
+    int64_t v = 0;
+    if (!e || !cp_constint(e, &v)) error(e, "not an integer constant");
+    return v;
+}
+
+static void initval(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v);
+static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int braced);
+
+// assign v (after designators d) into the subobject t at off
+static void designated(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *d, cp_node *v)
+{
+    t = ST(t);
+    if (!d) {
+        initval(c, t, off, boff, bw, v);
+        return;
+    }
+    if (d->kind == CP_E_DINDEX && isarr(t)) {
+        cp_type *et = ST(t->base);
+        int64_t lo = constof(d->a), hi = d->b ? constof(d->b) : lo;
+        for (int64_t k = lo; k <= hi; k++) designated(c, et, off + k*et->size, -1, 0, d->next, v);
+        return;
+    }
+    if (d->kind == CP_E_DFIELD && isrec(t)) {
+        Mems *ms = members(t);
+        int direct = 1;
+        int i = findmem(ms, d->text, &direct);
+        if (i < 0) {
+            error(d, "no member '%.*s'", (int)d->text.len, d->text.data);
+            return;
+        }
+        Mem *m = &ms->m[i];
+        if (!direct) designated(c, m->t, off + m->off, -1, 0, d, v);
+        else designated(c, m->t, off + m->off, m->boff >= 0 ? off*8 + m->boff : -1, m->bw, d->next, v);
+        return;
+    }
+    error(d, "bad designator");
+}
+
+static void initval(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v)
+{
+    t = ST(t);
+    if (v->kind == CP_E_INITLIST) {
+        if (isagg(t)) initagg(c, t, off, v->list, 1);
+        else if (v->list) initval(c, t, off, boff, bw, v->list->a);
+        return;
+    }
+    if (isagg(t) && !fits(v, t)) {
+        // brace elision from a single value: the first scalar inside
+        if (isarr(t)) initval(c, t->base, off, -1, 0, v);
+        else if (members(t)->n) {
+            Mem *m = &members(t)->m[0];
+            initval(c, m->t, off + m->off, m->boff >= 0 ? off*8 + m->boff : -1, m->bw, v);
+        }
+        return;
+    }
+    c->fn(c, t, off, boff, bw, v);
+}
+
+static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int braced)
+{
+    t = ST(t);
+    if (isarr(t)) {
+        cp_type *et = ST(t->base);
+        int64_t es = et->size > 0 ? et->size : 0, n = t->len, idx = 0;
+        while (it) {
+            cp_node *v = it->a, *d = it->b;
+            if (d) {
+                if (!braced) return it;
+                if (d->kind != CP_E_DINDEX) { error(d, "bad designator"); return 0; }
+                int64_t lo = constof(d->a), hi = d->b ? constof(d->b) : lo;
+                for (int64_t k = lo; k <= hi; k++) designated(c, et, off + k*es, -1, 0, d->next, v);
+                idx = hi + 1;
+                it = it->next;
+                continue;
+            }
+            if (n >= 0 && idx >= n) {
+                if (!braced) return it;
+                it = it->next;
+                continue;
+            }
+            if (isagg(et) && !fits(v, et)) {
+                it = initagg(c, et, off + idx*es, it, 0);
+                idx++;
+                continue;
+            }
+            initval(c, et, off + idx*es, -1, 0, v);
+            idx++;
+            it = it->next;
+        }
+        return 0;
+    }
+    Mems *ms = members(t);
+    int i = 0, isunion = ST(t)->kind == CP_T_UNION;
+    while (it) {
+        cp_node *v = it->a, *d = it->b;
+        if (d) {
+            if (!braced) return it;
+            if (d->kind != CP_E_DFIELD) { error(d, "bad designator"); return 0; }
+            int direct = 1;
+            int j = findmem(ms, d->text, &direct);
+            if (j < 0) { error(d, "no member '%.*s'", (int)d->text.len, d->text.data); return 0; }
+            Mem *m = &ms->m[j];
+            if (!direct) designated(c, m->t, off + m->off, -1, 0, d, v);
+            else designated(c, m->t, off + m->off, m->boff >= 0 ? off*8 + m->boff : -1, m->bw, d->next, v);
+            i = j + 1;
+            it = it->next;
+            continue;
+        }
+        if (i >= ms->n || (isunion && i > 0)) {
+            if (!braced) return it;
+            it = it->next;
+            continue;
+        }
+        Mem *m = &ms->m[i];
+        if (isagg(m->t) && !fits(v, m->t)) {
+            it = initagg(c, m->t, off + m->off, it, 0);
+            i++;
+            continue;
+        }
+        initval(c, m->t, off + m->off, m->boff >= 0 ? off*8 + m->boff : -1, m->bw, v);
+        i++;
+        it = it->next;
+    }
+    return 0;
+}
+
+// static initializers: bytes and relocations
+
+static int caddr(cp_node *e, char const **sym, int64_t *off);
+
+// the value of a constant expression: an integer (sym null) or an address
+static int cvalue(cp_node *e, char const **sym, int64_t *off)
+{
+    cp_type *t = ST(e->ty);
+    if (e->isconst == 1) {
+        *sym = 0;
+        *off = e->cval;
+        return 1;
+    }
+    if (isarr(t) || isfunc(t)) return caddr(e, sym, off);
+    switch (e->kind) {
+    case CP_E_UNARY:
+        if (e->op == CP_AMP) return caddr(e->a, sym, off);
+        if (e->op == CP_K_EXTENSION) return cvalue(e->a, sym, off);
+        break;
+    case CP_E_CAST:
+        if (isint(t) && ST(t)->size < 8) break;
+        return cvalue(e->a, sym, off);
+    case CP_E_BINARY:
+        if (e->op == CP_PLUS || e->op == CP_MINUS) {
+            cp_node *p = e->a, *i = e->b;
+            if (!isptrlike(p->ty)) { p = e->b; i = e->a; }
+            if (!isptrlike(p->ty) || !i->isconst) break;
+            if (!cvalue(p, sym, off)) return 0;
+            cp_type *pt = ptarget(p->ty);
+            int64_t es = pt && pt->size > 0 ? pt->size : 1;
+            *off += (e->op == CP_MINUS ? -1 : 1) * i->cval * es;
+            return 1;
+        }
+        break;
+    case CP_E_COND:
+        if (e->a->isconst == 1) return cvalue(e->a->cval ? (e->b ? e->b : e->a) : e->c, sym, off);
+        break;
+    case CP_E_COMMA:
+        return cvalue(e->b, sym, off);
+    }
+    return 0;
+}
+
+// the address of a constant lvalue
+static int caddr(cp_node *e, char const **sym, int64_t *off)
+{
+    switch (e->kind) {
+    case CP_E_IDENT: {
+        cp_sym *s = e->ref ? e->ref->sym : 0;
+        if (!s || (s->kind == CP_SYM_VAR && !(s->flags & (CP_YF_STATICDUR | CP_YF_THREADDUR))
+                   && s->depth > 0 && !mapget(&gnames, s))) return 0;
+        *sym = linkname(s);
+        *off = 0;
+        return 1;
+    }
+    case CP_E_STRING:
+        *sym = staticobj(e->ty, e, AV_STATIC | AV_RDONLY, 0);
+        *off = 0;
+        return 1;
+    case CP_E_COMPOUND:
+        *sym = staticobj(e->ty, e->a, AV_STATIC, 0);
+        *off = 0;
+        return 1;
+    case CP_E_MEMBER: {
+        cp_type *rt;
+        if (e->op == CP_ARROW) {
+            if (!cvalue(e->a, sym, off)) return 0;
+            rt = ptarget(e->a->ty);
+        } else {
+            if (!caddr(e->a, sym, off)) return 0;
+            rt = ST(e->a->ty);
+        }
+        cp_field *f = member(rt, e->text);
+        if (!f) return 0;
+        *off += f->offset;
+        return 1;
+    }
+    case CP_E_INDEX: {
+        cp_node *a = e->a, *b = e->b;
+        if (!isptrlike(a->ty)) { cp_node *t = a; a = b; b = t; }
+        if (!b->isconst || !cvalue(a, sym, off)) return 0;
+        cp_type *et = ptarget(a->ty);
+        *off += b->cval * (et && et->size > 0 ? et->size : 1);
+        return 1;
+    }
+    case CP_E_UNARY:
+        if (e->op == CP_STAR) return cvalue(e->a, sym, off);
+        if (e->op == CP_K_EXTENSION) return caddr(e->a, sym, off);
+        break;
+    }
+    return 0;
+}
+
+static void putbytes(InitCtx *c, int64_t off, uint64_t v, int64_t n)
+{
+    for (int64_t i = 0; i < n && off + i < c->size; i++) c->b[off + i] = (uint8_t)(v >> (8*i));
+}
+
+static void sfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v)
+{
+    t = ST(t);
+    if (off < 0 || off >= c->size) {
+        if (t->size) return;   // excess or out of range: ignored
+    }
+    if (isarr(t) && isstrlit(v)) {
+        while (v->kind != CP_E_STRING) v = v->a;
+        int64_t n = v->sval.len;
+        if (n > t->size - 0 && t->size >= 0) n = t->size;
+        for (int64_t i = 0; i < n && off + i < c->size; i++) c->b[off + i] = (uint8_t)v->sval.data[i];
+        return;
+    }
+    if (isrec(t)) {
+        cp_node *x = v;
+        while (x->kind == CP_E_UNARY && x->op == CP_K_EXTENSION) x = x->a;
+        if (x->kind == CP_E_COMPOUND) {
+            initval(c, t, off, -1, 0, x->a);
+            return;
+        }
+        error(v, "initializer is not a constant");
+        c->ok = 0;
+        return;
+    }
+    // a later initializer replaces an earlier one
+    for (int i = 0; i < c->nr; i++) {
+        if (c->r[i].off < off + (t->size > 0 ? t->size : 1) && c->r[i].off + 8 > off) {
+            c->r[i--] = c->r[--c->nr];
+        }
+    }
+    av_type at = sty(t, v);
+    uint64_t bits;
+    if (v->isconst == 2 || (v->isconst == 1 && aflt(at))) {
+        double d = v->isconst == 2 ? v->fval : isuns(v->ty) ? (double)(uint64_t)v->cval : (double)v->cval;
+        if (at == AV_F32) { float f = (float)d; uint32_t u; memcpy(&u, &f, 4); bits = u; }
+        else if (at == AV_F64) memcpy(&bits, &d, 8);
+        else if (isbool(t)) bits = d != 0;
+        else bits = isuns(t) ? (uint64_t)d : (uint64_t)(int64_t)d;
+    } else {
+        char const *sym = 0;
+        int64_t add = 0;
+        if (!cvalue(v, &sym, &add)) {
+            error(v, "initializer is not a constant");
+            c->ok = 0;
+            return;
+        }
+        if (sym) {
+            if (t->size != 8) {
+                error(v, "address does not fit the initialized object");
+                return;
+            }
+            if (c->nr == c->cr) c->r = realloc(c->r, sizeof(*c->r) * (size_t)(c->cr = c->cr*2 + 8));
+            c->r[c->nr].off = off;
+            c->r[c->nr].sym = sym;
+            c->r[c->nr].add = add;
+            c->nr++;
+            return;
+        }
+        bits = (uint64_t)add;
+        if (isbool(t)) bits = bits != 0;
+    }
+    if (bw > 0) {
+        for (int i = 0; i < bw; i++) {
+            int64_t bit = boff + i;
+            uint8_t *p = &c->b[bit / 8];
+            if ((bits >> i) & 1) *p |= (uint8_t)(1 << (bit % 8));
+            else *p &= (uint8_t)~(1 << (bit % 8));
+        }
+        return;
+    }
+    putbytes(c, off, bits, t->size);
+}
+
+// a static object: returns its symbol name (made up if name is null)
+static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *name)
+{
+    t = ST(t);
+    int64_t size = t->size;
+    if (size < 0 && isarr(t)) size = ST(t->base)->size > 0 ? ST(t->base)->size : 1;
+    if (size < 0) size = 0;
+    if (!name) name = fmt(".Lc%d", nanon++);
+    InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1};
+    if (init) initval(&c, t, 0, -1, 0, init);
+    if (c.nr) flags &= ~AV_RDONLY;
+    av_data *d = av_global(M, avs(name), flags);
+    av_dalign(d, (int32_t)(t->align > 0 ? t->align : 1));
+    // relocations in offset order
+    for (int i = 1; i < c.nr; i++) {
+        for (int j = i; j > 0 && c.r[j].off < c.r[j-1].off; j--) {
+            Rel x = c.r[j];
+            c.r[j] = c.r[j-1];
+            c.r[j-1] = x;
+        }
+    }
+    int64_t at = 0;
+    for (int i = 0; i < c.nr; i++) {
+        if (c.r[i].off < at) continue;
+        if (c.r[i].off > at) av_dbytes(d, c.b + at, c.r[i].off - at);
+        av_daddr(d, avs(c.r[i].sym), c.r[i].add);
+        at = c.r[i].off + 8;
+    }
+    int nonzero = 0;
+    for (int64_t i = at; i < size; i++) nonzero |= c.b[i];
+    if (nonzero) av_dbytes(d, c.b + at, size - at);
+    else if (size > at) av_dzero(d, size - at);
+    free(c.b);
+    free(c.r);
+    return name;
+}
+
+// dynamic initializers: stores into a local object
+
+static void zerofill(av_val p, int64_t size)
+{
+    if (size > 256) {
+        av_call(F, av_sym(F, AV_S("memset")), AV_PTR, AV_ARGS(p, I32(0), I64(size)));
+        return;
+    }
+    int64_t k = 0;
+    for (; k + 8 <= size; k += 8) av_store(F, av_add(F, p, I64(k)), I64(0));
+    for (; k < size; k++) av_store(F, av_add(F, p, I64(k)), av_int(F, AV_U8, 0));
+}
+
+static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v)
+{
+    t = ST(t);
+    av_val p = off ? av_add(F, c->base, I64(off)) : c->base;
+    if (isarr(t) && isstrlit(v)) {
+        cp_node *s = v;
+        while (s->kind != CP_E_STRING) s = s->a;
+        int64_t n = ST(s->ty)->size;
+        if (n > t->size) n = t->size;
+        if (n > 0) av_copy(F, p, rval(s), av_opaque(M, n, 1));
+        return;
+    }
+    if (isrec(t)) {
+        av_copy(F, p, rval(v), rect(t, v));
+        return;
+    }
+    av_val x = cvt(rval(v), v->ty, t, v);
+    if (bw > 0) {
+        LV lv = {LV_BIT, c->base, t, boff, bw};
+        lvstore(lv, x, v);
+        return;
+    }
+    av_store(F, p, x);
+}
+
+static void initlocal(av_val base, cp_type *t, cp_node *init)
+{
+    t = ST(t);
+    InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1};
+    if (init->kind == CP_E_INITLIST || (isagg(t) && !fits(init, t))
+            || (isarr(t) && isstrlit(init))) {
+        zerofill(base, t->size);
+    }
+    initval(&c, t, 0, -1, 0, init);
+}
+
+// ---------------------------------------------------------------- statements
+
+static int isvolatile(cp_type *t) { return cp_typeis(t, CP_IS_VOLATILE); }
+
+static void localdecl(cp_node *d)
+{
+    for (cp_node *m = d->list; m; m = m->next) {
+        if (m->kind != CP_D_DECLARATOR) continue;
+        cp_sym *s = m->sym;
+        cp_type *t = ST(m->ty);
+        if (d->flags & CP_SC_TYPEDEF) {
+            evalvla(m->type);
+            continue;
+        }
+        if (!s || !t || isfunc(t) || (d->flags & CP_SC_EXTERN)) continue;
+        if (d->flags & (CP_SC_STATIC | CP_SC_THREAD_LOCAL)) {
+            char const *name = fmt("%.*s.%d", (int)s->name.len, s->name.data, nanon++);
+            mapput(&gnames, s, (void *)name);
+            int fl = AV_STATIC | ((d->flags & CP_SC_THREAD_LOCAL) ? AV_TLS : 0);
+            if (cp_typeis(t, CP_IS_CONST) && !isrec(t)) fl |= AV_RDONLY;
+            staticobj(t, m->a, fl, name);
+            continue;
+        }
+        loc(m);
+        Local *l = xalloc(sizeof(*l));
+        av_str nm = {(char *)s->name.data, s->name.len};
+        if (isvla(t)) {
+            evalvla(m->type);
+            l->mem = 1;
+            l->v = av_alloca(F, sizeval(t, m), 16);
+        } else if (!isagg(t) && !(s->flags & CP_YF_ADDRTAKEN) && !returns_twice
+                   && !isvolatile(m->ty)) {
+            evalvla(m->type);
+            l->v = av_var(F, sty(t, m));
+        } else {
+            evalvla(m->type);
+            l->mem = 1;
+            l->v = av_local(F, isagg(t) ? rect(t, m) : sty(t, m));
+        }
+        if (nm.len) av_name(F, l->v, nm);
+        mapput(&locals, s, l);
+        if (!m->a) continue;
+        if (l->mem) {
+            initlocal(l->v, t, m->a);
+        } else {
+            cp_node *v = m->a;
+            if (v->kind == CP_E_INITLIST) v = v->list ? v->list->a : 0;
+            if (v) av_set(F, l->v, cvt(rval(v), v->ty, t, v));
+            else av_set(F, l->v, zero(sty(t, m)));
+        }
+    }
+}
+
+typedef struct { cp_node **c; int n, cap; cp_node *dflt; } Cases;
+
+static int32_t casewalk(void *ctx, cp_node *n, cp_node *parent)
+{
+    Cases *cs = ctx;
+    (void)parent;
+    if (n->kind == CP_S_SWITCH) return 0;
+    if (n->kind == CP_S_CASE) {
+        if (cs->n == cs->cap) cs->c = realloc(cs->c, sizeof(cp_node *) * (size_t)(cs->cap = cs->cap*2 + 8));
+        cs->c[cs->n++] = n;
+    }
+    if (n->kind == CP_S_DEFAULT) cs->dflt = n;
+    if (n->kind >= CP_E_IDENT && n->kind <= CP_E_EXT && n->kind != CP_E_STMTEXPR) return 0;
+    return 1;
+}
+
+static void switchstmt(cp_node *s)
+{
+    cp_type *ct = s->a->ty;
+    MT m = promote(mt(ct, s));
+    av_val v = mcvt(rval(s->a), mt(ct, s), m);
+    Cases cs = {0};
+    cp_walk(s->b, casewalk, &cs);
+    av_label brk = av_newlabel(F);
+    int64_t n = 0;
+    for (int i = 0; i < cs.n; i++) {
+        cp_node *c = cs.c[i];
+        int64_t lo = constof(c->a), hi = c->b ? constof(c->b) : lo;
+        if (hi - lo > 100000) {
+            // a huge range: compare
+            av_val d = av_sub(F, v, av_int(F, m.t, lo));
+            av_label next = av_newlabel(F);
+            av_br(F, av_ule(F, d, av_int(F, m.t, hi - lo)), lbl(c), next);
+            av_place(F, next);
+            continue;
+        }
+        n += hi - lo + 1;
+    }
+    int64_t *vals = xalloc(sizeof(int64_t) * (size_t)(n + 1));
+    av_label *ls = xalloc(sizeof(av_label) * (size_t)(n + 1));
+    int64_t k = 0;
+    for (int i = 0; i < cs.n; i++) {
+        cp_node *c = cs.c[i];
+        int64_t lo = constof(c->a), hi = c->b ? constof(c->b) : lo;
+        if (hi - lo > 100000) continue;
+        for (int64_t x = lo; x <= hi; x++) {
+            vals[k] = x;
+            ls[k++] = lbl(c);
+        }
+    }
+    av_jumptable(F, v, cs.dflt ? lbl(cs.dflt) : brk, (int32_t)k, vals, ls);
+    free(vals);
+    free(ls);
+    free(cs.c);
+    deadend();
+    av_label saved = brklbl;
+    brklbl = brk;
+    stmt(s->b);
+    brklbl = saved;
+    av_place(F, brk);
+}
+
+static void retstmt(cp_node *s)
+{
+    if (isvoid(fnret)) {
+        if (s->a) discard(s->a);
+        av_ret(F, AV_NONE);
+    } else if (!s->a) {
+        if (isrec(fnret)) av_ret(F, av_load(F, rect(fnret, s), av_local(F, rect(fnret, s))));
+        else av_ret(F, zero(sty(fnret, s)));
+    } else if (isrec(fnret)) {
+        av_ret(F, av_load(F, rect(fnret, s), rval(s->a)));
+    } else {
+        av_ret(F, cvt(rval(s->a), s->a->ty, fnret, s));
+    }
+    deadend();
+}
+
+static void loopbody(cp_node *body, av_label brk, av_label cont)
+{
+    av_label sb = brklbl, sc = contlbl;
+    brklbl = brk;
+    contlbl = cont;
+    stmt(body);
+    brklbl = sb;
+    contlbl = sc;
+}
+
+static void stmt(cp_node *s)
+{
+    if (!s) return;
+    if (s->kind != CP_S_COMPOUND && s->kind != CP_D_DECL) loc(s);
+    switch (s->kind) {
+    case CP_S_COMPOUND:
+        for (cp_node *x = s->list; x; x = x->next) stmt(x);
+        return;
+    case CP_D_DECL: localdecl(s); return;
+    case CP_D_STATICASSERT: case CP_D_EMPTY: case CP_S_NULL: case CP_S_ATTR:
+    case CP_S_LOCALLABEL:
+        return;
+    case CP_S_EXPR: discard(s->a); return;
+    case CP_S_IF: {
+        av_label t = av_newlabel(F), f = av_newlabel(F), done = av_newlabel(F);
+        cond(s->a, t, f);
+        av_place(F, t);
+        stmt(s->b);
+        av_jmp(F, done);
+        av_place(F, f);
+        stmt(s->c);
+        av_place(F, done);
+        return;
+    }
+    case CP_S_WHILE: {
+        av_label top = av_newlabel(F), body = av_newlabel(F), done = av_newlabel(F);
+        av_place(F, top);
+        cond(s->a, body, done);
+        av_place(F, body);
+        loopbody(s->b, done, top);
+        av_jmp(F, top);
+        av_place(F, done);
+        return;
+    }
+    case CP_S_DO: {
+        av_label top = av_newlabel(F), next = av_newlabel(F), done = av_newlabel(F);
+        av_place(F, top);
+        loopbody(s->b, done, next);
+        av_place(F, next);
+        loc(s->a);
+        cond(s->a, top, done);
+        av_place(F, done);
+        return;
+    }
+    case CP_S_FOR: {
+        av_label top = av_newlabel(F), body = av_newlabel(F), next = av_newlabel(F),
+                 done = av_newlabel(F);
+        if (s->d) stmt(s->d);
+        av_place(F, top);
+        if (s->a) {
+            loc(s->a);
+            cond(s->a, body, done);
+        }
+        av_place(F, body);
+        loopbody(s->b, done, next);
+        av_place(F, next);
+        if (s->c) {
+            loc(s->c);
+            discard(s->c);
+        }
+        av_jmp(F, top);
+        av_place(F, done);
+        return;
+    }
+    case CP_S_SWITCH: switchstmt(s); return;
+    case CP_S_CASE: case CP_S_DEFAULT:
+        av_place(F, lbl(s));
+        stmt(s->c);
+        return;
+    case CP_S_LABEL:
+        av_place(F, lbl(s));
+        stmt(s->a);
+        return;
+    case CP_S_GOTO:
+        if (s->ref) av_jmp(F, lbl(s->ref));
+        else error(s, "goto to an unknown label");
+        deadend();
+        return;
+    case CP_S_GOTOPTR: {
+        av_val v = av_cast(F, AV_I64, rval(s->a));
+        int n = (int)addrlabels.n;
+        int64_t *vals = xalloc(sizeof(int64_t) * (size_t)(n + 1));
+        av_label *ls = xalloc(sizeof(av_label) * (size_t)(n + 1));
+        int k = 0;
+        for (size_t i = 0; i < addrlabels.cap; i++) {
+            if (!addrlabels.e[i].k) continue;
+            vals[k] = (intptr_t)addrlabels.e[i].v;
+            ls[k++] = lbl((cp_node *)addrlabels.e[i].k);
+        }
+        av_label bad = av_newlabel(F);
+        av_jumptable(F, v, bad, k, vals, ls);
+        av_place(F, bad);
+        av_unreachable(F);
+        deadend();
+        free(vals);
+        free(ls);
+        return;
+    }
+    case CP_S_BREAK:
+        av_jmp(F, brklbl);
+        deadend();
+        return;
+    case CP_S_CONTINUE:
+        av_jmp(F, contlbl);
+        deadend();
+        return;
+    case CP_S_RETURN: retstmt(s); return;
+    case CP_S_ASM: error(s, "inline assembly is not supported"); return;
+    }
+    cp_str k = cp_nodename(s->kind);
+    error(s, "unsupported statement (%.*s)", (int)k.len, k.data);
+}
+
+static av_val stmtexpr(cp_node *e)
+{
+    cp_node *c = e->a;
+    av_val r = I32(0);
+    for (cp_node *x = c ? c->list : 0; x; x = x->next) {
+        if (!x->next && x->kind == CP_S_EXPR && x->a && !isvoid(x->a->ty)) {
+            loc(x);
+            r = rval(x->a);
+            if (!isrec(x->a->ty) && !isarr(x->a->ty)) {
+                // keep the value in a variable: later code may be placed after
+                av_val keep = av_var(F, av_typeof(F, r));
+                av_set(F, keep, r);
+                r = keep;
+            }
+        } else {
+            stmt(x);
+        }
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------- functions
+
+static int32_t prescan(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)ctx;
+    (void)parent;
+    if (n->kind == CP_E_CALL && n->a && n->a->kind == CP_E_IDENT) {
+        cp_str t = n->a->text;
+        if (startswith(t, "setjmp") || startswith(t, "_setjmp") || startswith(t, "sigsetjmp")
+                || startswith(t, "__sigsetjmp") || startswith(t, "savectx")
+                || startswith(t, "vfork") || startswith(t, "getcontext")) {
+            returns_twice = 1;
+        }
+    }
+    if (n->kind == CP_E_LABELADDR && n->ref && !mapget(&addrlabels, n->ref)) {
+        mapput(&addrlabels, n->ref, (void *)(intptr_t)(addrlabels.n + 1));
+    }
+    return 1;
+}
+
+static cp_type *functype(cp_type *syn)
+{
+    while (syn && syn->kind != CP_T_FUNC) syn = syn->base;
+    return syn;
+}
+
+static void funcdef(cp_node *d)
+{
+    cp_node *decl = d->list;
+    cp_sym *s = decl->sym;
+    cp_type *ft = ST(decl->ty);
+    curfn = d;
+    fnret = ST(ft->base);
+    char const *name = linkname(s);
+    av_type rt = isvoid(fnret) ? AV_VOID : isrec(fnret) ? rect(fnret, d) : sty(fnret, d);
+    F = av_func(M, avs(name), rt);
+    if (s->linkage == CP_LINK_INTERNAL) av_symflags(M, avs(name), AV_STATIC);
+    else if (d->flags & CP_SC_INLINE) av_symflags(M, avs(name), AV_WEAK);
+    mapclear(&locals);
+    mapclear(&labels);
+    mapclear(&vlasz);
+    mapclear(&addrlabels);
+    returns_twice = 0;
+    cp_walk(d->a, prescan, 0);
+    loc(d);
+    // parameters
+    cp_type *syn = functype(decl->type);
+    int kr = ft->flags & CP_TF_KR;
+    cp_node *ps[1024];
+    int np = 0;
+    for (cp_node *p = syn ? syn->params : 0; p && np < 1024; p = p->next) {
+        if (p->kind == CP_D_DECL) {
+            for (cp_node *m = p->list; m; m = m->next) {
+                if (m->kind == CP_D_DECLARATOR && !isvoid(m->ty)) ps[np++] = m;
+            }
+        } else if (p->kind == CP_E_IDENT) {
+            cp_node *found = 0;
+            for (cp_node *k = d->b; k && !found; k = k->next) {
+                for (cp_node *m = k->list; m; m = m->next) {
+                    if (m->text.len == p->text.len && !memcmp(m->text.data, p->text.data, (size_t)p->text.len)) found = m;
+                }
+            }
+            ps[np++] = found ? found : p;
+        }
+    }
+    av_val pv[1024];
+    for (int i = 0; i < np; i++) {
+        cp_node *m = ps[i];
+        cp_type *t = ST(m->ty);
+        if (!t) t = ST(m->sym ? m->sym->ty : 0);
+        if (isarr(t) || isfunc(t)) t = 0;   // adjusted to a pointer
+        av_type at = !t ? AV_PTR : isrec(t) ? rect(t, m) : sty(t, m);
+        if (kr && t && !isrec(t)) {
+            MT pm = defpromote(t, m);
+            at = pm.t;
+        }
+        pv[i] = av_param(F, at);
+    }
+    if (ft->flags & CP_TF_VARIADIC) av_variadic(F);
+    for (int i = 0; i < np; i++) {
+        cp_node *m = ps[i];
+        cp_sym *ps_ = m->sym;
+        cp_type *t = ST(m->ty);
+        if (!ps_) continue;
+        Local *l = xalloc(sizeof(*l));
+        av_str nm = {(char *)ps_->name.data, ps_->name.len};
+        av_val v = pv[i];
+        if (t && isrec(t)) {
+            l->mem = 1;
+            l->v = av_addrof(F, v);
+        } else {
+            if (kr && t && !isarr(t)) {
+                MT pm = defpromote(t, m);
+                v = mcvt(v, pm, mt(t, m));
+            }
+            if ((ps_->flags & CP_YF_ADDRTAKEN) || returns_twice || isvolatile(m->ty)) {
+                l->mem = 1;
+                l->v = av_local(F, av_typeof(F, v));
+                av_store(F, l->v, v);
+            } else if (kr) {
+                l->v = av_var(F, av_typeof(F, v));
+                av_set(F, l->v, v);
+            } else {
+                l->v = v;
+            }
+        }
+        if (nm.len) av_name(F, l->v, nm);
+        mapput(&locals, ps_, l);
+    }
+    for (int i = 0; i < np; i++) evalvla(ps[i]->type);
+    stmt(d->a);
+    // falling off the end
+    if (isvoid(fnret)) av_ret(F, AV_NONE);
+    else if (isrec(fnret)) av_ret(F, av_load(F, rt, av_local(F, rt)));
+    else av_ret(F, zero(rt));
+    F = 0;
+}
+
+// ---------------------------------------------------------------- translation units
+
+// asm("name") after a declarator renames the symbol (glibc uses this)
+static void asmlabels(void)
+{
+    for (cp_sym *s = U->syms; s; s = s->next) {
+        if (s->kind != CP_SYM_FUNC && s->kind != CP_SYM_VAR) continue;
+        for (cp_symref *r = s->decls; r; r = r->next) {
+            for (cp_attr *a = r->node ? r->node->attrs : 0; a; a = a->next) {
+                if (a->kind != CP_A_ASMLABEL) continue;
+                for (int32_t k = a->beg; k < a->end; k++) {
+                    cp_token *t = &U->toks[k];
+                    if (t->kind != CP_STRLIT || t->text.len < 2) continue;
+                    mapput(&gnames, s, xstrdup(t->text.data + 1, (size_t)t->text.len - 2));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void globals(void)
+{
+    for (cp_sym *s = U->syms; s; s = s->next) {
+        if (s->kind != CP_SYM_VAR || s->depth != 0 || !(s->flags & CP_YF_DEFINED)) continue;
+        cp_node *def = s->def && s->def->kind == CP_D_DECLARATOR ? s->def : 0;
+        cp_type *t = ST(s->ty);
+        if (!t || isfunc(t)) continue;
+        int fl = 0;
+        if (s->linkage == CP_LINK_INTERNAL) fl |= AV_STATIC;
+        if (s->flags & CP_YF_THREADDUR) fl |= AV_TLS;
+        if (cp_typeis(s->ty, CP_IS_CONST)) fl |= AV_RDONLY;
+        staticobj(t, def ? def->a : 0, fl, linkname(s));
+    }
+}
+
+static int compileunit(void)
+{
+    mapclear(&gnames);
+    asmlabels();
+    globals();
+    for (cp_node *d = U->decls; d; d = d->next) {
+        if (d->kind == CP_D_FUNC && d->list) funcdef(d);
+    }
+    return !nerrors;
+}
+
+// ---------------------------------------------------------------- driver
+
+typedef struct { char **v; int n, cap; } Strs;
+
+static void push(Strs *s, char *x)
+{
+    if (s->n == s->cap) s->v = realloc(s->v, sizeof(char *) * (size_t)(s->cap = s->cap*2 + 8));
+    s->v[s->n++] = x;
+}
+
+static int endswith(char const *s, char const *x)
+{
+    size_t n = strlen(s), k = strlen(x);
+    return n >= k && !strcmp(s + n - k, x);
+}
+
+static char *objname(char const *src)
+{
+    char const *b = strrchr(src, '/');
+    b = b ? b + 1 : src;
+    char *r = xstrdup(b, strlen(b));
+    if (endswith(r, ".c")) r[strlen(r) - 1] = 'o';
+    return r;
+}
+
+static void *dlopen_(char const *, int);
+
+int main(int argc, char **argv)
+{
+    Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0};
+    char *out = 0;
+    int compileonly = 0, preprocess = 0, run = 0, isstatic = 0;
+    for (int i = 1; i < argc; i++) {
+        char *a = argv[i];
+        if (run && srcs.n) {
+            push(&runargs, a);
+            continue;
+        }
+        if (a[0] != '-' || !a[1]) {
+            if (endswith(a, ".c") || endswith(a, ".i")) push(&srcs, a);
+            else push(&objs, a);
+            continue;
+        }
+        if (!strcmp(a, "-c")) compileonly = 1;
+        else if (!strcmp(a, "-E")) preprocess = 1;
+        else if (!strcmp(a, "-run")) run = 1;
+        else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
+        else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "-static")) isstatic = 1;
+        else if (!strncmp(a, "-l", 2)) push(&libs, a[2] ? a + 2 : argv[++i]);
+        else if (!strncmp(a, "-L", 2)) { if (!a[2]) i++; }
+        else if (!strncmp(a, "-I", 2) || !strncmp(a, "-D", 2) || !strncmp(a, "-U", 2)) {
+            push(&ppargs, a);
+            if (!a[2] && i + 1 < argc) push(&ppargs, argv[++i]);
+        } else if (!strcmp(a, "-include") || !strcmp(a, "-isystem") || !strcmp(a, "-iquote")) {
+            push(&ppargs, a);
+            if (i + 1 < argc) push(&ppargs, argv[++i]);
+        } else if (!strncmp(a, "-std=", 5)) {
+            push(&ppargs, a);
+        } else if (!strcmp(a, "-x") || !strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) {
+            i++;
+        }
+        // other flags (-O, -W, -f, -m, -pipe, -M...) are ignored
+    }
+    if (!srcs.n && !objs.n) {
+        fprintf(stderr, "usage: avcc [-c] [-o out] [-g] [-run] [-I -D -U -std=] file.c...\n");
+        return 2;
+    }
+    av_arena aa = av_newarena(1 << 24);
+    av_str *objbytes = xalloc(sizeof(av_str) * (size_t)(srcs.n + objs.n + 1));
+    int nob = 0;
+    av_module *last = 0;
+    for (int i = 0; i < srcs.n; i++) {
+        curfile = srcs.v[i];
+        CA = cp_newarena((ptrdiff_t)1 << 32);
+        if (!CA.beg) CA = cp_newarena((ptrdiff_t)1 << 30);
+        U = cp_parsefile(&CA, srcs.v[i], ppargs.n, ppargs.v);
+        if (!U) {
+            fprintf(stderr, "avcc: cannot read %s\n", srcs.v[i]);
+            return 1;
+        }
+        int bad = 0;
+        for (cp_error *e = U->errors; e; e = e->next) {
+            if (e->warning) continue;
+            cp_str m = cp_errorstr(&CA, e);
+            fprintf(stderr, "%.*s\n", (int)m.len, m.data);
+            bad = 1;
+        }
+        if (bad) return 1;
+        if (preprocess) {
+            cp_str t = cp_print_tokens(&CA, U);
+            fwrite(t.data, 1, (size_t)t.len, out ? fopen(out, "w") : stdout);
+            continue;
+        }
+        M = av_new(&aa);
+        mapclear(&typemap);
+        mapclear(&fieldmap);
+        mapclear(&memsmap);
+        if (!compileunit() || av_printerrors(M)) return 1;
+        if (compileonly) {
+            av_str o = av_object(&aa, M);
+            if (!o.data) return av_printerrors(M) ? 1 : 1;
+            char *name = out && srcs.n == 1 ? out : objname(srcs.v[i]);
+            if (!av_writefile(name, o, 0)) {
+                fprintf(stderr, "avcc: cannot write %s\n", name);
+                return 1;
+            }
+        } else if (i + 1 < srcs.n) {
+            objbytes[nob] = av_object(&aa, M);
+            if (!objbytes[nob++].data) return av_printerrors(M) ? 1 : 1;
+        } else {
+            last = M;
+        }
+    }
+    if (compileonly || preprocess) return 0;
+    for (int i = 0; i < objs.n; i++) {
+        objbytes[nob] = av_readfile(&aa, objs.v[i]);
+        if (!objbytes[nob++].data) {
+            fprintf(stderr, "avcc: cannot read %s\n", objs.v[i]);
+            return 1;
+        }
+    }
+    if (!last) last = av_new(&aa);
+    if (run) {
+        for (int i = 0; i < libs.n; i++) {
+            char *n = fmt("lib%s.so", libs.v[i]);
+            if (!dlopen_(n, 0x102)) dlopen_(fmt("lib%s.so.6", libs.v[i]), 0x102);
+        }
+        av_jit *j = av_jit_objs(&aa, last, objbytes, nob, 0, 0);
+        if (!j) return av_printerrors(last) ? 1 : 1;
+        int (*mainfn)(int, char **, char **) =
+            (int (*)(int, char **, char **))av_jit_fn(j, AV_S("main"));
+        if (!mainfn) {
+            fprintf(stderr, "avcc: main is not defined\n");
+            return 1;
+        }
+        char **av = xalloc(sizeof(char *) * (size_t)(runargs.n + 2));
+        av[0] = srcs.v[srcs.n - 1];
+        for (int i = 0; i < runargs.n; i++) av[i + 1] = runargs.v[i];
+        extern char **environ;
+        int r = mainfn(runargs.n + 1, av, environ);
+        fflush(0);
+        exit(r);
+    }
+    av_linkopts lo = {0};
+    lo.objs = objbytes;
+    lo.nobjs = nob;
+    Strs needed = {0};
+    if (libs.n && !isstatic) {
+        push(&needed, "libc.so.6");
+        for (int i = 0; i < libs.n; i++) {
+            char *l = libs.v[i];
+            if (!strcmp(l, "c") || !strcmp(l, "pthread") || !strcmp(l, "dl") || !strcmp(l, "rt")) continue;
+            push(&needed, !strcmp(l, "m") ? "libm.so.6" : fmt("lib%s.so", l));
+        }
+        av_str *ls = xalloc(sizeof(av_str) * (size_t)needed.n);
+        for (int i = 0; i < needed.n; i++) ls[i] = avs(needed.v[i]);
+        lo.libs = ls;
+        lo.nlibs = needed.n;
+    }
+    av_str x = av_link(&aa, last, &lo);
+    if (!x.data) return av_printerrors(last) ? 1 : 1;
+    char const *name = out ? out : "a.out";
+    if (!av_writefile(name, x, 1)) {
+        fprintf(stderr, "avcc: cannot write %s\n", name);
+        return 1;
+    }
+    return 0;
+}
+
+void *dlopen(char const *, int);
+static void *dlopen_(char const *n, int f) { return dlopen(n, f); }
