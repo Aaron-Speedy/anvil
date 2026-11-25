@@ -130,8 +130,18 @@ static void one(av_asm *a, FILE *o)
     } break;
     case 8: {
         int s = rnd(2) ? 8 : 4;
-        av_imul_(a, s, r, av_R_(q));
-        fprintf(o, "imul %%%s, %%%s\n", reg(s, q), reg(s, r));
+        if (rnd(2)) {
+            av_imul_(a, s, r, av_R_(q));
+            fprintf(o, "imul %%%s, %%%s\n", reg(s, q), reg(s, r));
+        } else {   // imul r, r/m, imm (as the code generator emits it)
+            long long v = rnd(2) ? (long long)rnd(256) - 128 : (long long)rnd(1u << 31) - (1 << 30);
+            av_rm src = rnd(2) ? av_R_(q) : randmem(m);
+            int i8 = v >= -128 && v <= 127;
+            av_enc_(a, 0, s == 8, 0, i8 ? 0x6b : 0x69, r, src, i8 ? 1 : 4);
+            if (i8) av_e1_(a, v); else av_e4_(a, v);
+            fprintf(o, "imul $%lld, %s%s, %%%s\n", v, src.isreg ? "%" : "",
+                    src.isreg ? reg(s, q) : m, reg(s, r));
+        }
     } break;
     case 9: {
         static char const *nm[] = {0, 0, "not", "neg", "mul", "imul", "div", "idiv"};

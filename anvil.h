@@ -4247,14 +4247,34 @@ static void av_genbin_(av_cg *g, av_ins *in)
     i32 sz = av_is64_(t) ? 8 : 4;
     switch (in->sub) {
     case B_ADD: case B_SUB: case B_AND: case B_OR: case B_XOR: case B_MUL: {
-        i32 r = av_dreg_(g, in->dst, in->b, RAX);
-        av_ldi_(g, r, in->a);
+        i32 x = in->a, y = in->b;
+        // commutative, and the result goes where y already is: swap
+        if (in->sub != B_SUB && in->dst && g->f->vals[in->dst].kind == V_REG
+                && g->reg[in->dst] >= 0 && g->f->vals[y].kind == V_REG
+                && g->reg[y] == g->reg[in->dst]) {
+            x = in->b;
+            y = in->a;
+        }
+        av_value *yv = &g->f->vals[y];
+        if (in->sub == B_MUL && yv->kind == V_INT && av_fits32_(yv->imm)) {
+            i32 r = av_dreg_(g, in->dst, 0, RAX);
+            av_src s = av_isrc_(g, x, RCX, 0);
+            av_enc_(a, 0, sz == 8, 0, av_fits8_(yv->imm) ? 0x6b : 0x69, r, s.x,
+                    av_fits8_(yv->imm) ? 1 : 4);   // imul r, r/m, imm
+            if (av_fits8_(yv->imm)) av_e1_(a, yv->imm);
+            else av_e4_(a, yv->imm);
+            av_canonr_(g, r, t);
+            av_sti_(g, in->dst, r);
+            break;
+        }
+        i32 r = av_dreg_(g, in->dst, y, RAX);
+        av_ldi_(g, r, x);
         if (in->sub == B_MUL) {
-            av_src s = av_isrc_(g, in->b, RCX, 0);
+            av_src s = av_isrc_(g, y, RCX, 0);
             av_imul_(a, sz, r, s.x);
         } else {
             static const i32 aop[] = {0, 5, 0, 0, 0, 0, 0, 4, 1, 6};
-            av_src s = av_isrc_(g, in->b, RCX, 1);
+            av_src s = av_isrc_(g, y, RCX, 1);
             if (s.isimm) av_alui_(a, aop[in->sub], sz, av_R_(r), s.imm);
             else av_alu_(a, aop[in->sub], sz, r, s.x);
         }
