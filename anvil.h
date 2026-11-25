@@ -317,6 +317,12 @@ av_val av_load(av_fn *, av_type, av_val addr);
 void   av_store(av_fn *, av_val addr, av_val);
 av_val av_vload(av_fn *, av_type, av_val addr);
 void   av_vstore(av_fn *, av_val addr, av_val);
+// With an alias class (1 to 255): the caller promises that accesses of
+// two different nonzero classes never touch the same memory (C's
+// effective type rule: an int and a float, say). Class 0 is what the
+// plain forms use: it may overlap anything.
+av_val av_loadc(av_fn *, av_type, av_val addr, int32_t cls);
+void   av_storec(av_fn *, av_val addr, av_val, int32_t cls);
 
 // Atomics, all sequentially consistent (x86 has no cheaper useful kind):
 // av_atomic does a read-modify-write and returns the old value;
@@ -738,6 +744,7 @@ typedef struct {
     u8      op;
     u8      sub;
     u8      scale;     // load/store: address a + idx << scale + imm
+    u8      alias;     // load/store: alias class (av_loadc), 0 for any
     av_type type;
     i32     dst, a, b;
     i32     idx;
@@ -2428,6 +2435,20 @@ av_val av_load(av_fn *f, av_type t, av_val addr)
     in->dst  = r;
     in->a    = a;
     return av_mkh_(f, r);
+}
+
+av_val av_loadc(av_fn *f, av_type t, av_val addr, int32_t cls)
+{
+    av_val r = av_load(f, t, addr);
+    if (f && r.id && f->nins && f->ins[f->nins - 1].op == O_LOAD) f->ins[f->nins - 1].alias = (u8)(cls & 255);
+    return r;
+}
+
+void av_storec(av_fn *f, av_val addr, av_val v, int32_t cls)
+{
+    i32 n = f ? f->nins : 0;
+    av_store(f, addr, v);
+    if (f && f->nins > n && f->ins[f->nins - 1].op == O_STORE) f->ins[f->nins - 1].alias = (u8)(cls & 255);
 }
 
 av_val av_vload(av_fn *f, av_type t, av_val addr)
@@ -7700,7 +7721,7 @@ static void av_inline_(av_module *m, av_fn *f)
 // bisecting: 1 copies, 2 trivial phis, 4 inlining, 8 code motion, 16
 // value numbering, 32 algebra, 64 if-conversion, 128 known bits, 256
 // address folding, 512 promotion of stack slots, 1024 loop rotation and
-// jump chains, 2048 jump threading.
+// jump chains, 2048 jump threading, 4096 promotion of memory in loops.
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
@@ -9262,7 +9283,17 @@ static void av_ognn_(av_opt *o)
             }
         }
     }
-    i32 *mark = NEW(m, o->nb, i32), *genend = NEW(m, o->nb, i32), ngen = 0;
+    // memory generations: cur[0] for loads of class 0 (new after any
+    // write), cur[x] for a class (new after a store of the class, or a
+    // write of unknown class); a block's are its only predecessor's
+    u8 cmap[256] = {0};
+    i32 nc = 0;
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if ((in->op == O_LOAD || in->op == O_STORE) && in->alias && !cmap[in->alias] && nc < 254) cmap[in->alias] = (u8)++nc;
+    }
+    i32 *mark = NEW(m, o->nb, i32), *genend = NEW(m, (iz)o->nb * (nc + 1), i32), ngen = 0;
+    i32 *cur = NEW(m, nc + 1, i32);
     wstk[wsp++] = 0;
     wstk[wsp++] = 0;
     while (wsp) {
@@ -9277,7 +9308,12 @@ static void av_ognn_(av_opt *o)
             continue;
         }
         mark[k] = ne;
-        i32 gen = k && b->np == 1 && b->pred[0] == b->idom ? genend[b->pred[0]] : ++ngen;
+        if (k && b->np == 1 && b->pred[0] == b->idom) {
+            for (i32 c = 0; c <= nc; c++) cur[c] = genend[(iz)b->pred[0] * (nc + 1) + c];
+        } else {
+            ++ngen;
+            for (i32 c = 0; c <= nc; c++) cur[c] = ngen;
+        }
         for (i32 j = 0; j < b->n; j++) {
             av_ins *in = &f->ins[b->ins[j]];
             av_uslots u;
@@ -9288,7 +9324,13 @@ static void av_ognn_(av_opt *o)
                          && in->type != AV_F80 && !av_omulti_(o, in->dst) && !av_omulti_(o, in->a)
                          && !(in->idx && av_omulti_(o, in->idx));
             if (av_writesmem_(in)) {
-                gen = ++ngen;
+                if (in->op == O_STORE && in->alias) {
+                    cur[cmap[in->alias]] = ++ngen;
+                    cur[0] = ++ngen;
+                } else {
+                    ++ngen;
+                    for (i32 c = 0; c <= nc; c++) cur[c] = ngen;
+                }
                 // a store: a later load of the same place reads the value stored
                 if (in->op != O_STORE || in->sub || av_omulti_(o, in->a) || av_omulti_(o, in->b)
                         || (in->idx && av_omulti_(o, in->idx)) || in->type == AV_F80
@@ -9296,6 +9338,7 @@ static void av_ognn_(av_opt *o)
                 isload = 1;
             }
             if (isload) {
+                i32 gen = cur[cmap[in->alias]];
                 u64 h = av_memhash_(in, gen);
                 i32 found = 0;
                 for (i32 x = head[h & (u64)(cap - 1)]; x && in->op == O_LOAD; x = e[x - 1].next) {
@@ -9349,7 +9392,7 @@ static void av_ognn_(av_opt *o)
             e[ne].next = head[bk];
             head[bk] = ++ne;
         }
-        genend[k] = gen;
+        for (i32 c = 0; c <= nc; c++) genend[(iz)k * (nc + 1) + c] = cur[c];
         // phi arguments in successors
         for (i32 si = 0; si < b->ns; si++) {
             av_ob *s = &o->b[b->succ[si]];
@@ -9519,11 +9562,18 @@ static void av_olicm_(av_opt *o)
         for (i32 k = 0; k < o->nb; k++) nblk += inl[k];
         if (nblk > 48) continue;
         av_ob *pre = &o->b[outside];
-        // loads move too when nothing in the loop writes memory
-        b32 writes = 0;
-        for (i32 k = 0; k < o->nb && !writes; k++) {
+        // loads move too when nothing in the loop writes their memory:
+        // anyw, a write of unknown class; wcls, the classes stored
+        b32 anyw = 0, anyst = 0;
+        u8 wcls[256] = {0};
+        for (i32 k = 0; k < o->nb && !anyw; k++) {
             if (!inl[k]) continue;
-            for (i32 j = 0; j < o->b[k].n && !writes; j++) writes = av_writesmem_(&f->ins[o->b[k].ins[j]]);
+            for (i32 j = 0; j < o->b[k].n && !anyw; j++) {
+                av_ins *x = &f->ins[o->b[k].ins[j]];
+                if (!av_writesmem_(x)) continue;
+                if (x->op == O_STORE && x->alias) { wcls[x->alias] = 1; anyst = 1; }
+                else anyw = 1;
+            }
         }
         // hoist, in dominance order within the loop
         for (b32 ch = 1; ch;) {
@@ -9535,7 +9585,8 @@ static void av_olicm_(av_opt *o)
                 for (i32 j = 0; j < b->n; j++) {
                     av_ins *in = &f->ins[b->ins[j]];
                     if (in->op == O_PHI || in->op == O_NOP) continue;
-                    if (!av_opure_(f, in) && !(in->op == O_LOAD && !writes && av_olicmload_(o, in, k == h, outside))) continue;
+                    b32 lfree = in->op == O_LOAD && !anyw && (in->alias ? !wcls[in->alias] : !anyst);
+                    if (!av_opure_(f, in) && !(lfree && av_olicmload_(o, in, k == h, outside))) continue;
                     if (in->type == AV_F80) continue;
                     if (av_omulti_(o, in->dst)) continue;
                     av_uslots u;
@@ -9559,6 +9610,195 @@ static void av_olicm_(av_opt *o)
                     ch = 1;
                 }
             }
+        }
+    }
+}
+
+static void av_oinsert_(av_opt *o, av_ob *b, i32 at, i32 ins)
+{
+    GROW(o->m, b->ins, b->n, b->c, b->n + 1);
+    for (i32 j = b->n; j > at; j--) b->ins[j] = b->ins[j - 1];
+    b->ins[at] = ins;
+    b->n++;
+}
+
+// Promotion of memory in loops: a location (an invariant address, an
+// offset, an alias class) that is the only memory of its class the loop
+// touches, in a loop with no other writes it cannot rule out and no loads
+// of class 0, is loaded once before the loop, kept in a variable, and
+// stored at each exit. Its address must have been accessed before the
+// loop already (so the load cannot fault), and the exits must be reached
+// from the loop only.
+static void av_opromem_(av_opt *o)
+{
+    av_fn *f = o->f;
+    av_module *m = o->m;
+    i32 nb0 = o->nb, nv0 = f->nvals;
+    u8 *inl = NEW(m, nb0 + 1, u8);
+    i32 *stk = NEW(m, nb0 + 1, i32), *defb = NEW(m, nv0, i32), *rep = NEW(m, nv0, i32);
+    i32 *endv = NEW(m, nb0 + 1, i32), *phiat = NEW(m, nb0 + 1, i32);
+    for (i32 v = 0; v < nv0; v++) defb[v] = -1;
+    for (i32 k = 0; k < nb0; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            i32 d = av_odef_(f, &f->ins[b->ins[j]]);
+            if (d) defb[d] = k;
+        }
+    }
+    for (i32 p = 0; p < f->nparams; p++) defb[f->params[p]] = 0;
+    b32 any = 0;
+    for (i32 ri = 0; ri < o->nrpo; ri++) {
+        i32 h = o->rpo[ri];
+        av_ob *hb = &o->b[h];
+        i32 pre = -1, nout = 0, nlatch = 0;
+        for (i32 j = 0; j < hb->np; j++) {
+            i32 p = hb->pred[j];
+            if (o->b[p].rpo < 0) continue;
+            if (av_odominates_(o, h, p)) nlatch++;
+            else { nout++; pre = p; }
+        }
+        if (!nlatch || nout != 1 || o->b[pre].ns != 1) continue;
+        for (i32 k = 0; k < nb0; k++) inl[k] = 0;
+        i32 sp = 0;
+        inl[h] = 1;
+        for (i32 j = 0; j < hb->np; j++) {
+            i32 p = hb->pred[j];
+            if (o->b[p].rpo >= 0 && av_odominates_(o, h, p) && !inl[p]) { inl[p] = 1; stk[sp++] = p; }
+        }
+        while (sp) {
+            av_ob *x = &o->b[stk[--sp]];
+            for (i32 j = 0; j < x->np; j++) {
+                i32 p = x->pred[j];
+                if (o->b[p].rpo >= 0 && !inl[p]) { inl[p] = 1; stk[sp++] = p; }
+            }
+        }
+        // the loop's memory traffic
+        b32 bad = 0;
+        i32 key[256];   // per class: the one address, or -1 when several
+        i64 kimm[256];
+        av_type kty[256];
+        u8 stored[256] = {0};
+        for (i32 c = 0; c < 256; c++) key[c] = 0;
+        for (i32 k = 0; k < nb0 && !bad; k++) {
+            if (!inl[k]) continue;
+            av_ob *b = &o->b[k];
+            for (i32 s2 = 0; s2 < b->ns && !bad; s2++) if (!inl[b->succ[s2]] && o->b[b->succ[s2]].np != 1) bad = 1;
+            for (i32 j = 0; j < b->n && !bad; j++) {
+                av_ins *x = &f->ins[b->ins[j]];
+                if (x->op == O_NOP) continue;
+                b32 ld = x->op == O_LOAD, st = x->op == O_STORE;
+                if ((ld || st) && !x->alias) { bad = 1; break; }
+                if (!ld && !st) { if (av_writesmem_(x)) bad = 1; continue; }
+                i32 c = x->alias;
+                b32 inv = f->vals[x->a].kind != V_REG || (x->a < nv0 && defb[x->a] >= 0 && !inl[defb[x->a]] && !av_omulti_(o, x->a));
+                if (x->sub || x->idx || !inv || (ld && f->vals[x->dst].kind != V_REG) || av_isagg_(x->type)
+                        || x->type == AV_F80 || x->type == AV_I128 || (st && f->vals[x->b].kind == V_SLOT)) { key[c] = -1; continue; }
+                if (!key[c]) { key[c] = x->a; kimm[c] = x->imm; kty[c] = x->type; }
+                else if (key[c] != x->a || kimm[c] != x->imm || kty[c] != x->type) key[c] = -1;
+                if (st) stored[c] = 1;
+            }
+        }
+        if (bad) continue;
+        for (i32 c = 1; c < 256; c++) {
+            if (key[c] <= 0 || !stored[c]) continue;
+            // the address was used before the loop
+            b32 seen = 0;
+            for (i32 kk = pre, steps = 0; kk >= 0 && steps < 16 && !seen; steps++) {
+                av_ob *b = &o->b[kk];
+                for (i32 j = 0; j < b->n && !seen; j++) {
+                    av_ins *x = &f->ins[b->ins[j]];
+                    seen = (x->op == O_LOAD || x->op == O_STORE) && x->a == key[c] && x->imm == kimm[c] && !x->idx;
+                }
+                if (!kk) break;
+                kk = b->idom;
+            }
+            if (!seen) continue;
+            av_type t = kty[c];
+            // the first value, at the end of the preheader
+            av_ob *pb = &o->b[pre];
+            i32 li = av_onew_(o, O_LOAD);
+            i32 v0 = av_newval_(f, t, V_REG);
+            f->ins[li].type = t;
+            f->ins[li].dst = v0;
+            f->ins[li].a = key[c];
+            f->ins[li].imm = kimm[c];
+            f->ins[li].alias = (u8)c;
+            av_oinsert_(o, pb, pb->n - 1, li);
+            // a phi where several ways meet in the loop
+            for (i32 k = 0; k < nb0; k++) {
+                phiat[k] = 0;
+                endv[k] = 0;
+                if (!inl[k] || o->b[k].np < 2) continue;
+                av_ob *b = &o->b[k];
+                i32 ip = av_onew_(o, O_PHI);
+                i32 pv = av_newval_(f, t, V_REG);
+                GROW(m, f->pool, f->npool, f->cpool, f->npool + 1 + b->np);
+                f->ins[ip].type = t;
+                f->ins[ip].dst = pv;
+                f->ins[ip].imm = f->npool;
+                f->pool[f->npool++] = b->np;
+                for (i32 q = 0; q < b->np; q++) f->pool[f->npool++] = 0;
+                av_oinsert_(o, b, 0, ip);
+                phiat[k] = ip;
+            }
+            // the value through the loop, in reverse postorder
+            for (i32 r2 = 0; r2 < o->nrpo; r2++) {
+                i32 k = o->rpo[r2];
+                if (!inl[k]) continue;
+                av_ob *b = &o->b[k];
+                i32 cv = phiat[k] ? f->ins[phiat[k]].dst : endv[b->pred[0]];
+                for (i32 j = 0; j < b->n; j++) {
+                    av_ins *x = &f->ins[b->ins[j]];
+                    if ((x->op != O_LOAD && x->op != O_STORE) || x->alias != c) continue;
+                    if (x->op == O_LOAD) { if (x->dst < nv0) rep[x->dst] = cv; }
+                    else cv = x->b;
+                    x->op = O_NOP;
+                }
+                endv[k] = cv;
+            }
+            for (i32 k = 0; k < nb0; k++) {
+                if (!phiat[k]) continue;
+                av_ob *b = &o->b[k];
+                for (i32 q = 0; q < b->np; q++) {
+                    i32 p = b->pred[q];
+                    f->pool[f->ins[phiat[k]].imm + 1 + q] = p != pre && inl[p] && o->b[p].rpo >= 0 && endv[p] ? endv[p] : v0;
+                }
+            }
+            // stored back on the way out
+            for (i32 k = 0; k < nb0; k++) {
+                if (!inl[k]) continue;
+                av_ob *b = &o->b[k];
+                for (i32 s2 = 0; s2 < b->ns; s2++) {
+                    i32 e = b->succ[s2];
+                    if (inl[e]) continue;
+                    av_ob *eb = &o->b[e];
+                    i32 at = 0;
+                    while (at < eb->n && f->ins[eb->ins[at]].op == O_PHI) at++;
+                    i32 si = av_onew_(o, O_STORE);
+                    f->ins[si].type = t;
+                    f->ins[si].a = key[c];
+                    f->ins[si].imm = kimm[c];
+                    f->ins[si].b = endv[k];
+                    f->ins[si].alias = (u8)c;
+                    av_oinsert_(o, eb, at, si);
+                }
+            }
+            any = 1;
+        }
+    }
+    if (!any) return;
+    for (i32 i = 0; i < f->nins; i++) {   // the loads' values: the variable
+        av_uslots u;
+        av_uslots_(f, &f->ins[i], &u);
+        for (i32 q = 0; q < u.n; q++) {
+            i32 v = *u.v[q];
+            for (i32 g = 0; g < 8 && v < nv0 && rep[v]; g++) v = rep[v];
+            *u.v[q] = v;
+        }
+        for (i32 q = 0; q < u.np; q++) {
+            i32 v = (i32)u.pp[q];
+            for (i32 g = 0; g < 8 && v && v < nv0 && rep[v]; g++) v = rep[v];
+            u.pp[q] = v;
         }
     }
 }
@@ -10495,6 +10735,7 @@ static void av_optimize_(av_module *m, av_fn *f)
         av_ocompact_(&o);
     }
     if (av_optstop_ > 4 && !(av_optbits_ & 8)) av_olicm_(&o);
+    if (av_optstop_ > 4 && !(av_optbits_ & 4096)) av_opromem_(&o);
     if (av_optstop_ > 5 && !(av_optbits_ & 256)) av_oaddr_(&o);
     if (av_optstop_ > 5) av_odce_(&o);
     av_ophicopies_(&o);

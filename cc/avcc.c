@@ -896,7 +896,7 @@ static av_val envof(cp_sym *fn);
 static void envexit(void);
 
 enum { LV_VAR, LV_MEM, LV_BIT };
-typedef struct { int k; av_val p; cp_type *t; int64_t boff; int bw; } LV;
+typedef struct { int k; av_val p; cp_type *t; int64_t boff; int bw; int cls; } LV;
 
 static av_val lvload(LV lv, cp_node *where)
 {
@@ -906,7 +906,7 @@ static av_val lvload(LV lv, cp_node *where)
     if (lv.k == LV_MEM) {
         if (isrec(lv.t) || isarr(lv.t)) return lv.p;
         if (isatomicq(lv.t) && av_sizeof(M, t) <= 8 && t != AV_F80) return av_aload(F, t, lv.p);
-        return cp_typeis(lv.t, CP_IS_VOLATILE) ? av_vload(F, t, lv.p) : av_load(F, t, lv.p);
+        return cp_typeis(lv.t, CP_IS_VOLATILE) ? av_vload(F, t, lv.p) : av_loadc(F, t, lv.p, lv.cls);
     }
     // bit-field: load the bytes covering it, shift and mask in 64 bits
     int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
@@ -942,7 +942,7 @@ static void lvstore(LV lv, av_val v, cp_node *where)
             av_astore(F, lv.p, av_bitcast(F, av_typeof(F, v) == AV_F32 ? AV_I32 : AV_I64, v));
         }
         else if (cp_typeis(lv.t, CP_IS_VOLATILE)) av_vstore(F, lv.p, v);
-        else av_store(F, lv.p, v);
+        else av_storec(F, lv.p, v, lv.cls);
         return;
     }
     int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
@@ -993,9 +993,59 @@ static cp_field *member(cp_type *t, cp_str name)
     return 0;
 }
 
+// C's effective-type rule as anvil alias classes, at -O2 unless
+// -fno-strict-aliasing: integer types by rank (signed and unsigned
+// alike, enums as their type), each floating type, all pointers as one.
+// Character types, records, unions, vectors and whatever is reached
+// through a union member may alias anything (class 0).
+static int strictalias = 1;
+static int aliascls(cp_node *e)
+{
+    if (optlevel < 2 || !strictalias || !e) return 0;
+    for (cp_node *x = e; x; ) {
+        if (x->kind == CP_E_MEMBER) {
+            cp_type *rt = ST(x->op == CP_ARROW ? ptarget(x->a->ty) : x->a->ty);
+            if (!rt || rt->kind == CP_T_UNION) return 0;
+            x = x->op == CP_ARROW ? 0 : x->a;
+        } else if (x->kind == CP_E_INDEX && isarr(x->a->ty)) {
+            x = x->a;
+        } else if (x->kind == CP_E_INDEX && isarr(x->b->ty)) {
+            x = x->b;
+        } else {
+            break;
+        }
+    }
+    cp_type *t = ST(e->ty);
+    if (t && t->kind == CP_T_ENUM) t = t->base ? ST(t->base) : 0;
+    if (!t) return 0;
+    if (t->kind == CP_T_POINTER) return 20;
+    if (t->kind != CP_T_BUILTIN || (t->quals & CP_Q_ATOMIC)) return 0;
+    switch (t->basic) {
+    case CP_BT_BOOL:   return 1;
+    case CP_BT_SHORT:  case CP_BT_USHORT: return 2;
+    case CP_BT_INT:    case CP_BT_UINT:   return 3;
+    case CP_BT_LONG:   case CP_BT_ULONG:  return 4;
+    case CP_BT_LLONG:  case CP_BT_ULLONG: return 5;
+    case CP_BT_INT128: case CP_BT_UINT128: return 6;
+    case CP_BT_FLOAT:  return 7;
+    case CP_BT_DOUBLE: return 8;
+    case CP_BT_LDOUBLE: return 9;
+    }
+    return 0;
+}
+
+static LV lval0(cp_node *e);
+
 static LV lval(cp_node *e)
 {
-    LV lv = {LV_MEM, AV_NONE, e->ty, 0, 0};
+    LV lv = lval0(e);
+    if (lv.k == LV_MEM) lv.cls = aliascls(e);
+    return lv;
+}
+
+static LV lval0(cp_node *e)
+{
+    LV lv = {LV_MEM, AV_NONE, e->ty, 0, 0, 0};
     if (e->kind == CP_E_UNARY && (e->op == CP_K_REAL || e->op == CP_K_IMAG) && iscplx(e->a->ty)) {
         av_val p = addr(e->a);
         lv.p = e->op == CP_K_REAL ? p : av_add(F, p, I64(esize(celem(e->a->ty))));
@@ -3240,7 +3290,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
     }
     x = cvt(x, v->ty, t, v);
     if (bw > 0) {
-        LV lv = {LV_BIT, c->base, t, boff, bw};
+        LV lv = {LV_BIT, c->base, t, boff, bw, 0};
         lvstore(lv, x, v);
         return;
     }
@@ -4872,6 +4922,10 @@ int main(int argc, char **argv)
             depphony = 1;
         } else if (!strncmp(a, "-O", 2)) {
             optlevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : 2;
+        } else if (!strcmp(a, "-fno-strict-aliasing")) {
+            strictalias = 0;
+        } else if (!strcmp(a, "-fstrict-aliasing")) {
+            strictalias = 1;
         } else if (!strncmp(a, "-fno-builtin", 12) || !strcmp(a, "-ffreestanding")) {
             nobuiltin = 1;
             if (a[2] == 'f') push(&ppargs, a);   // __STDC_HOSTED__ 0
