@@ -16,7 +16,20 @@
 //     -static       a static executable (only for programs not using libc)
 //     -O*, -W*, -f*, -m*, -pipe and other cc flags are accepted and ignored
 //
-// See README for what is and is not supported.
+// Supported: C89 to C23 as cparse parses it, K&R definitions, structs,
+// unions (anonymous members too), bit-fields, VLAs, compound literals,
+// designated initializers, static initializers with addresses, switch
+// with GNU case ranges, goto and computed goto, setjmp, varargs,
+// statement expressions, _Generic, typeof, the common GNU builtins,
+// thread-local variables, and glibc's asm("name") symbol renames.
+// Executables are linked against libc and libm.
+//
+// Not supported, and reported as errors: long double, _Complex,
+// __int128, _BitInt wider than 64, vector types, inline assembly, va_arg
+// of a struct or union, __builtin_frame_address. Atomic builtins and
+// _Atomic compile to ordinary loads and stores (fine single-threaded,
+// not atomic). Bit-field types promote as cparse types them, which for
+// fields wider than int differs from gcc.
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
 #include "../../cparse/cparse.h"
