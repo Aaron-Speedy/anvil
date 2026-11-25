@@ -189,6 +189,7 @@ static av_type sty(cp_type *t, cp_node *where)
         if (t->len <= 16) return isuns(t) ? AV_U16 : AV_I16;
         if (t->len <= 32) return AV_I32;
         if (t->len <= 64) return AV_I64;
+        if (t->len <= 128) return AV_I128;
         break;
     case CP_T_BUILTIN:
         if (t->flags & CP_TF_COMPLEX) return AV_PTR;   // by address, like records
@@ -502,8 +503,34 @@ static void cparts(av_val v, cp_type *from, av_type et, av_val *re, av_val *im)
     }
 }
 
+// _BitInt(N): a value of t held in a wider machine type, wrapped to N bits
+static av_val bitwrap(av_val v, cp_type *t)
+{
+    t = ST(t);
+    if (!t || t->kind != CP_T_BITINT) return v;
+    int n = (int)t->len;
+    av_type vt = av_typeof(F, v);
+    int w = vt == AV_I128 ? 128 : vt == AV_I64 || vt == AV_PTR ? 64 : 32;
+    if (n >= w || n == 8 || n == 16 || n == 32 || n == 64) return v;
+    av_type wt = w == 32 ? AV_I32 : vt;
+    av_val x = av_typeof(F, v) == wt ? v : av_cast(F, wt, v);
+    av_val sh = av_int(F, wt, w - n);
+    x = av_shl(F, x, sh);
+    x = cp_typeis(t, CP_IS_UNSIGNED) ? av_ushr(F, x, sh) : av_shr(F, x, sh);
+    return wt == vt ? x : av_cast(F, vt, x);
+}
+
+static av_val cvt0(av_val v, cp_type *from, cp_type *to, cp_node *where);
+
 // Convert value v of C type from to C type to.
 static av_val cvt(av_val v, cp_type *from, cp_type *to, cp_node *where)
+{
+    av_val r = cvt0(v, from, to, where);
+    if (ST(to) && ST(to)->kind == CP_T_BITINT && !isbool(to)) r = bitwrap(r, to);
+    return r;
+}
+
+static av_val cvt0(av_val v, cp_type *from, cp_type *to, cp_node *where)
 {
     from = ST(from);
     to = ST(to);
@@ -1303,11 +1330,11 @@ static av_val binary(cp_node *e)
         av_val y = rval(b);
         MT mb = promote(mt(b->ty, b));
         y = mcvt(y, mt(b->ty, b), mb);
-        return arith(op, x, y, r, e);
+        return bitwrap(arith(op, x, y, r, e), e->ty);
     }
     av_val x = mcvt(rval(a), mt(a->ty, a), r);
     av_val y = mcvt(rval(b), mt(b->ty, b), r);
-    return arith(op, x, y, r, e);
+    return bitwrap(arith(op, x, y, r, e), e->ty);
 }
 
 // lhs op= rhs, ++ and --; returns the new value (or old for postfix)
@@ -1364,7 +1391,7 @@ static av_val updval(av_val old, cp_node *e, cp_node *lhs, int op, cp_node *rhs,
     }
     av_val r = arith(op, mcvt(old, ml, c), y, c, e);
     if (isbool(lt)) return av_cast(F, AV_U8, av_ne(F, r, zero(c.t)));
-    return mcvt(r, c, ml);
+    return bitwrap(mcvt(r, c, ml), lt);
 }
 
 static int isatomicq(cp_type *t)
@@ -2341,7 +2368,7 @@ static av_val rval(cp_node *e)
             MT m = mt(e->ty, e);
             av_val v = mcvt(rval(e->a), mt(e->a->ty, e->a), m);
             if (e->op == CP_PLUS) return v;
-            return e->op == CP_MINUS ? av_neg(F, v) : av_not(F, v);
+            return bitwrap(e->op == CP_MINUS ? av_neg(F, v) : av_not(F, v), e->ty);
             }
         case CP_NOT: {
             av_val v = rval(e->a);
