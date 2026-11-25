@@ -1,4 +1,14 @@
-build_avcc=FAIL
-ctime_avcc=16421
+build_avcc=ok
+ctime_avcc=17557
 build_gcc0=ok
-ctime_gcc0=21015
+ctime_gcc0=25145
+build_gcc2=ok
+ctime_gcc2=60433
+build_clang2=ok
+ctime_clang2=40656
+tests=0/
+agree=NO
+rtime_avcc=4
+rtime_gcc0=1108
+rtime_gcc2=266
+rtime_clang2=368

@@ -4,3 +4,5 @@ build_gcc0=ok
 ctime_gcc0=65667
 build_gcc2=ok
 ctime_gcc2=72325
+build_clang2=ok
+ctime_clang2=78415
