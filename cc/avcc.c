@@ -4800,7 +4800,6 @@ int main(int argc, char **argv)
         }
         if (getenv("AVCC_OPTSTOP")) av_optstop_ = atoi(getenv("AVCC_OPTSTOP"));
         if (getenv("AVCC_OPTBITS")) av_optbits_ = atoi(getenv("AVCC_OPTBITS"));
-        if (getenv("AVCC_OPTLIMIT")) av_optlimit_ = atoll(getenv("AVCC_OPTLIMIT"));
         if (getenv("AVCC_OPTFIRST")) av_optfirst_ = atoi(getenv("AVCC_OPTFIRST"));
         if (getenv("AVCC_OPTLAST")) av_optlast_ = atoi(getenv("AVCC_OPTLAST"));
         M = av_new(&aa);

@@ -7283,8 +7283,7 @@ static void av_inline_(av_module *m, av_fn *f)
 // blocks are laid out again as one instruction list for the code
 // generator, which never sees SSA.
 
-static int av_optbits_;   // for bisecting: parts to leave out
-static i64 av_optlimit_ = INT64_MAX;   // and how many copies to remove
+static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
 typedef struct {
     i32 *ins;  i32 n, c;    // instruction indices; phis first, a terminator last
@@ -8243,7 +8242,7 @@ static void av_ocopies_(av_opt *o)
                         && f->vals[in->dst].type == f->vals[in->a].type
                         && f->vals[in->a].type != AV_F80) {
                     i32 src = av_oresolve_(map, in->a);
-                    if (src != in->dst && av_optlimit_-- > 0) { map[in->dst] = src; in->op = O_NOP; ch = 1; }
+                    if (src != in->dst) { map[in->dst] = src; in->op = O_NOP; ch = 1; }
                 } else if (in->op == O_PHI && !(av_optbits_ & 2) && !map[in->dst] && !av_omulti_(o, in->dst)) {
                     i64 n = f->pool[in->imm];
                     i32 same = 0;
@@ -9004,7 +9003,7 @@ static void av_optimize_(av_module *m, av_fn *f, b32 debug)
     if (av_optstop_ > 4 && !(av_optbits_ & 8)) av_olicm_(&o);
     if (av_optstop_ > 5) av_odce_(&o);
     av_ophicopies_(&o);
-    if (av_optstop_ != 50) av_osimplify_(&o);
+    av_osimplify_(&o);
     av_olayout_(&o);
     if (av_optstop_ > 6) av_ofold_(m, f, debug);
 }
