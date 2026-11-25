@@ -4737,6 +4737,7 @@ static void av_regalloc_(av_cg *g)
                         else hi = mid;
                     }
                     for (; lo < g->ncalls && g->calls[lo] < re[x]; lo++) {
+                        if (f->ins[g->calls[lo] / 2 - 1].dst == v) continue;   // the call sets it: not live across
                         if (!pass) { cnt[lo]++; continue; }
                         g->xcv[g->xcs[lo] + cnt[lo]++] = v;
                         if (!g->xsave) {
@@ -10790,9 +10791,11 @@ static void av_opromote_(av_module *m, av_fn *f)
             if (in->op == O_COPY && alias[in->dst]) continue;   // a register standing for it
             av_type t = in->type;
             i64 off = f->vals[w].imm + in->imm;
+            av_type bt = in->op == O_STORE ? f->vals[in->b].type : t;   // a store may truncate its value
             if ((in->op == O_LOAD || in->op == O_STORE) && k < u.n && u.v[k] == &in->a
                     && f->vals[w].type == AV_PTR && !in->sub && !in->idx
                     && !av_isagg_(t) && t != AV_F80 && t != AV_I128 && t != AV_VOID
+                    && (bt == t || (av_isint_(bt) && av_isint_(t) && bt != AV_I128))
                     && off >= 0 && off + m->types[t].size <= f->slots[s].size) {
                 if (ok[s]) {
                     av_pacc *pa = PUSH(m, acc, nacc, cacc);
@@ -10882,6 +10885,7 @@ static void av_opromote_(av_module *m, av_fn *f)
             c->dst = in.dst;
             c->a = r;
         } else {
+            if (f->vals[in.b].type != t) in.b = av_cast_(f, K_SIGNED, t, in.b);   // what the store keeps
             if (whole) r = t == vt ? in.b : av_cast_(f, K_BITS, vt, in.b);
             else {
                 i32 v = t == it ? in.b : av_cast_(f, K_BITS, it, in.b);

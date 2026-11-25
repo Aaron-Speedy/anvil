@@ -28,3 +28,7 @@ rtime_gcc1=79
 rtime_gcc2=80
 rtime_clang1=76
 rtime_clang2=84
+ins_avcc2=28
+cyc_avcc2=52
+ins_gcc2=25
+cyc_gcc2=45
