@@ -32,13 +32,20 @@ def bad(lines):
         return False
     if outputs('gcc', '-O1', path, os.path.join(work, 'g1')) != g0:
         return False
-    if outputs('clang', '-O0', path, os.path.join(work, 'c0')) != g0:
+    if not os.environ.get('REDUCE_FAST') and outputs('clang', '-O0', path, os.path.join(work, 'c0')) != g0:
         return False
     a = outputs(avcc, '-O0', path, os.path.join(work, 'a'))
     return a != g0
 
 lines = open(src).readlines()
 assert bad(lines), 'the program does not show the problem'
+# REDUCE_RANGE=a:b: only lines a..b (1-based) are candidates, the rest kept
+lo, hi = 1, len(lines)
+if os.environ.get('REDUCE_RANGE'):
+    lo, hi = map(int, os.environ['REDUCE_RANGE'].split(':'))
+head, lines, tail = lines[:lo - 1], lines[lo - 1:hi], lines[hi:]
+_bad = bad
+bad = lambda mid: _bad(head + mid + tail)
 n = 2
 while len(lines) >= 2:
     chunk = max(1, len(lines) // n)
@@ -49,11 +56,11 @@ while len(lines) >= 2:
             lines = trial
             n = max(n - 1, 2)
             removed = True
-            open(dst, 'w').writelines(lines)
+            open(dst, 'w').writelines(head + lines + tail)
             break
     if not removed:
         if chunk == 1:
             break
         n = min(len(lines), n * 2)
-open(dst, 'w').writelines(lines)
-print(len(lines), 'lines')
+open(dst, 'w').writelines(head + lines + tail)
+print(len(head + lines + tail), 'lines')

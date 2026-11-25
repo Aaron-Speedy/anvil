@@ -8455,13 +8455,16 @@ static void av_odce_(av_opt *o)
     av_module *m = o->m;
     i32 nv = f->nvals;
     u8 *live = NEW(m, nv, u8);
-    i32 *defi = NEW(m, nv, i32);
+    // every definition of each value (variables kept out of SSA have several)
+    i32 *defi = NEW(m, nv, i32), *dnext = NEW(m, f->nins + 1, i32);
     for (i32 k = 0; k < o->nb; k++) {
         av_ob *b = &o->b[k];
         for (i32 j = 0; j < b->n; j++) {
             av_ins *in = &f->ins[b->ins[j]];
             i32 d = av_odef_(f, in);
-            if (d) defi[d] = b->ins[j] + 1;
+            if (!d) continue;
+            dnext[b->ins[j]] = defi[d];
+            defi[d] = b->ins[j] + 1;
         }
     }
     i32 *wl = NEW(m, f->nins + nv + 1, i32), n = 0;
@@ -8481,17 +8484,18 @@ static void av_odce_(av_opt *o)
                 i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
                 if (x && !live[x]) { live[x] = 1; wl[n++] = x; }
             }
-            if (d && !live[d]) live[d] = 1;
+            if (d && !live[d]) { live[d] = 1; wl[n++] = d; }
         }
     }
     while (n) {
         i32 v = wl[--n];
-        if (!defi[v]) continue;
-        av_ins *in = &f->ins[defi[v] - 1];
-        av_uslots_(f, in, &u);
-        for (i32 q = 0; q < u.n + u.np; q++) {
-            i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
-            if (x && !live[x]) { live[x] = 1; wl[n++] = x; }
+        for (i32 di = defi[v]; di; di = dnext[di - 1]) {
+            av_ins *in = &f->ins[di - 1];
+            av_uslots_(f, in, &u);
+            for (i32 q = 0; q < u.n + u.np; q++) {
+                i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
+                if (x && !live[x]) { live[x] = 1; wl[n++] = x; }
+            }
         }
     }
     for (i32 k = 0; k < o->nb; k++) {

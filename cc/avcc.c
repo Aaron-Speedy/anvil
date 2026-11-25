@@ -4676,6 +4676,34 @@ static char *soname(av_str b)
     return 0;
 }
 
+
+// the unit's file-scope asm statements, assembled by the system assembler
+// into obj; 0 if there are none
+static int toplevelasm(char const *obj)
+{
+    size_t n = 0, cap = 0;
+    char *text = 0;
+    for (cp_node *d = U->decls; d; d = d->next) {
+        if (d->kind != CP_S_ASM || !d->a) continue;
+        cp_str t = strval(d->a);
+        if (n + (size_t)t.len + 2 > cap) text = realloc(text, cap = (n + (size_t)t.len + 2) * 2);
+        memcpy(text + n, t.data, (size_t)t.len);
+        n += (size_t)t.len;
+        text[n++] = '\n';
+    }
+    if (!n) return 0;
+    char *src = fmt("%s.s", obj);
+    FILE *f = fopen(src, "w");
+    if (!f) return 0;
+    fwrite(text, 1, n, f);
+    fclose(f);
+    free(text);
+    int r = system(fmt("cc -c -x assembler -o '%s' '%s'", obj, src));
+    remove(src);
+    if (r) error(U->decls, "file-scope asm does not assemble");
+    return !r;
+}
+
 static av_jit *jitimage;   // -run: its destructors run at exit
 static void jitfini(void) { av_jit_ctors(jitimage, 1); }
 
@@ -4754,7 +4782,7 @@ int main(int argc, char **argv)
         return 2;
     }
     av_arena aa = av_newarena(1 << 24);
-    av_str *objbytes = xalloc(sizeof(av_str) * (size_t)(srcs.n + objs.n + 2));
+    av_str *objbytes = xalloc(sizeof(av_str) * (size_t)(2*srcs.n + objs.n + 2));
     int nob = 0;
     av_module *last = 0;
     // the host configuration (asks cc for its macros) once for all files
@@ -4816,6 +4844,15 @@ int main(int argc, char **argv)
             fwrite(d.data, 1, (size_t)d.len, stdout);
             continue;
         }
+        // file-scope asm goes to the system assembler, as .s files do
+        char *asmobj = 0;
+        if (toplevelasm(fmt("%s.%d.asm.o", out ? out : "a.out", i))) {
+            asmobj = fmt("%s.%d.asm.o", out ? out : "a.out", i);
+            if (!compileonly) {
+                objbytes[nob++] = av_readfile(&aa, asmobj);
+                remove(asmobj);
+            }
+        }
         if (compileonly) {
             av_str o = av_object(&aa, M);
             if (!o.data) return av_printerrors(M) ? 1 : 1;
@@ -4823,6 +4860,15 @@ int main(int argc, char **argv)
             if (!av_writefile(name, o, 0)) {
                 fprintf(stderr, "avcc: cannot write %s\n", name);
                 return 1;
+            }
+            if (asmobj) {   // one object: merged with ld -r
+                char *tmp = fmt("%s.tmp.o", name);
+                int r = system(fmt("ld -r -o '%s' '%s' '%s'", tmp, name, asmobj));
+                remove(asmobj);
+                if (r || rename(tmp, name)) {
+                    fprintf(stderr, "avcc: cannot merge the file-scope asm of %s\n", srcs.v[i]);
+                    return 1;
+                }
             }
         } else if (i + 1 < srcs.n) {
             objbytes[nob] = av_object(&aa, M);
