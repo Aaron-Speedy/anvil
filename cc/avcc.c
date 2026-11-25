@@ -1032,6 +1032,9 @@ static LV lval(cp_node *e)
                 return lv;
             }
         }
+        if ((s->flags & CP_YF_THREADDUR) && !(s->flags & CP_YF_DEFINED)) {   // extern _Thread_local
+            av_symflags(M, avs(linkname(s)), AV_TLS | (symattr(s, "weak") ? AV_WEAK : 0));
+        }
         lv.p = av_sym(F, avs(linkname(s)));
         return lv;
     }
@@ -3757,8 +3760,9 @@ static int32_t prescan(void *ctx, cp_node *n, cp_node *parent)
         }
     }
     if (n->kind == CP_S_ASM) {   // memory operands that name variables: keep those in memory
-        for (cp_node *l = n->b; l; l = l == n->b ? n->c : 0) {
-            for (cp_node *o = l; o; o = o->next) {
+        cp_node *lists[2] = {n->b, n->c};   // outputs, inputs (either may be empty)
+        for (int li = 0; li < 2; li++) {
+            for (cp_node *o = lists[li]; o; o = o->next) {
                 if (o->kind != CP_S_ASMOPERAND || !o->b || !o->a) continue;
                 cp_str c = strval(o->b);
                 if (!memchr(c.data, 'm', (size_t)c.len)) continue;
@@ -4882,9 +4886,9 @@ int main(int argc, char **argv)
             // compiler must reject those, as gcc does
             static char const *const fatal[] = {"unknown type name", "no member named ",
                 "member access on incomplete type", "array size is negative", "conflicting types for ",
-                "lvalue required as increment"};
+                "lvalue required as increment", "too many arguments to function", "too few arguments to function"};
             int guess = 0;
-            for (int f = 0; f < 6; f++) guess |= contains(m, fatal[f]);
+            for (int f = 0; f < 8; f++) guess |= contains(m, fatal[f]);
             for (ptrdiff_t k = 0; k + 46 < m.len && !guess; k++) {
                 guess = !memcmp(m.data + k, "unknown name taken for an attribute macro: ", 43)
                         && m.data[k + 43] != '_';   // reserved names: extensions (__block)
@@ -4967,6 +4971,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
         return system(cmd) != 0;
     }
+    int ncomp = nob;   // objects compiled here, before the given ones
     for (int i = 0; i < objs.n; i++) {
         objbytes[nob] = av_readfile(&aa, objs.v[i]);
         if (!objbytes[nob++].data) {
@@ -5012,7 +5017,30 @@ int main(int argc, char **argv)
         fflush(0);
         exit(r);
     }
+    // static against the system's C library: glibc's libc.a needs IFUNC
+    // resolution and static TLS setup, which the system linker does
+    if (isstatic && !nostart && !run) {
+        char *dir = fmt("%s.avcc-static", out ? out : "a.out");
+        char *cmd = fmt("mkdir -p '%s' && cc -static -o '%s'", dir, out ? out : "a.out");
+        for (int k = 0; k <= ncomp; k++) {
+            av_str o = k < ncomp ? objbytes[k] : av_object(&aa, last);
+            if (!o.data) return av_printerrors(last) ? 1 : 1;
+            char *name = fmt("%s/%d.o", dir, k);
+            if (system(fmt("mkdir -p '%s'", dir)) || !av_writefile(name, o, 0)) {
+                fprintf(stderr, "avcc: cannot write %s\n", name);
+                return 1;
+            }
+            cmd = fmt("%s '%s'", cmd, name);
+        }
+        for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
+        for (int k = 0; k < ldirs.n; k++) cmd = fmt("%s '-L%s'", cmd, ldirs.v[k]);
+        for (int k = 0; k < libs.n; k++) cmd = fmt("%s '-l%s'", cmd, libs.v[k]);
+        int r = system(fmt("%s -lm", cmd));
+        system(fmt("rm -rf '%s'", dir));
+        return r != 0;
+    }
     av_linkopts lo = {0};
+    lo.nodynamic = isstatic;
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;
     lo.nobjs = nob;

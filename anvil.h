@@ -464,6 +464,7 @@ typedef struct {
     av_str const *libbytes;
     av_str const *alsobytes;   // more libraries that define symbols (the
     int32_t       nalso;       // dynamic loader, libgcc_s), not DT_NEEDED
+    int32_t       nodynamic;   // static only: anything undefined is an error
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -6341,6 +6342,19 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
         av_movx_(a, sign, f == 'b' ? 1 : 2, t == 'q', dst->reg, av_aoprm_(src));
         return 1;
     }
+    // x87 control and status words, in memory
+    if (which < 0 && nop == 1 && dst->kind == AO_MEM) {
+        static const struct { char const *n; u8 wait, op, digit; } x87[] = {
+            {"fnstcw", 0, 0xd9, 7}, {"fstcw", 1, 0xd9, 7}, {"fldcw", 0, 0xd9, 5},
+            {"fnstsw", 0, 0xdd, 7}, {"fstsw", 1, 0xdd, 7},
+        };
+        for (i32 k = 0; k < 5; k++) {
+            if (!av_eq_(mn, av_cstr_(x87[k].n))) continue;
+            if (x87[k].wait) av_e1_(a, 0x9b);
+            av_enc_(a, 0, 0, 0, x87[k].op, x87[k].digit, av_aoprm_(dst), 0);
+            return 1;
+        }
+    }
     if (which < 0 && mn.len > 4 && av_eq_((av_str){mn.data, 4}, S("cmov")) && nop == 2) {
         av_str c = {mn.data + 4, mn.len - 4};
         i32 cc = av_ccname_(c);
@@ -10957,6 +10971,7 @@ struct av_image {
     av_str      interp;
     av_str const *libs; i32 nlibs;
     av_str const *libbytes, *alsobytes; i32 nalso;   // to check imports and find versions
+    b32         nodynamic;
     i32           nverneed;
     u64         size, textsize, rend, rxend;
     iz          pltfde;
@@ -12423,6 +12438,7 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         L->libbytes = opt->libbytes;
         L->alsobytes = opt->alsobytes;
         L->nalso = opt->nalso;
+        L->nodynamic = opt->nodynamic != 0;
         L->nlibs = opt->nlibs;
         L->interp = opt->interp.len ? opt->interp : S("/lib64/ld-linux-x86-64.so.2");
         L->dynamic = opt->nlibs > 0;
@@ -12446,7 +12462,10 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
                 }
             }
             for (i32 gi = 0; gi < probe.ng; gi++) {
-                if (probe.g[gi].obj < 0 && probe.g[gi].strong) L->dynamic = 1;
+                if (probe.g[gi].obj < 0 && probe.g[gi].strong) {
+                    if (L->nodynamic) av_lerr_(L, "undefined reference to %S (static link)", probe.g[gi].name);
+                    else L->dynamic = 1;
+                }
             }
             for (i32 oi = 0; oi < L->nobjs; oi++) {
                 av_obj *o = &L->objs[oi];
