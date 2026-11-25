@@ -1,64 +1,82 @@
 # cparse bugs found by avcc
 
-Each entry has a minimal reproduction and the workaround in avcc, if any.
+Each entry has a minimal reproduction, its state, and what avcc does about
+it. All of them are fixed in cparse commit 41c6b07 ("Fix bugs found by
+avcc"), each with a regression test in cparse's own tests.
 
 ## Parameters: `func` is the enclosing function, not their own
 
-`cp_sym.func` is documented as the enclosing function of a block-scope
-entity. For parameters it is set while the declarator is parsed, before
-`curfunc` changes, so a top-level function's parameters get `func == 0`
-and a nested function's parameters get the outer function.
+Fixed (41c6b07; tests/api.c). `cp_sym.func` was set while the declarator
+was parsed, before `curfunc` changed, so a top-level function's
+parameters got `func == 0` and a nested function's got the outer one.
 
 ```c
 int outer(int x)
 {
-    int add(int y) { return x + y; }   // y->func is outer, x->func is 0
+    int add(int y) { return x + y; }   // y->func was outer, x->func 0
     return add(1);
 }
 ```
 
-Workaround: avcc maps each parameter to its function from the definitions
-(`regparams`, `ownerof` in cc/avcc.c).
+avcc's workaround (a parameter-to-function map, `regparams`, `ownerof`)
+is removed; it uses `func`.
 
 ## 128-bit constants are folded in 64 bits
 
-Integer constant expressions of type `__int128` are folded with 64-bit
-arithmetic, so values beyond 64 bits come out wrong (or `isconst` is left
-unset for them). Example: `(unsigned __int128)1 << 100`.
+Fixed as far as correctness goes (41c6b07; tests/cases/gnu.c, checked
+against gcc). cparse holds constants in 64 bits, a 128-bit one as its
+sign-extended value. Values beyond that were mostly left unknown, but
+unsigned division, remainder and right shift of values of 2^127 or more,
+`INT64_MIN / -1` and `-INT64_MIN` came out wrong. They are now unknown
+too: a constant is never wrong, though one needing more than 64 bits is
+not folded, e.g. `(unsigned __int128)1 << 100`.
 
-Workaround: avcc folds 128-bit expressions itself (`i128eval`) and never
-uses cparse's `cval` for them.
+avcc still folds 128-bit expressions itself (`i128eval`), for the values
+cparse leaves unknown.
 
 ## Unknown struct members are not diagnosed
 
-A member access naming no member of the struct is left untyped without
-an error. Inside `sizeof`, which is folded, nothing ever notices, so
-autoconf's `AC_CHECK_MEMBERS` (which uses `sizeof ac_aggr.member`)
-finds members that do not exist.
+Fixed (41c6b07; tests/cases/warnings.c). A member that a complete struct
+lacks was already warned about; one of an incomplete struct now is too.
+autoconf's `AC_CHECK_MEMBERS` (`sizeof ac_aggr.member`) depends on the
+compiler rejecting them:
 
 ```c
 #include <sys/stat.h>
 int main(void) { static struct stat s; return sizeof s.st_birthtim; }
 ```
 
-Workaround: avcc walks the unit and reports every untyped member access.
+cparse reports semantic mistakes as warnings; avcc makes this one an
+error, as gcc does (its own check of the unit is removed).
 
 ## A conditional with a void operand is not void
 
-`c ? x : (void)0` should have type `void` (C11 6.5.15p5). cparse gives it
-the other operand's type (`long` below), so a `_Generic` on a type built
-from it selects the wrong association, or none (`e->ref` stays null).
-`_Generic((__typeof(fp ? 0L : (void)0) *)0, void *: 7, long *: 3)` is 7
-with gcc and 3 with cparse. From tcc's tests2/33_ternary_op.c:
+Fixed (41c6b07; tests/cases/gnu.c). `c ? x : (void)0` took the other
+operand's type instead of `void` (C11 6.5.15p5), so `_Generic` selected
+the wrong association, or none. From tcc's tests2/33_ternary_op.c:
 
 ```c
-int main(void)
-{
-    int fp = 1;
-    _Generic((__typeof(fp ? 0L : (void)0) *){0}, void *: (void)0);
-    return 0;
-}
+int fp = 1;
+int sel = _Generic((__typeof(fp ? 0L : (void)0) *)0, void *: 7, long *: 3);
 ```
 
-gcc accepts it; avcc reports "unsupported expression (GENERIC)". No
-workaround: avcc relies on cparse's selection.
+## Negative array sizes are not diagnosed
+
+Fixed (41c6b07; tests/cases/warnings.c): now a warning, which avcc makes
+an error. The length was made 0 silently; curl's configure checks that
+the compiler stops ("compiler halts on negative sized arrays").
+
+```c
+typedef char bad_t[sizeof(char) == sizeof(int) ? -1 : -1];
+```
+
+## Conflicting function declarations are not diagnosed
+
+Fixed (41c6b07; tests/cases/warnings.c): a warning, an error in avcc.
+curl's configure checks `int rand(int n);` after `<stdlib.h>`.
+
+## ++ and -- on a compound literal
+
+Fixed (41c6b07; tests/cases/gnu.c). `++(int){1}` was a parse error: the
+operand was read as a unary expression, which in cparse does not include
+compound literals.

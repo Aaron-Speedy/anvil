@@ -855,7 +855,6 @@ static int symattrflags(cp_sym *s, int fl)
 
 static int isatomicq(cp_type *t);
 static av_val upaddr(cp_sym *v);
-static cp_sym *ownerof(cp_sym *v);
 typedef struct Block Block;
 struct Block {
     cp_node *lit;         // the CP_E_BLOCK
@@ -1003,7 +1002,7 @@ static LV lval(cp_node *e)
             lv.p = nestaddr(s);
             return lv;
         }
-        if (ownerof(s) && !mapget(&gnames, s)) {   // a variable of an enclosing function
+        if (s->func && !mapget(&gnames, s)) {   // a variable of an enclosing function
             av_val a = upaddr(s);
             if (a.id) {
                 lv.p = a;
@@ -3749,7 +3748,7 @@ static int32_t blkcaps(void *ctx, cp_node *n, cp_node *parent)
     (void)parent;
     if (n->kind != CP_E_IDENT || !n->ref || !n->ref->sym) return 1;
     cp_sym *v = n->ref->sym;
-    if ((v->kind != CP_SYM_VAR && v->kind != CP_SYM_PARAM) || mapget(&blockinner, v) || !ownerof(v)) return 1;
+    if ((v->kind != CP_SYM_VAR && v->kind != CP_SYM_PARAM) || mapget(&blockinner, v) || !v->func) return 1;
     if (mapget(&gnames, v)) return 1;   // static locals are global
     for (int i = 0; i < b->nvars; i++) if (b->vars[i] == v) return 1;
     b->vars = realloc(b->vars, sizeof(*b->vars) * (size_t)(b->nvars + 1));
@@ -3880,33 +3879,8 @@ static void blockfn(Block *b)
 
 static cp_sym *scanfn;
 static Env *scanenv;
-static Map paramfn;   // parameter -> its function (cparse's func is the enclosing one)
 
 static cp_type *functype(cp_type *syn);
-
-static void regparams(cp_node *d)
-{
-    cp_node *decl = d->list;
-    if (!decl || !decl->sym) return;
-    cp_type *syn = functype(decl->type);
-    for (cp_node *p = syn ? syn->params : 0; p; p = p->next) {
-        if (p->kind != CP_D_DECL) continue;
-        for (cp_node *m = p->list; m; m = m->next) {
-            if (m->kind == CP_D_DECLARATOR && m->sym) mapput(&paramfn, m->sym, decl->sym);
-        }
-    }
-    for (cp_node *k = d->b; k; k = k->next) {   // K&R declarations
-        for (cp_node *m = k->list; m; m = m->next) {
-            if (m->kind == CP_D_DECLARATOR && m->sym) mapput(&paramfn, m->sym, decl->sym);
-        }
-    }
-}
-
-static cp_sym *ownerof(cp_sym *v)
-{
-    cp_sym *f = v->kind == CP_SYM_PARAM ? mapget(&paramfn, v) : 0;
-    return f ? f : v->func;
-}
 
 static void envadd(Env *e, cp_sym *v, int64_t size, int64_t align)
 {
@@ -3924,7 +3898,7 @@ static int32_t capwalk(void *ctx, cp_node *n, cp_node *parent)
     (void)ctx;
     if (n->kind != CP_E_IDENT || !n->ref || !n->ref->sym) return 1;
     cp_sym *v = n->ref->sym;
-    if (ownerof(v) != scanfn) return 1;
+    if (v->func != scanfn) return 1;
     if (v->kind == CP_SYM_VAR || v->kind == CP_SYM_PARAM) {
         cp_type *t = ST(v->ty);
         if (t && !isvla(t)) envadd(scanenv, v, t->size, t->align);
@@ -3947,7 +3921,6 @@ static int32_t nestwalk(void *ctx, cp_node *n, cp_node *parent)
                                     (int)f->name.len, f->name.data, ++seq));
         }
         scanenv->size = scanenv->size < 8 ? 8 : scanenv->size;   // has nested functions
-        regparams(n);
         cp_walk(n->a, capwalk, 0);
         return 0;
     }
@@ -3974,7 +3947,7 @@ static av_val envof(cp_sym *fn)
 // a variable or trampoline of an enclosing function: its address, or none
 static av_val upaddr(cp_sym *v)
 {
-    cp_sym *own = ownerof(v);
+    cp_sym *own = v->func;
     if (!own || own == curfnsym || !chainv.id) return AV_NONE;
     Env *e = mapget(&envs, own);
     if (!e) return AV_NONE;
@@ -4077,7 +4050,6 @@ static void funcdef(cp_node *d)
     env->parent = s->func ? mapget(&envs, s->func) : 0;
     scanfn = s;
     scanenv = env;
-    regparams(d);
     cp_walk(d->a, nestwalk, 0);
     curenv = env->size ? env : 0;
     if (curenv) mapput(&envs, s, env);
@@ -4516,17 +4488,21 @@ static int32_t needwalk(void *ctx, cp_node *n, cp_node *parent)
 
 // cparse leaves a member access it cannot resolve untyped, also inside
 // sizeof, which is never compiled: configure tests rely on the error
-static int32_t checkwalk(void *ctx, cp_node *n, cp_node *parent)
+// C99 6.7.4p7: an inline definition only (no external one) when every
+// file-scope declaration says inline and none extern
+static int inlineonly(cp_sym *s)
 {
-    (void)ctx;
-    (void)parent;
-    if (n->kind == CP_E_MEMBER && !n->ty) error(n, "no member '%.*s'", (int)n->text.len, n->text.data);
+    for (cp_node *d = U->decls; d; d = d->next) {
+        if (d->kind != CP_D_FUNC && d->kind != CP_D_DECL) continue;
+        int mine = 0;
+        for (cp_node *m = d->list; m && !mine; m = m->next) mine = m->kind == CP_D_DECLARATOR && m->sym == s;
+        if (mine && (!(d->flags & CP_SC_INLINE) || (d->flags & CP_SC_EXTERN))) return 0;
+    }
     return 1;
 }
 
 static int compileunit(void)
 {
-    cp_walkunit(U, checkwalk, 0);
     if (nerrors) return 0;
     mapclear(&gnames);
     mapclear(&needed);
@@ -4536,7 +4512,7 @@ static int compileunit(void)
     for (cp_node *d = U->decls; d; d = d->next) {
         if (d->kind == CP_D_FUNC && d->list && d->list->sym) {
             cp_sym *s = d->list->sym;
-            int inl = (d->flags & CP_SC_INLINE) && !(d->flags & CP_SC_EXTERN);
+            int inl = inlineonly(s);
             if (s->linkage != CP_LINK_INTERNAL && !inl) need(s);
             if (symattr(s, "constructor") || symattr(s, "destructor") || symattr(s, "used")) need(s);
         } else if (d->kind == CP_D_DECL) {
@@ -4804,12 +4780,19 @@ int main(int argc, char **argv)
         for (cp_error *e = U->errors; e; e = e->next) {
             cp_str m = cp_errorstr(&CA, e);
             // cparse guesses at names it does not know (for code with
-            // missing headers); a compiler must reject them, as gcc does
+            // missing headers) and warns about semantic mistakes; a
+            // compiler must reject those, as gcc does
+            static char const *const fatal[] = {"unknown type name", "no member named ",
+                "member access on incomplete type", "array size is negative", "conflicting types for ",
+                "lvalue required as increment"};
             int guess = 0;
-            for (ptrdiff_t k = 0; k + 17 < m.len && !guess; k++) {
-                guess = !memcmp(m.data + k, "unknown type name", 17)
-                     || (k + 46 < m.len && !memcmp(m.data + k, "unknown name taken for an attribute macro: ", 43)
-                         && m.data[k + 43] != '_');   // reserved names: extensions (__block)
+            for (ptrdiff_t k = 0; k < m.len && !guess; k++) {
+                for (int f = 0; f < 6 && !guess; f++) {
+                    size_t fl = strlen(fatal[f]);
+                    guess = k + (ptrdiff_t)fl <= m.len && !memcmp(m.data + k, fatal[f], fl);
+                }
+                guess |= k + 46 < m.len && !memcmp(m.data + k, "unknown name taken for an attribute macro: ", 43)
+                         && m.data[k + 43] != '_';   // reserved names: extensions (__block)
             }
             if (e->warning && !guess) continue;
             fprintf(stderr, "%.*s\n", (int)m.len, m.data);
