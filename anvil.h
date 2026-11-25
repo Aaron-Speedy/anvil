@@ -11633,7 +11633,8 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         L->interp = opt->interp.len ? opt->interp : S("/lib64/ld-linux-x86-64.so.2");
         L->dynamic = opt->nlibs > 0;
         if (!L->dynamic) {
-            // dynamic if anything is undefined
+            // dynamic if anything is undefined (after what archives supply)
+            av_pullarchives_(L);
             av_image probe = *L;
             probe.g = 0; probe.ng = probe.cg = 0; probe.gtab = 0;
             probe.got = 0; probe.ngot = probe.cgot = 0;

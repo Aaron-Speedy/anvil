@@ -1,8 +1,0 @@
-build_avcc=FAIL
-ctime_avcc=32658
-build_gcc0=ok
-ctime_gcc0=38870
-build_gcc2=ok
-ctime_gcc2=69482
-build_clang2=ok
-ctime_clang2=62067

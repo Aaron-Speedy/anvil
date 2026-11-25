@@ -4683,7 +4683,7 @@ int main(int argc, char **argv)
 {
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
     char *out = 0;
-    int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0;
+    int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -4707,6 +4707,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
+        else if (!strcmp(a, "-nostdlib") || !strcmp(a, "-nostartfiles")) nostart = 1;
         else if (!strncmp(a, "-l", 2)) {
             // a static library in a -L directory is linked like an object
             char *l = a[2] ? a + 2 : argv[++i], *found = 0;
@@ -4882,6 +4883,7 @@ int main(int argc, char **argv)
         exit(r);
     }
     av_linkopts lo = {0};
+    if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;
     lo.nobjs = nob;
     Strs needed = {0};
