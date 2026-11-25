@@ -157,8 +157,10 @@ static int iscplx(cp_type *t)
     return t && t->kind == CP_T_BUILTIN && (t->flags & CP_TF_COMPLEX);
 }
 static int isvec(cp_type *t) { t = ST(t); return t && t->kind == CP_T_VECTOR; }
-// _Complex and vector values are handled like records: by address
-static int isrec(cp_type *t)  { return cp_typeis(t, CP_IS_RECORD) || iscplx(t) || isvec(t); }
+// _BitInt wider than 128: an array of 64-bit limbs, by address
+static int isbig(cp_type *t) { t = ST(t); return t && t->kind == CP_T_BITINT && t->len > 128; }
+// _Complex, vector and big _BitInt values are handled like records: by address
+static int isrec(cp_type *t)  { return cp_typeis(t, CP_IS_RECORD) || iscplx(t) || isvec(t) || isbig(t); }
 static int isarr(cp_type *t)  { return cp_typeis(t, CP_IS_ARRAY); }
 static int isfunc(cp_type *t) { return cp_typeis(t, CP_IS_FUNC); }
 static int isvoid(cp_type *t) { return !t || cp_typeis(t, CP_IS_VOID); }
@@ -190,6 +192,7 @@ static av_type sty(cp_type *t, cp_node *where)
         if (t->len <= 32) return AV_I32;
         if (t->len <= 64) return AV_I64;
         if (t->len <= 128) return AV_I128;
+        return AV_PTR;   // by address
         break;
     case CP_T_BUILTIN:
         if (t->flags & CP_TF_COMPLEX) return AV_PTR;   // by address, like records
@@ -324,6 +327,12 @@ static av_type rect(cp_type *t, cp_node *where)
     av_type r;
     if (iscplx(t)) {
         r = av_complex(M, celem(t));
+        mapput(&typemap, t, (void *)(intptr_t)(r + 1));
+        return r;
+    }
+    if (isbig(t)) {
+        av_type a = av_array(M, AV_I64, (t->len + 63) / 64);
+        r = av_struct(M, 1, &a);
         mapput(&typemap, t, (void *)(intptr_t)(r + 1));
         return r;
     }
@@ -530,8 +539,23 @@ static av_val cvt(av_val v, cp_type *from, cp_type *to, cp_node *where)
     return r;
 }
 
+static av_val tobig(av_val v, cp_type *from, cp_type *to);
+static av_val bigop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_type *rt, cp_node *e);
+
 static av_val cvt0(av_val v, cp_type *from, cp_type *to, cp_node *where)
 {
+    if (isbig(to) && !(isbig(from) && ST(from) == ST(to))) return tobig(v, from, to);
+    if (isbig(from) && !isbig(to) && !isvoid(to)) {
+        av_val lo = av_load(F, AV_I64, v);
+        if (isbool(to)) {   // any limb set
+            int64_t n = (ST(from)->len + 63) / 64;
+            av_val any = lo;
+            for (int64_t i = 1; i < n; i++) any = av_or(F, any, av_load(F, AV_I64, av_add(F, v, I64(8*i))));
+            return av_cast(F, AV_U8, av_ne(F, any, I64(0)));
+        }
+        if (isflt(to)) return cp_typeis(from, CP_IS_UNSIGNED) ? av_ucast(F, vty(to, where), lo) : av_cast(F, vty(to, where), lo);
+        return mcvt(lo, (MT){AV_I64, 0}, mt(to, where));
+    }
     from = ST(from);
     to = ST(to);
     if (isvoid(to)) return v;
@@ -1074,6 +1098,11 @@ static av_val truth(av_val v, cp_type *t, cp_node *where)
         cget(v, et, &re, &im);
         return av_or(F, av_ne(F, re, zero(et)), av_ne(F, im, zero(et)));
     }
+    if (isbig(t)) {
+        av_val any = I64(0);
+        for (int64_t i = 0; i < (ST(t)->len + 63) / 64; i++) any = av_or(F, any, av_load(F, AV_I64, av_add(F, v, I64(8*i))));
+        return av_ne(F, any, I64(0));
+    }
     av_type at = vty(t, where);
     if (aflt(at)) return av_ne(F, v, zero(at));
     return v;
@@ -1295,6 +1324,10 @@ static av_val binary(cp_node *e)
         av_val x = rval(a), y = rval(b);
         return vbinop(op, x, a->ty, y, b->ty, e->ty, e);
     }
+    if (isbig(a->ty) || isbig(b->ty)) {
+        av_val x = rval(a), y = rval(b);
+        return bigop(op, x, a->ty, y, b->ty, e->ty, e);
+    }
     if (iscplx(a->ty) || iscplx(b->ty)) {
         cp_type *ct = iscplx(e->ty) ? ST(e->ty) : 0;   // none for comparisons
         av_val x = rval(a), y = rval(b);
@@ -1343,6 +1376,11 @@ static av_val binary(cp_node *e)
 static av_val updval(av_val old, cp_node *e, cp_node *lhs, int op, cp_node *rhs, av_val rv)
 {
     cp_type *lt = ST(lhs->ty);
+    if (isbig(lt) || (rhs && isbig(rhs->ty))) {
+        if (!rhs) return bigop(op == CP_INC ? CP_PLUS : CP_MINUS, old, lt, I64(1), 0, lt, e);
+        av_val r = bigop(op, old, lt, rv, rhs->ty, isbig(lt) ? lt : rhs->ty, e);
+        return cvt(r, isbig(lt) ? lt : rhs->ty, lt, e);
+    }
     if (isvec(lt)) {
         static const int binop[][2] = {
             {CP_ADDEQ, CP_PLUS}, {CP_SUBEQ, CP_MINUS}, {CP_MULEQ, CP_STAR}, {CP_DIVEQ, CP_SLASH},
@@ -1464,7 +1502,7 @@ static av_val assign(cp_node *e)
     cp_type *lt = ST(e->a->ty);
     if (isrec(lt)) {
         av_val src = rval(e->b);
-        if (iscplx(lt)) src = cvt(src, e->b->ty, lt, e);
+        if (iscplx(lt) || isbig(lt)) src = cvt(src, e->b->ty, lt, e);
         av_val dst = addr(e->a);
         av_copy(F, dst, src, rect(lt, e));
         return dst;
@@ -1592,7 +1630,7 @@ static av_val call(cp_node *e)
     for (cp_node *a = e->list; a; a = a->next, i++) {
         cp_type *at = ST(a->ty);
         cp_type *pt0 = proto && i < ft->nargs ? ST(ft->args[i]) : 0;
-        if (pt0 && iscplx(pt0)) {
+        if (pt0 && (iscplx(pt0) || isbig(pt0))) {
             args[i] = av_load(F, rect(pt0, a), cvt(rval(a), at, pt0, a));
         } else if (isrec(at)) {
             args[i] = av_load(F, rect(at, a), rval(a));
@@ -2292,9 +2330,14 @@ static av_val floatlit(cp_node *e)
     return av_float(F, t, (double)v);
 }
 
+static av_val tobig(av_val v, cp_type *from, cp_type *to);
+
 static av_val rval(cp_node *e)
 {
     cp_type *t = ST(e->ty);
+    if (isbig(t) && (e->kind == CP_E_INT || e->isconst == 1)) {   // up to 64-bit constants
+        return tobig(I64(e->kind == CP_E_INT ? e->ival : e->cval), 0, t);
+    }
     if (iscplx(t) && (e->kind == CP_E_FLOAT || e->kind == CP_E_INT || e->kind == CP_E_CHAR)) {
         av_type et = celem(t);   // an imaginary constant
         av_val im;
@@ -2357,6 +2400,12 @@ static av_val rval(cp_node *e)
         }
         case CP_PLUS: case CP_MINUS: case CP_TILDE:
             if (isvec(e->ty)) return vunop(e->op, rval(e->a), e->a->ty, e);
+            if (isbig(e->ty)) {
+                av_val x = rval(e->a);
+                if (e->op == CP_MINUS) return bigop(CP_MINUS, I64(0), 0, x, e->a->ty, e->ty, e);
+                if (e->op == CP_TILDE) return bigop(CP_XOR, x, e->a->ty, I64(-1), 0, e->ty, e);
+                return cvt(x, e->a->ty, e->ty, e);
+            }
             if (iscplx(e->ty)) {   // -z negates both parts; ~z is the conjugate
                 av_val re, im;
                 cget(rval(e->a), celem(e->a->ty), &re, &im);
@@ -2395,7 +2444,7 @@ static av_val rval(cp_node *e)
             discard(e->a);
             return I32(0);
         }
-        if (isrec(t) && !iscplx(t)) return rval(e->a);
+        if (isrec(t) && !iscplx(t) && !isbig(t)) return rval(e->a);
         return cvt(rval(e->a), e->a->ty, t, e);
     }
     case CP_E_COMPOUND: {
@@ -2524,7 +2573,7 @@ static int isstrlit(cp_node *v)
 }
 
 // aggregates for initializers (a _Complex is initialized like a scalar)
-static int isagg(cp_type *t) { return (isrec(t) && !iscplx(t)) || isarr(t); }
+static int isagg(cp_type *t) { return (isrec(t) && !iscplx(t) && !isbig(t)) || isarr(t); }
 
 static int fits(cp_node *v, cp_type *t)
 {
@@ -2590,7 +2639,7 @@ static void initval(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, c
         }
         return;
     }
-    if (iscplx(t)) {   // a scalar, though handled by address
+    if (iscplx(t) || isbig(t)) {   // a scalar, though handled by address
         if (v->kind == CP_E_INITLIST) {
             if (v->list) initval(c, t, off, boff, bw, v->list->a);
             return;
@@ -2850,6 +2899,19 @@ static void sfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
         for (int64_t i = 0; i < n && off + i < c->size; i++) c->b[off + i] = (uint8_t)v->sval.data[i];
         return;
     }
+    if (isbig(t)) {   // a constant up to 64 bits, extended
+        int64_t k = v->kind == CP_E_INT ? v->ival : v->cval;
+        if (v->kind != CP_E_INT && v->isconst != 1) {
+            error(v, "initializer is not a constant");
+            c->ok = 0;
+            return;
+        }
+        int uns = cp_typeis(v->ty, CP_IS_UNSIGNED);
+        for (int64_t i = 0; i < (t->len + 63) / 64; i++) {
+            putbytes(c, off + 8*i, i == 0 ? (uint64_t)k : (k < 0 && !uns) ? ~(uint64_t)0 : 0, 8);
+        }
+        return;
+    }
     if (iscplx(t)) {
         long double re, im;
         if (!ceval(v, &re, &im)) {
@@ -3021,7 +3083,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
     }
     if (isrec(t)) {
         av_val x = rval(v);
-        if (iscplx(t)) x = cvt(x, v->ty, t, v);
+        if (iscplx(t) || isbig(t)) x = cvt(x, v->ty, t, v);
         av_copy(F, p, x, rect(t, v));
         return;
     }
@@ -3080,7 +3142,7 @@ static void localdecl(cp_node *d)
             l->mem = 1;
             l->v = av_add(F, envp, I64((intptr_t)mapget(&curenv->off, s) - 1));
             mapput(&curenv->live, s, (void *)1);
-        } else if (!isagg(t) && !iscplx(t) && !(s->flags & CP_YF_ADDRTAKEN) && !returns_twice
+        } else if (!isagg(t) && !iscplx(t) && !isbig(t) && !(s->flags & CP_YF_ADDRTAKEN) && !returns_twice
                    && !symattr(s, "cleanup")
                    && !isvolatile(m->ty)) {
             evalvla(m->type);
@@ -3196,7 +3258,7 @@ static void retstmt(cp_node *s)
         else av_ret(F, zero(sty(fnret, s)));
     } else if (isrec(fnret)) {
         av_val x = rval(s->a);
-        if (iscplx(fnret)) x = cvt(x, s->a->ty, fnret, s);
+        if (iscplx(fnret) || isbig(fnret)) x = cvt(x, s->a->ty, fnret, s);
         av_val v = av_load(F, rect(fnret, s), x);
         runcleanups(0);
         envexit();
@@ -3890,6 +3952,365 @@ static void funcdef(cp_node *d)
 }
 
 
+
+// ---------------------------------------------------------------- big _BitInt
+
+static int usebig;   // the module needs the __avcc_bi helpers
+
+static int64_t limbs(cp_type *t) { return (ST(t)->len + 63) / 64; }
+
+static av_val bicall(char const *fn, av_type rt, int n, av_val *args)
+{
+    usebig = 1;
+    return av_call(F, av_sym(F, avs(fn)), rt, n, args);
+}
+
+// a big _BitInt from a value of type from
+static av_val tobig(av_val v, cp_type *from, cp_type *to)
+{
+    int64_t n = limbs(to);
+    av_val r = av_local(F, rect(to, 0));
+    if (isbig(from)) {   // copy what fits, extend the rest
+        int64_t m = limbs(from);
+        av_val args[6] = {r, I64(n), v, I64(m), I32(!cp_typeis(from, CP_IS_UNSIGNED)), I64(ST(to)->len)};
+        bicall("__avcc_bi_conv", AV_VOID, 6, args);
+        return r;
+    }
+    av_val x = !from ? v : isflt(from) ? av_cast(F, AV_I64, v) : mcvt(v, mt(from, 0), (MT){AV_I64, 0});
+    av_val args[4] = {r, I64(n), x, I32(!from || !isuns(from))};
+    bicall("__avcc_bi_set", AV_VOID, 4, args);
+    av_val w[4] = {r, I64(n), I64(ST(to)->len), I32(!cp_typeis(to, CP_IS_UNSIGNED))};
+    bicall("__avcc_bi_wrap", AV_VOID, 4, w);
+    return r;
+}
+
+static av_val bigop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_type *rt, cp_node *e)
+{
+    // the operation's type: the big operand's (comparisons: the wider)
+    cp_type *ct = isbig(rt) ? ST(rt) : !isbig(xt) ? ST(yt) : !isbig(yt) ? ST(xt)
+                : ST(xt)->len >= ST(yt)->len ? ST(xt) : ST(yt);
+    int sgn = !cp_typeis(ct, CP_IS_UNSIGNED);
+    int64_t n = limbs(ct);
+    av_val a = tobig(x, xt, ct);
+    if (op == CP_SHL || op == CP_SHR || op == CP_SHLEQ || op == CP_SHREQ) {
+        av_val k = isbig(yt) ? av_load(F, AV_I64, y) : mcvt(y, mt(yt, e), (MT){AV_I64, 0});
+        av_val r = av_local(F, rect(ct, e));
+        av_val args[5] = {r, a, k, I64(n), I32(op == CP_SHL || op == CP_SHLEQ ? 0 : sgn ? 1 : 2)};
+        bicall("__avcc_bi_shift", AV_VOID, 5, args);
+        av_val w[4] = {r, I64(n), I64(ct->len), I32(sgn)};
+        bicall("__avcc_bi_wrap", AV_VOID, 4, w);
+        return r;
+    }
+    av_val b = tobig(y, yt, ct);
+    static const struct { int op, code; } ops[] = {
+        {CP_PLUS, 0}, {CP_ADDEQ, 0}, {CP_MINUS, 1}, {CP_SUBEQ, 1}, {CP_AMP, 2}, {CP_ANDEQ, 2},
+        {CP_OR, 3}, {CP_OREQ, 3}, {CP_XOR, 4}, {CP_XOREQ, 4}, {CP_STAR, 5}, {CP_MULEQ, 5},
+        {CP_SLASH, 6}, {CP_DIVEQ, 6}, {CP_PERCENT, 7}, {CP_MODEQ, 7},
+    };
+    for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) {
+        if (ops[i].op != op) continue;
+        av_val r = av_local(F, rect(ct, e));
+        av_val args[6] = {r, a, b, I64(n), I32(ops[i].code), I32(sgn)};
+        bicall("__avcc_bi_op", AV_VOID, 6, args);
+        av_val w[4] = {r, I64(n), I64(ct->len), I32(sgn)};
+        bicall("__avcc_bi_wrap", AV_VOID, 4, w);
+        return r;
+    }
+    av_val args[4] = {a, b, I64(n), I32(sgn)};
+    av_val c = bicall("__avcc_bi_cmp", AV_I32, 4, args);   // -1, 0, 1
+    switch (op) {
+    case CP_EQ: return av_eq(F, c, I32(0));
+    case CP_NE: return av_ne(F, c, I32(0));
+    case CP_LT: return av_lt(F, c, I32(0));
+    case CP_LE: return av_le(F, c, I32(0));
+    case CP_GT: return av_gt(F, c, I32(0));
+    case CP_GE: return av_ge(F, c, I32(0));
+    }
+    error(e, "operator not supported on _BitInt wider than 128 bits");
+    return x;
+}
+
+// helpers, emitted once per module that uses them: limbs are little-endian
+static void emitbig(void)
+{
+    av_fn *f;
+    #define P(t) av_param(f, t)
+    #define K(v) av_int(f, AV_I64, v)
+    #define AT(p, i) av_add(f, p, av_mul(f, i, K(8)))
+    #define FN(name, rt) f = av_func(M, AV_S(name), rt); av_symflags(M, AV_S(name), AV_STATIC)
+    // set(r, n, v, signed): r = v extended
+    {
+        FN("__avcc_bi_set", AV_VOID);
+        av_val r = P(AV_PTR), n = P(AV_I64), v = P(AV_I64), sg = P(AV_I32);
+        av_val fill = av_var(f, AV_I64);
+        av_set(f, fill, K(0));
+        av_if(f, av_ne(f, sg, av_int(f, AV_I32, 0)));
+            av_set(f, fill, av_shr(f, v, K(63)));
+        av_end(f);
+        av_store(f, r, v);
+        av_val i = av_var(f, AV_I64);
+        av_set(f, i, K(1));
+        av_loop(f);
+            av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+            av_store(f, AT(r, i), fill);
+            av_set(f, i, av_add(f, i, K(1)));
+        av_end(f);
+        av_ret(f, AV_NONE);
+    }
+    // wrap(r, n, bits, signed): the top limb extended from bit `bits`
+    {
+        FN("__avcc_bi_wrap", AV_VOID);
+        av_val r = P(AV_PTR), n = P(AV_I64), bits = P(AV_I64), sg = P(AV_I32);
+        av_val sh = av_sub(f, av_mul(f, n, K(64)), bits);
+        av_if(f, av_gt(f, sh, K(0)));
+            av_val p = AT(r, av_sub(f, n, K(1)));
+            av_val x = av_shl(f, av_load(f, AV_I64, p), sh);
+            av_val y = av_var(f, AV_I64);
+            av_set(f, y, av_ushr(f, x, sh));
+            av_if(f, av_ne(f, sg, av_int(f, AV_I32, 0)));
+                av_set(f, y, av_shr(f, x, sh));
+            av_end(f);
+            av_store(f, p, y);
+        av_end(f);
+        av_ret(f, AV_NONE);
+    }
+    // conv(r, n, a, m, signed, bits)
+    {
+        FN("__avcc_bi_conv", AV_VOID);
+        av_val r = P(AV_PTR), n = P(AV_I64), a = P(AV_PTR), m = P(AV_I64), sg = P(AV_I32), bits = P(AV_I64);
+        av_val fill = av_var(f, AV_I64), i = av_var(f, AV_I64);
+        av_set(f, fill, K(0));
+        av_if(f, av_ne(f, sg, av_int(f, AV_I32, 0)));
+            av_set(f, fill, av_shr(f, av_load(f, AV_I64, AT(a, av_sub(f, m, K(1)))), K(63)));
+        av_end(f);
+        av_set(f, i, K(0));
+        av_loop(f);
+            av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+            av_val v = av_var(f, AV_I64);
+            av_set(f, v, fill);
+            av_if(f, av_lt(f, i, m)); av_set(f, v, av_load(f, AV_I64, AT(a, i))); av_end(f);
+            av_store(f, AT(r, i), v);
+            av_set(f, i, av_add(f, i, K(1)));
+        av_end(f);
+        av_val args[4] = {r, n, bits, sg};
+        av_call(f, av_sym(f, AV_S("__avcc_bi_wrap")), AV_VOID, 4, args);
+        av_ret(f, AV_NONE);
+    }
+    // cmp(a, b, n, signed) -> -1, 0, 1
+    {
+        FN("__avcc_bi_cmp", AV_I32);
+        av_val a = P(AV_PTR), b = P(AV_PTR), n = P(AV_I64), sg = P(AV_I32);
+        av_val i = av_var(f, AV_I64);
+        av_set(f, i, av_sub(f, n, K(1)));
+        av_loop(f);
+            av_if(f, av_lt(f, i, K(0))); av_break(f); av_end(f);
+            av_val x = av_load(f, AV_I64, AT(a, i)), y = av_load(f, AV_I64, AT(b, i));
+            av_if(f, av_ne(f, x, y));
+                av_val lt = av_var(f, AV_I32);
+                av_set(f, lt, av_ult(f, x, y));
+                av_if(f, av_and(f, av_eq(f, i, av_sub(f, n, K(1))), av_ne(f, sg, av_int(f, AV_I32, 0))));
+                    av_set(f, lt, av_lt(f, x, y));
+                av_end(f);
+                av_ret(f, av_sub(f, av_int(f, AV_I32, 1), av_mul(f, lt, av_int(f, AV_I32, 2))));
+            av_end(f);
+            av_set(f, i, av_sub(f, i, K(1)));
+        av_end(f);
+        av_ret(f, av_int(f, AV_I32, 0));
+    }
+    // shift(r, a, k, n, kind): 0 left, 1 arithmetic right, 2 logical right
+    {
+        FN("__avcc_bi_shift", AV_VOID);
+        av_val r = P(AV_PTR), a = P(AV_PTR), k = P(AV_I64), n = P(AV_I64), kind = P(AV_I32);
+        av_val fill = av_var(f, AV_I64), i = av_var(f, AV_I64);
+        av_set(f, fill, K(0));
+        av_if(f, av_eq(f, kind, av_int(f, AV_I32, 1)));
+            av_set(f, fill, av_shr(f, av_load(f, AV_I64, AT(a, av_sub(f, n, K(1)))), K(63)));
+        av_end(f);
+        av_val q = av_udiv(f, k, K(64)), b = av_urem(f, k, K(64));
+        av_set(f, i, K(0));
+        av_loop(f);
+            av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+            // limb j of the input at position i: left takes i - q, right i + q
+            av_val lo = av_var(f, AV_I64), hi = av_var(f, AV_I64);
+            av_val jl = av_var(f, AV_I64), jh = av_var(f, AV_I64);
+            av_if(f, av_eq(f, kind, av_int(f, AV_I32, 0)));
+                av_set(f, jl, av_sub(f, av_sub(f, i, q), K(1)));
+                av_set(f, jh, av_sub(f, i, q));
+            av_else(f);
+                av_set(f, jl, av_add(f, i, q));
+                av_set(f, jh, av_add(f, av_add(f, i, q), K(1)));
+            av_end(f);
+            av_set(f, lo, fill);
+            av_set(f, hi, fill);
+            av_if(f, av_eq(f, kind, av_int(f, AV_I32, 0))); av_set(f, lo, K(0)); av_set(f, hi, K(0)); av_end(f);
+            av_if(f, av_and(f, av_ge(f, jl, K(0)), av_lt(f, jl, n))); av_set(f, lo, av_load(f, AV_I64, AT(a, jl))); av_end(f);
+            av_if(f, av_and(f, av_ge(f, jh, K(0)), av_lt(f, jh, n))); av_set(f, hi, av_load(f, AV_I64, AT(a, jh))); av_end(f);
+            av_val v = av_var(f, AV_I64);
+            av_if(f, av_eq(f, kind, av_int(f, AV_I32, 0)));   // (hi << b) | (lo >> (64 - b))
+                av_set(f, v, av_or(f, av_shl(f, hi, b), av_ushr(f, av_ushr(f, lo, K(1)), av_sub(f, K(63), b))));
+            av_else(f);                                       // (lo >> b) | (hi << (64 - b))
+                av_set(f, v, av_or(f, av_ushr(f, lo, b), av_shl(f, av_shl(f, hi, K(1)), av_sub(f, K(63), b))));
+            av_end(f);
+            av_store(f, AT(r, i), v);
+            av_set(f, i, av_add(f, i, K(1)));
+        av_end(f);
+        av_ret(f, AV_NONE);
+    }
+    // op(r, a, b, n, code, signed): + - & | ^ * / %
+    {
+        FN("__avcc_bi_op", AV_VOID);
+        av_val r = P(AV_PTR), a = P(AV_PTR), b = P(AV_PTR), n = P(AV_I64), code = P(AV_I32), sg = P(AV_I32);
+        av_val i = av_var(f, AV_I64), carry = av_var(f, AV_I64);
+        av_if(f, av_lt(f, code, av_int(f, AV_I32, 5)));
+            av_set(f, carry, K(0));
+            av_set(f, i, K(0));
+            av_loop(f);
+                av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+                av_val x = av_load(f, AV_I64, AT(a, i)), y = av_load(f, AV_I64, AT(b, i));
+                av_val v = av_var(f, AV_I64);
+                av_if(f, av_eq(f, code, av_int(f, AV_I32, 0)));
+                    av_val s1 = av_add(f, x, y), s2 = av_add(f, s1, carry);
+                    av_set(f, v, s2);
+                    av_set(f, carry, av_ucast(f, AV_I64, av_or(f, av_ult(f, s1, x), av_ult(f, s2, s1))));
+                av_else(f);
+                av_if(f, av_eq(f, code, av_int(f, AV_I32, 1)));
+                    av_val d1 = av_sub(f, x, y), d2 = av_sub(f, d1, carry);
+                    av_set(f, v, d2);
+                    av_set(f, carry, av_ucast(f, AV_I64, av_or(f, av_ult(f, x, y), av_ult(f, d1, carry))));
+                av_else(f);
+                av_if(f, av_eq(f, code, av_int(f, AV_I32, 2))); av_set(f, v, av_and(f, x, y));
+                av_else(f);
+                av_if(f, av_eq(f, code, av_int(f, AV_I32, 3))); av_set(f, v, av_or(f, x, y));
+                av_else(f); av_set(f, v, av_xor(f, x, y));
+                av_end(f); av_end(f); av_end(f); av_end(f);
+                av_store(f, AT(r, i), v);
+                av_set(f, i, av_add(f, i, K(1)));
+            av_end(f);
+            av_ret(f, AV_NONE);
+        av_end(f);
+        av_if(f, av_eq(f, code, av_int(f, AV_I32, 5)));   // multiply, truncated: schoolbook in 32-bit halves
+            av_val bytes = av_mul(f, n, K(8));
+            av_val t = av_alloca(f, bytes, 8);
+            av_val j = av_var(f, AV_I64);
+            av_set(f, i, K(0));
+            av_loop(f);
+                av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+                av_store(f, AT(t, i), K(0));
+                av_set(f, i, av_add(f, i, K(1)));
+            av_end(f);
+            av_set(f, i, K(0));
+            av_loop(f);   // t += a[i] * b, from limb i
+                av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+                av_val ai = av_load(f, AV_I64, AT(a, i));
+                av_val al = av_and(f, ai, K(0xffffffff)), ah = av_ushr(f, ai, K(32));
+                av_set(f, carry, K(0));
+                av_set(f, j, K(0));
+                av_loop(f);
+                    av_if(f, av_ge(f, av_add(f, i, j), n)); av_break(f); av_end(f);
+                    av_val bj = av_load(f, AV_I64, AT(b, j));
+                    av_val bl = av_and(f, bj, K(0xffffffff)), bh = av_ushr(f, bj, K(32));
+                    // the 128-bit product ai * bj as lo, hi
+                    av_val ll = av_mul(f, al, bl), lh = av_mul(f, al, bh), hl = av_mul(f, ah, bl), hh = av_mul(f, ah, bh);
+                    av_val mid = av_add(f, av_add(f, av_ushr(f, ll, K(32)), av_and(f, lh, K(0xffffffff))), av_and(f, hl, K(0xffffffff)));
+                    av_val plo = av_or(f, av_and(f, ll, K(0xffffffff)), av_shl(f, mid, K(32)));
+                    av_val phi = av_add(f, av_add(f, av_add(f, hh, av_ushr(f, lh, K(32))), av_ushr(f, hl, K(32))), av_ushr(f, mid, K(32)));
+                    av_val p = AT(t, av_add(f, i, j));
+                    av_val t1 = av_add(f, av_load(f, AV_I64, p), plo), t2 = av_add(f, t1, carry);
+                    av_store(f, p, t2);
+                    av_set(f, carry, av_add(f, phi, av_ucast(f, AV_I64, av_or(f, av_ult(f, t1, plo), av_ult(f, t2, t1)))));
+                    av_set(f, j, av_add(f, j, K(1)));
+                av_end(f);
+                av_set(f, i, av_add(f, i, K(1)));
+            av_end(f);
+            av_copy(f, r, t, av_opaque(M, 8, 8));   // at least the first limb; the rest below
+            av_set(f, i, K(0));
+            av_loop(f);
+                av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+                av_store(f, AT(r, i), av_load(f, AV_I64, AT(t, i)));
+                av_set(f, i, av_add(f, i, K(1)));
+            av_end(f);
+            av_ret(f, AV_NONE);
+        av_end(f);
+        // division: magnitudes by shift and subtract, then the signs
+        {
+            av_val bytes = av_mul(f, n, K(8));
+            av_val ua = av_alloca(f, bytes, 8), ub = av_alloca(f, bytes, 8);
+            av_val q = av_alloca(f, bytes, 8), rem = av_alloca(f, bytes, 8);
+            av_val na = av_var(f, AV_I32), nb = av_var(f, AV_I32);
+            av_set(f, na, av_int(f, AV_I32, 0));
+            av_set(f, nb, av_int(f, AV_I32, 0));
+            av_val top = av_sub(f, n, K(1));
+            av_if(f, av_ne(f, sg, av_int(f, AV_I32, 0)));
+                av_set(f, na, av_lt(f, av_load(f, AV_I64, AT(a, top)), K(0)));
+                av_set(f, nb, av_lt(f, av_load(f, AV_I64, AT(b, top)), K(0)));
+            av_end(f);
+            // |a|, |b|: negate as 0 - x when negative
+            av_val zero = av_alloca(f, bytes, 8);
+            av_set(f, i, K(0));
+            av_loop(f);
+                av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+                av_store(f, AT(zero, i), K(0));
+                av_store(f, AT(ua, i), av_load(f, AV_I64, AT(a, i)));
+                av_store(f, AT(ub, i), av_load(f, AV_I64, AT(b, i)));
+                av_store(f, AT(q, i), K(0));
+                av_store(f, AT(rem, i), K(0));
+                av_set(f, i, av_add(f, i, K(1)));
+            av_end(f);
+            av_val sub[6];
+            av_if(f, av_ne(f, na, av_int(f, AV_I32, 0)));
+                sub[0] = ua; sub[1] = zero; sub[2] = a; sub[3] = n; sub[4] = av_int(f, AV_I32, 1); sub[5] = av_int(f, AV_I32, 0);
+                av_call(f, av_sym(f, AV_S("__avcc_bi_op")), AV_VOID, 6, sub);
+            av_end(f);
+            av_if(f, av_ne(f, nb, av_int(f, AV_I32, 0)));
+                sub[0] = ub; sub[1] = zero; sub[2] = b; sub[3] = n; sub[4] = av_int(f, AV_I32, 1); sub[5] = av_int(f, AV_I32, 0);
+                av_call(f, av_sym(f, AV_S("__avcc_bi_op")), AV_VOID, 6, sub);
+            av_end(f);
+            av_val bit = av_var(f, AV_I64);
+            av_set(f, bit, av_sub(f, av_mul(f, n, K(64)), K(1)));
+            av_loop(f);
+                av_if(f, av_lt(f, bit, K(0))); av_break(f); av_end(f);
+                // rem = rem << 1 | bit of ua
+                av_val sh[5] = {rem, rem, K(1), n, av_int(f, AV_I32, 0)};
+                av_call(f, av_sym(f, AV_S("__avcc_bi_shift")), AV_VOID, 5, sh);
+                av_val ab = av_and(f, av_ushr(f, av_load(f, AV_I64, AT(ua, av_ushr(f, bit, K(6)))), av_and(f, bit, K(63))), K(1));
+                av_store(f, rem, av_or(f, av_load(f, AV_I64, rem), ab));
+                av_val cm[4] = {rem, ub, n, av_int(f, AV_I32, 0)};
+                av_val c = av_call(f, av_sym(f, AV_S("__avcc_bi_cmp")), AV_I32, 4, cm);
+                av_if(f, av_ge(f, c, av_int(f, AV_I32, 0)));
+                    sub[0] = rem; sub[1] = rem; sub[2] = ub; sub[3] = n; sub[4] = av_int(f, AV_I32, 1); sub[5] = av_int(f, AV_I32, 0);
+                    av_call(f, av_sym(f, AV_S("__avcc_bi_op")), AV_VOID, 6, sub);
+                    av_val qp = AT(q, av_ushr(f, bit, K(6)));
+                    av_store(f, qp, av_or(f, av_load(f, AV_I64, qp), av_shl(f, K(1), av_and(f, bit, K(63)))));
+                av_end(f);
+                av_set(f, bit, av_sub(f, bit, K(1)));
+            av_end(f);
+            // quotient sign: na != nb; remainder sign: na
+            av_val res = av_var(f, AV_PTR), neg = av_var(f, AV_I32);
+            av_set(f, res, q);
+            av_set(f, neg, av_ne(f, na, nb));
+            av_if(f, av_eq(f, code, av_int(f, AV_I32, 7)));
+                av_set(f, res, rem);
+                av_set(f, neg, na);
+            av_end(f);
+            av_if(f, av_ne(f, neg, av_int(f, AV_I32, 0)));
+                sub[0] = r; sub[1] = zero; sub[2] = res; sub[3] = n; sub[4] = av_int(f, AV_I32, 1); sub[5] = av_int(f, AV_I32, 0);
+                av_call(f, av_sym(f, AV_S("__avcc_bi_op")), AV_VOID, 6, sub);
+            av_else(f);
+                av_set(f, i, K(0));
+                av_loop(f);
+                    av_if(f, av_ge(f, i, n)); av_break(f); av_end(f);
+                    av_store(f, AT(r, i), av_load(f, AV_I64, AT(res, i)));
+                    av_set(f, i, av_add(f, i, K(1)));
+                av_end(f);
+            av_end(f);
+            av_ret(f, AV_NONE);
+        }
+    }
+    #undef P
+    #undef K
+    #undef AT
+    #undef FN
+}
 // ---------------------------------------------------------------- translation units
 
 // asm("name") after a declarator renames the symbol (glibc uses this)
@@ -3998,11 +4419,13 @@ static int compileunit(void)
     }
     for (int i = 0; i < nwork; i++) cp_walk(work[i]->a, needwalk, 0);
     usetramp = 0;
+    usebig = 0;
     mapclear(&envs);
     for (cp_node *d = U->decls; d; d = d->next) {
         if (d->kind == CP_D_FUNC && d->list && mapget(&needed, d->list->sym)) funcdef(d);
     }
     if (usetramp) emittramp();
+    if (usebig) emitbig();
     // weak references, and aliases
     for (cp_sym *s = U->syms; s; s = s->next) {
         if (s->depth || (s->kind != CP_SYM_FUNC && s->kind != CP_SYM_VAR)) continue;

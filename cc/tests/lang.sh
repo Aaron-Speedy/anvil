@@ -14,7 +14,7 @@ for f in *.c; do
     if head -1 $f | grep -q "avcc-only"; then
         cp $n.out $T/want
     else
-        gcc -w -pthread -o $T/g $f -lm && timeout 60 $T/g > $T/want 2>&1 || { echo "$n: gcc failed"; fail=$((fail+1)); continue; }
+        gcc -std=gnu23 -w -pthread -o $T/g $f -lm && timeout 60 $T/g > $T/want 2>&1 || { echo "$n: gcc failed"; fail=$((fail+1)); continue; }
     fi
     r=""
     for o in 0 1 2; do
