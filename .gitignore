@@ -3,3 +3,4 @@ a.out
 /build/
 fuzz/apifuzz
 fuzz/out/
+work/

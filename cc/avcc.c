@@ -51,6 +51,7 @@
 static cp_unit *U;
 static av_module *M;
 static int optlevel;
+static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
 static int nerrors, gdebug;
@@ -1946,6 +1947,40 @@ static av_val atomicop(cp_node *e, cp_str name, int *done)
     return AV_NONE;
 }
 
+// memcpy, memmove and memset of up to 64 bytes, a constant count: loads
+// and stores, all loads first (so overlapping moves work), the tail as
+// one access overlapping the one before it
+static av_val smallmem(cp_node *c, cp_node *a0, cp_node *a1, cp_node *a2)
+{
+    int k = namedis(c, "__builtin_memcpy") || namedis(c, "__builtin_memmove") ? 'c'
+          : namedis(c, "__builtin_memset") ? 's' : 0;
+    cp_sym *s = c->ref ? c->ref->sym : 0;
+    if (!k && !nobuiltin && s && s->kind == CP_SYM_FUNC && !s->func) {
+        k = namedis(c, "memcpy") || namedis(c, "memmove") ? 'c' : namedis(c, "memset") ? 's' : 0;
+    }
+    int64_t n;
+    if (!k || !a2->isconst || !cp_constint(a2, &n) || n < 0 || n > 64) return AV_NONE;
+    if (!isptrlike(a0->ty) || (k == 'c' ? !isptrlike(a1->ty) : !isint(ST(a1->ty)))) return AV_NONE;
+    av_val d = rval(a0), x = rval(a1);
+    int64_t off[9];
+    int m = 0, w = n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 1;
+    for (int64_t at = 0; at + w <= n; at += w) off[m++] = at;
+    if (n && off[m - 1] + w < n) off[m++] = n - w;
+    static av_type const ty[9] = {0, AV_I8, AV_I16, 0, AV_I32, 0, 0, 0, AV_I64};
+    av_val v[9];
+    int sz[9];
+    for (int i = 0; i < m; i++) sz[i] = w;
+    if (k == 's') {
+        av_val b = av_ucast(F, AV_I64, av_cast(F, AV_I8, toi64(x, a1->ty)));
+        av_val w8 = av_mul(F, b, I64(0x0101010101010101));
+        for (int i = 0; i < m; i++) v[i] = sz[i] == 8 ? w8 : av_cast(F, ty[sz[i]], w8);
+    } else {
+        for (int i = 0; i < m; i++) v[i] = av_load(F, ty[sz[i]], av_add(F, x, I64(off[i])));
+    }
+    for (int i = 0; i < m; i++) av_store(F, av_add(F, d, I64(off[i])), v[i]);
+    return d;
+}
+
 static av_val builtin(cp_node *e, int *done)
 {
     cp_node *c = e->a;
@@ -1983,6 +2018,10 @@ static av_val builtin(cp_node *e, int *done)
     if (namedis(c, "__builtin_alloca") || namedis(c, "alloca")
             || namedis(c, "__builtin_alloca_with_align")) {
         return av_alloca(F, toi64(rval(a0), a0->ty), 16);
+    }
+    if (a2 && !a2->next) {
+        av_val r = smallmem(c, a0, a1, a2);
+        if (r.id) return r;
     }
     if (namedis(c, "__builtin_constant_p")) return I32(a0 && a0->isconst ? 1 : 0);
     if (namedis(c, "__builtin_prefetch") || namedis(c, "__builtin_ia32_pause")
@@ -4833,6 +4872,9 @@ int main(int argc, char **argv)
             depphony = 1;
         } else if (!strncmp(a, "-O", 2)) {
             optlevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : 2;
+        } else if (!strncmp(a, "-fno-builtin", 12) || !strcmp(a, "-ffreestanding")) {
+            nobuiltin = 1;
+            if (a[2] == 'f') push(&ppargs, a);   // __STDC_HOSTED__ 0
         }
         // other flags (-W, -f, -m, -pipe, -M...) are ignored
     }
