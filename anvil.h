@@ -6150,8 +6150,13 @@ static void av_gencall0_(av_cg *g, av_ins *in, i32 at)
             av_ldi_(g, p->reg, p->val);
         }
     }
-    if (nsse) av_movi_(a, 4, RAX, nsse);
-    else av_alu_(a, 6, 4, RAX, av_R_(RAX));   // xor eax, eax: al for varargs
+    // al: the vector registers used, for a variadic callee (one defined
+    // here and not variadic needs none)
+    av_value *cfv = &f->vals[in->a];
+    b32 knownfixed = cfv->kind == V_SYM && m->syms[cfv->ref].kind == SK_FUNC && m->syms[cfv->ref].fn
+                     && !m->syms[cfv->ref].fn->variadic;
+    if (!knownfixed && nsse) av_movi_(a, 4, RAX, nsse);
+    else if (!knownfixed) av_alu_(a, 6, 4, RAX, av_R_(RAX));   // xor eax, eax
     // a tail call (level 2): the call returns straight to our caller. Only
     // when nothing of this frame can be in use: no stack objects at all.
     av_ins *nx = at + 1 < f->nins ? &f->ins[at + 1] : 0;
