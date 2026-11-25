@@ -5156,7 +5156,8 @@ static void av_genbin_(av_cg *g, av_ins *in)
             if (s.isimm) av_alui_(a, aop[in->sub], sz, av_R_(r), s.imm);
             else av_alu_(a, aop[in->sub], sz, r, s.x);
         }
-        av_canonr_(g, r, t);
+        // and, or, xor of values already in canonical form stay in it
+        if (in->sub != B_AND && in->sub != B_OR && in->sub != B_XOR) av_canonr_(g, r, t);
         av_sti_(g, in->dst, r);
     } break;
     case B_DIV: case B_UDIV: case B_REM: case B_UREM: {
