@@ -4094,9 +4094,11 @@ typedef struct {
     av_dfn    *dfn;
 } av_cg;
 
-#define AV_NINTREGS 10
-static const u8 av_intregs_[AV_NINTREGS] = {RSI, RDI, R8, R9, R10, RBX, R12, R13, R14, R15};
-#define AV_NCALLER 5
+// R11 is also the code generator's scratch, but only in calls, atomics
+// and the parameter moves at entry: values living there do not get it
+#define AV_NINTREGS 11
+static const u8 av_intregs_[AV_NINTREGS] = {RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15};
+#define AV_NCALLER 6
 #define AV_NFLTREGS 14
 
 static b32 av_calleesaved_(i32 r)
@@ -4397,6 +4399,7 @@ static void av_regalloc_(av_cg *g)
     i32 *head = NEW(m, n, i32), *tail = NEW(m, n, i32), *bf = NEW(m, n, i32), *bl = NEW(m, n, i32);
     i32 *stamp = NEW(m, n, i32), *touched = NEW(m, n, i32);
     i64 *wt = NEW(m, n, i64);
+    i32 *r11use = NEW(m, f->nins + 1, i32), nr11 = 0;   // where R11 is scratch
     for (i32 d = 0; d < n; d++) head[d] = tail[d] = stamp[d] = -1;
     #define MENTION(D, P) do { i32 d_ = (D); \
         if (stamp[d_] != k) { stamp[d_] = k; bf[d_] = (P); touched[nt++] = d_; } \
@@ -4415,6 +4418,7 @@ static void av_regalloc_(av_cg *g)
             av_ins *in = &f->ins[i];
             i32 pos = 2*i + 2;
             if (in->op == O_CALL) g->calls[g->ncalls++] = pos;
+            if (in->op == O_CALL || in->op == O_ATOMIC) r11use[nr11++] = pos;
             if (in->op == O_ASM) {
                 if (!g->asmpos) g->asmpos = NEW(m, f->nins, i32);
                 g->asmpos[g->nasmpos++] = pos;
@@ -4552,6 +4556,19 @@ static void av_regalloc_(av_cg *g)
             for (i32 r = XMM0; r < XMM0 + AV_NFLTREGS && !cross; r++) ok[r] = 1;
         } else {
             for (i32 j = cross ? AV_NCALLER : 0; j < AV_NINTREGS; j++) ok[av_intregs_[j]] = 1;
+        }
+        if (!flt) {   // R11: not at entry, nor where a call or atomic uses it
+            b32 bad = p <= 1;
+            for (i32 x = ro[d]; x < ro[d + 1] && !bad; x++) {
+                i32 lo = 0, hi = nr11;   // first use at or after the range's start
+                while (lo < hi) {
+                    i32 mid = (lo + hi) / 2;
+                    if (r11use[mid] < rs[x]) lo = mid + 1;
+                    else hi = mid;
+                }
+                bad = lo < nr11 && r11use[lo] <= re[x];
+            }
+            if (bad) ok[R11] = 0;
         }
         for (i32 j = 0; j < na; j++) busy[g->reg[g->rv[act[j]]]] = 1;
         for (i32 j = 0; j < ni; j++) {
