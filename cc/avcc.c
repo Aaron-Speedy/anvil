@@ -1246,6 +1246,15 @@ static av_val builtin(cp_node *e, int *done)
         return av_alloca(F, toi64(rval(a0), a0->ty), 16);
     }
     if (namedis(c, "__builtin_constant_p")) return I32(a0 && a0->isconst ? 1 : 0);
+    if (namedis(c, "__builtin_prefetch") || namedis(c, "__builtin_ia32_pause")
+            || namedis(c, "__builtin_speculation_safe_value")) {
+        av_val v = I32(0);
+        for (cp_node *x = a0; x; x = x->next) {
+            if (x == a0 && namedis(c, "__builtin_speculation_safe_value")) v = rval(x);
+            else discard(x);
+        }
+        return v;
+    }
     if (startswith(name, "__builtin_bswap")) {
         int bits = atoi(name.data + 15);
         av_val x = av_ucast(F, AV_I64, rval(a0));
@@ -2277,6 +2286,125 @@ static int hasvla(cp_node *block)
     return 0;
 }
 
+// GNU inline assembly, through av_inlineasm. Register outputs that are
+// not plain variables go through a temporary.
+static cp_str strval(cp_node *n)
+{
+    cp_str r = {0, 0};
+    if (n && n->kind == CP_E_STRING) r = n->sval;
+    return r;
+}
+
+static void asmstmt(cp_node *s)
+{
+    cp_str tmpl = strval(s->a);
+    char buf[8192];
+    size_t bn = 0;
+    // operands, outputs first, for names and the template
+    cp_node *ops[32];
+    int nout = 0, nin = 0;
+    for (cp_node *o = s->b; o && nout < 30; o = o->next) if (o->kind == CP_S_ASMOPERAND) ops[nout++] = o;
+    for (cp_node *o = s->c; o && nout + nin < 30; o = o->next) if (o->kind == CP_S_ASMOPERAND) ops[nout + nin++] = o;
+    if (s->list) {
+        error(s, "asm goto is not supported");
+        return;
+    }
+    // %[name] -> %N
+    for (ptrdiff_t i = 0; i < tmpl.len && bn + 8 < sizeof(buf); i++) {
+        char c = tmpl.data[i];
+        if (c == '%' && i + 1 < tmpl.len && tmpl.data[i + 1] == '[') {
+            ptrdiff_t e = i + 2;
+            while (e < tmpl.len && tmpl.data[e] != ']') e++;
+            cp_str nm = {tmpl.data + i + 2, e - i - 2};
+            int k = -1;
+            for (int x = 0; x < nout + nin; x++) {
+                if (ops[x]->text.len == nm.len && !memcmp(ops[x]->text.data, nm.data, (size_t)nm.len)) k = x;
+            }
+            if (k < 0) { error(s, "asm: no operand named %.*s", (int)nm.len, nm.data); return; }
+            bn += (size_t)snprintf(buf + bn, sizeof(buf) - bn, "%%%d", k);
+            i = e;
+            continue;
+        }
+        if (c == '%' && i + 2 < tmpl.len && tmpl.data[i + 2] == '[' && strchr("kwbqcPa", tmpl.data[i + 1])) {
+            ptrdiff_t e = i + 3;
+            while (e < tmpl.len && tmpl.data[e] != ']') e++;
+            cp_str nm = {tmpl.data + i + 3, e - i - 3};
+            int k = -1;
+            for (int x = 0; x < nout + nin; x++) {
+                if (ops[x]->text.len == nm.len && !memcmp(ops[x]->text.data, nm.data, (size_t)nm.len)) k = x;
+            }
+            if (k < 0) { error(s, "asm: no operand named %.*s", (int)nm.len, nm.data); return; }
+            bn += (size_t)snprintf(buf + bn, sizeof(buf) - bn, "%%%c%d", tmpl.data[i + 1], k);
+            i = e;
+            continue;
+        }
+        buf[bn++] = c;
+    }
+    if (!s->ival) {   // basic asm: no operands, % is literal
+        bn = 0;
+        for (ptrdiff_t i = 0; i < tmpl.len && bn + 2 < sizeof(buf); i++) {
+            if (tmpl.data[i] == '%') buf[bn++] = '%';
+            buf[bn++] = tmpl.data[i];
+        }
+    }
+    av_asmop aops[32];
+    LV outlv[32];
+    av_val tmpv[32];
+    for (int i = 0; i < nout + nin; i++) {
+        cp_node *o = ops[i];
+        cp_str c = strval(o->b);
+        int mem = 0, plus = 0;
+        for (ptrdiff_t k = 0; k < c.len; k++) {
+            mem |= c.data[k] == 'm' || c.data[k] == 'o';
+            plus |= c.data[k] == '+';
+        }
+        int alsoreg = 0;
+        for (ptrdiff_t k = 0; k < c.len; k++) alsoreg |= strchr("rqgabcdSDRQx", c.data[k]) != 0;
+        if (alsoreg) mem = 0;   // "rm", "g": use a register
+        aops[i].constraint = (av_str){c.data, c.len};
+        tmpv[i] = AV_NONE;
+        if (mem) {
+            aops[i].val = addr(o->a);
+            continue;
+        }
+        if (i < nout) {
+            outlv[i] = lval(o->a);
+            av_type t = sty(o->a->ty, o);
+            if (aflt(t)) { error(s, "asm: floating point operands are not supported"); return; }
+            if (outlv[i].k == LV_VAR && !isbool(o->a->ty)) {
+                aops[i].val = outlv[i].p;
+            } else {
+                av_type vt = t == AV_I8 || t == AV_U8 || t == AV_I16 || t == AV_U16 ? t : t;
+                tmpv[i] = av_var(F, vt);
+                if (plus) av_set(F, tmpv[i], lvload(outlv[i], o));
+                aops[i].val = tmpv[i];
+            }
+        } else {
+            if (o->a->isconst == 1) aops[i].val = av_int(F, vty(o->a->ty, o), o->a->cval);
+            else {
+                av_val v = rval(o->a);
+                if (aflt(av_typeof(F, v))) { error(s, "asm: floating point operands are not supported"); return; }
+                aops[i].val = v;
+            }
+        }
+    }
+    char clob[1024];
+    size_t cn = 0;
+    for (cp_node *x = s->d; x; x = x->next) {
+        cp_str c = strval(x);
+        if (cn + (size_t)c.len + 2 < sizeof(clob)) {
+            memcpy(clob + cn, c.data, (size_t)c.len);
+            cn += (size_t)c.len;
+            clob[cn++] = ',';
+        }
+    }
+    av_inlineasm(F, (av_str){buf, (ptrdiff_t)bn}, nout, aops, nin, aops + nout,
+                 (av_str){clob, (ptrdiff_t)cn});
+    for (int i = 0; i < nout; i++) {
+        if (tmpv[i].id) lvstore(outlv[i], cvt(tmpv[i], ops[i]->a->ty, ops[i]->a->ty, s), s);
+    }
+}
+
 static void stmt(cp_node *s)
 {
     if (!s) return;
@@ -2390,7 +2518,7 @@ static void stmt(cp_node *s)
         deadend();
         return;
     case CP_S_RETURN: retstmt(s); return;
-    case CP_S_ASM: error(s, "inline assembly is not supported"); return;
+    case CP_S_ASM: asmstmt(s); return;
     }
     cp_str k = cp_nodename(s->kind);
     error(s, "unsupported statement (%.*s)", (int)k.len, k.data);
@@ -2588,13 +2716,51 @@ static void globals(void)
     }
 }
 
+// Which function definitions to emit: everything external, plus static
+// and inline functions reachable from emitted code or data (as gcc does,
+// so unused inline functions in headers are never compiled).
+static Map needed;
+static cp_node **work;
+static int nwork, cwork;
+
+static void need(cp_sym *s)
+{
+    if (!s || s->kind != CP_SYM_FUNC || !s->def || s->def->kind != CP_D_FUNC) return;
+    if (mapget(&needed, s)) return;
+    mapput(&needed, s, (void *)1);
+    if (nwork == cwork) work = realloc(work, sizeof(*work) * (size_t)(cwork = cwork*2 + 64));
+    work[nwork++] = s->def;
+}
+
+static int32_t needwalk(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)ctx;
+    (void)parent;
+    if (n->kind == CP_E_IDENT && n->ref && n->ref->sym) need(n->ref->sym);
+    return 1;
+}
+
 static int compileunit(void)
 {
     mapclear(&gnames);
+    mapclear(&needed);
+    nwork = 0;
     asmlabels();
     globals();
     for (cp_node *d = U->decls; d; d = d->next) {
-        if (d->kind == CP_D_FUNC && d->list) funcdef(d);
+        if (d->kind == CP_D_FUNC && d->list && d->list->sym) {
+            cp_sym *s = d->list->sym;
+            int inl = (d->flags & CP_SC_INLINE) && !(d->flags & CP_SC_EXTERN);
+            if (s->linkage != CP_LINK_INTERNAL && !inl) need(s);
+        } else if (d->kind == CP_D_DECL) {
+            for (cp_node *m = d->list; m; m = m->next) {
+                if (m->kind == CP_D_DECLARATOR && m->a) cp_walk(m->a, needwalk, 0);
+            }
+        }
+    }
+    for (int i = 0; i < nwork; i++) cp_walk(work[i]->a, needwalk, 0);
+    for (cp_node *d = U->decls; d; d = d->next) {
+        if (d->kind == CP_D_FUNC && d->list && mapget(&needed, d->list->sym)) funcdef(d);
     }
     return !nerrors;
 }
@@ -2628,7 +2794,7 @@ static void *dlopen_(char const *, int);
 
 int main(int argc, char **argv)
 {
-    Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0};
+    Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0};
     char *out = 0;
     int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0;
     for (int i = 1; i < argc; i++) {
@@ -2639,6 +2805,7 @@ int main(int argc, char **argv)
         }
         if (a[0] != '-' || !a[1]) {
             if (endswith(a, ".c") || endswith(a, ".i")) push(&srcs, a);
+            else if (endswith(a, ".s") || endswith(a, ".S")) push(&asms, a);
             else push(&objs, a);
             if (run) runfile = 1;
             continue;
@@ -2664,6 +2831,16 @@ int main(int argc, char **argv)
         }
         // other flags (-O, -W, -f, -m, -pipe, -M...) are ignored
     }
+    // assembly sources go to the system assembler (through cc)
+    for (int i = 0; i < asms.n; i++) {
+        char *o = compileonly && out && asms.n == 1 && !srcs.n ? out : objname(asms.v[i]);
+        if (endswith(o, ".S") || endswith(o, ".s")) o = fmt("%.*s.o", (int)strlen(o) - 2, o);
+        char *cmd = fmt("cc -c -o '%s' '%s'", o, asms.v[i]);
+        for (int k = 0; k < ppargs.n; k++) cmd = fmt("%s '%s'", cmd, ppargs.v[k]);
+        if (system(cmd)) return 1;
+        if (!compileonly) push(&objs, o);
+    }
+    if (compileonly && !srcs.n && asms.n) return 0;
     if (!srcs.n && !objs.n) {
         fprintf(stderr, "usage: avcc [-c] [-o out] [-g] [-run] [-I -D -U -std=] file.c...\n");
         return 2;
@@ -2674,6 +2851,11 @@ int main(int argc, char **argv)
     av_module *last = 0;
     // the host configuration (asks cc for its macros) once for all files
     cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
+    // no SSE or MMX macros: projects take their portable paths rather
+    // than x86 intrinsics (avcc does not implement __builtin_ia32_*)
+    push(&ppargs, "-mno-mmx");
+    push(&ppargs, "-mno-sse");
+    push(&ppargs, "-mno-sse2");
     cp_config *cfg = srcs.n ? cp_hostconfig(&cfga, ppargs.n, ppargs.v) : 0;
     for (int i = 0; i < srcs.n; i++) {
         curfile = srcs.v[i];

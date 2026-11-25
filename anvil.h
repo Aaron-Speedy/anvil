@@ -289,6 +289,20 @@ av_val av_call(av_fn *, av_val callee, av_type ret, int32_t n, av_val const *arg
 #define AV_ARGS(...) \
     (int32_t)(sizeof((av_val[]){__VA_ARGS__})/sizeof(av_val)), (av_val[]){__VA_ARGS__}
 
+// Inline assembly, GNU style, in AT&T syntax, for a common subset of
+// x86-64 instructions (moves, arithmetic, bit operations, atomics with
+// lock, cpuid, rdtsc, fences, and the like; local labels 1: with jumps
+// 1b and 1f). %0, %1, ... are the operands in order, outputs first; %k0
+// %w0 %b0 %q0 pick the register size and %c0 a bare constant. Constraints:
+// r q g (any register), a b c d S D (that register), m (memory: the value
+// is the address), i n (constant), 0-9 (the same as that operand), with
+// = or + on outputs. An output is a variable, or an address for "=m".
+// clobbers is GNU's list ("memory", "cc", register names); every register
+// may be clobbered anyway.
+typedef struct { av_str constraint; av_val val; } av_asmop;
+void av_inlineasm(av_fn *, av_str text, int32_t nout, av_asmop const *out,
+                  int32_t nin, av_asmop const *in, av_str clobbers);
+
 // Variadic functions: ap is the address of an AV_VALIST object. av_vaarg
 // takes scalars and aggregates (passed by value as C does).
 void   av_vastart(av_fn *, av_val ap);
@@ -675,6 +689,16 @@ typedef struct {
 
 enum { C_IF, C_ELSE, C_LOOP, C_SWITCH };
 
+// One inline assembly statement. Operands: outputs then inputs. val is
+// the value read (inputs, "+" outputs, "m" addresses), slot the stack slot
+// a register output is written to.
+typedef struct { av_str cons; i32 val, slot; } av_asmopnd;
+struct av_asmrec {
+    av_str      text, clobbers;
+    av_asmopnd *op;
+    i32         nout, nin;
+};
+
 struct av_fn {
     av_module *m;
     av_fn     *next;
@@ -694,6 +718,8 @@ struct av_fn {
     i64       *pool;   i32 npool, cpool;     // call args, switch tables
     av_ctl    *ctl;    i32 nctl, cctl;
     i64       *cases;  i32 ncases, ccases;   // open switches: value, label
+    struct av_asmrec *asms; i32 nasms, casms;  // inline assembly
+    b32        hasasm;
     av_ins     scratch;                      // target for unreachable code
     av_dtype   retdt;
 };
@@ -1553,7 +1579,7 @@ void av_daddr(av_data *d, av_str sym, int64_t addend)
 
 enum {
     O_LABEL, O_COPY, O_BIN, O_UN, O_CMP, O_CAST, O_LOAD, O_STORE,
-    O_COPYMEM, O_ALLOCA, O_CALL, O_VASTART, O_VAARG, O_SPSAVE, O_SPRESTORE,
+    O_COPYMEM, O_ALLOCA, O_CALL, O_VASTART, O_VAARG, O_SPSAVE, O_SPRESTORE, O_ASM,
     // terminators
     O_JMP, O_BR, O_SWITCH, O_RET, O_UNREACH,
 };
@@ -2317,6 +2343,74 @@ av_val av_call(av_fn *f, av_val callee, av_type ret, int32_t n, av_val const *ar
     in->b    = start;
     in->imm  = n;
     return av_mkh_(f, r);
+}
+
+void av_inlineasm(av_fn *f, av_str text, int32_t nout, av_asmop const *out,
+                  int32_t nin, av_asmop const *in, av_str clobbers)
+{
+    FGUARD(f, );
+    if (nout < 0 || nin < 0 || nout + nin > 30 || (nout && !out) || (nin && !in)) {
+        av_ferr_(f, "av_inlineasm: bad operand counts");
+        return;
+    }
+    av_module *m = f->m;
+    struct av_asmrec *r = PUSH(m, f->asms, f->nasms, f->casms);
+    r->text = av_strdup_(m, text);
+    r->clobbers = av_strdup_(m, clobbers);
+    r->nout = nout;
+    r->nin = nin;
+    r->op = NEW(m, nout + nin, av_asmopnd);
+    i32 *vars = NEW(m, nout + 1, i32);
+    for (i32 i = 0; i < nout + nin; i++) {
+        av_asmop const *o = i < nout ? &out[i] : &in[i - nout];
+        av_asmopnd *d = &r->op[i];
+        d->cons = av_strdup_(m, o->constraint);
+        i32 v = av_use_(f, o->val, "av_inlineasm");
+        if (!v) return;
+        b32 mem = 0, reg = 0;   // memory only when no register is allowed
+        for (iz k = 0; k < d->cons.len; k++) {
+            char ch = d->cons.data[k];
+            mem |= ch == 'm' || ch == 'o' || ch == 'V';
+            reg |= ch == 'r' || ch == 'q' || ch == 'g' || ch == 'a' || ch == 'b' || ch == 'c'
+                || ch == 'd' || ch == 'S' || ch == 'D' || ch == 'R' || ch == 'Q' || ch == 'x'
+                || (ch >= '0' && ch <= '9');
+        }
+        mem &= !reg;
+        if (i < nout && !mem) {
+            if (f->vals[v].kind != V_REG || av_isagg_(f->vals[v].type) || av_isfp_(f->vals[v].type)) {
+                av_ferr_(f, "av_inlineasm: output %d must be an integer variable", i);
+                return;
+            }
+            d->slot = av_newval_(f, AV_PTR, V_SLOT);
+            f->vals[d->slot].ref = av_newslot_(f, AV_I64);
+            vars[i] = v;
+            d->val = d->cons.len && d->cons.data[0] == '+' ? v : 0;
+        } else {
+            if (mem && !av_isaddr_(f->vals[v].type)) {
+                av_ferr_(f, "av_inlineasm: operand %d is memory: give its address", i);
+                return;
+            }
+            d->val = v;
+        }
+    }
+    f->hasasm = 1;
+    av_ins *in2 = av_emit_(f, O_ASM);
+    in2->imm = f->nasms - 1;
+    // outputs come back through their slots
+    for (i32 i = 0; i < nout; i++) {
+        av_asmopnd *d = &r->op[i];
+        if (!d->slot) continue;
+        av_type t = f->vals[vars[i]].type;
+        i32 x = av_newval_(f, t, V_REG);
+        av_ins *ld = av_emit_(f, O_LOAD);
+        ld->type = t;
+        ld->dst = x;
+        ld->a = d->slot;
+        av_ins *cp = av_emit_(f, O_COPY);
+        cp->type = t;
+        cp->dst = vars[i];
+        cp->a = x;
+    }
 }
 
 void av_vastart(av_fn *f, av_val ap)
@@ -3506,6 +3600,7 @@ typedef struct {
     i32       *nuse, *ndef;
     i32       *beg, *end;
     i32       *calls; i32 ncalls;
+    i32       *asmpos; i32 nasmpos;
     u32        usedcs;
     i32        frame, rsa, sretoff, x87tmp;
     av_pabi   *pabi;
@@ -3558,6 +3653,12 @@ static i32 av_uses_(av_cg *g, av_ins *in)
     g->ntmp = 0;
     av_module *m = g->m;
     switch (in->op) {
+    case O_ASM: {
+        struct av_asmrec *r = &g->f->asms[in->imm];
+        GROW(m, g->tmp, g->ntmp, g->ctmp, r->nout + r->nin + 1);
+        for (i32 i = 0; i < r->nout + r->nin; i++) if (r->op[i].val) g->tmp[g->ntmp++] = r->op[i].val;
+        return g->ntmp;
+    }
     case O_CALL:
         GROW(m, g->tmp, g->ntmp, g->ctmp, (i32)in->imm + 1);
         g->tmp[g->ntmp++] = in->a;
@@ -3807,6 +3908,10 @@ static void av_regalloc_(av_cg *g)
             av_ins *in = &f->ins[i];
             i32 pos = 2*i + 2;
             if (in->op == O_CALL) g->calls[g->ncalls++] = pos;
+            if (in->op == O_ASM) {
+                if (!g->asmpos) g->asmpos = NEW(m, f->nins, i32);
+                g->asmpos[g->nasmpos++] = pos;
+            }
             i32 nu = av_uses_(g, in);
             for (i32 j = 0; j < nu; j++) {
                 i32 d = g->dense[g->tmp[j]];
@@ -3822,7 +3927,11 @@ static void av_regalloc_(av_cg *g)
     for (i32 d = 0; d < n; d++) {
         i32 v = g->rv[d];
         if (g->beg[d] > g->end[d] || !g->nuse[v]) continue;   // never live
-        if ((g->out->debug && (f->vals[v].flags & VF_NAMED)) || f->vals[v].type == AV_F80) {
+        b32 atasm = 0;   // live at an inline asm: in memory, so the asm has every register
+        for (i32 k = 0; k < g->nasmpos && !atasm; k++) {
+            atasm = g->beg[d] <= g->asmpos[k] && g->asmpos[k] <= g->end[d];
+        }
+        if ((g->out->debug && (f->vals[v].flags & VF_NAMED)) || f->vals[v].type == AV_F80 || atasm) {
             g->spill[v] = 1;   // forced into memory; offset set later
             continue;
         }
@@ -5062,6 +5171,584 @@ static void av_genswitch_(av_cg *g, av_ins *in)
     av_jumpto_(g, g->lblk[in->b]);
 }
 
+// ----------------------------------------------------------------------
+// Inline assembly: a small AT&T assembler
+// ----------------------------------------------------------------------
+
+static char const *const av_r64_[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+static char const *const av_r32_[16] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"};
+static char const *const av_r16_[16] = {"ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+    "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"};
+static char const *const av_r8_[16] = {"al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+    "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"};
+
+// A register name: number and size; -1 if not one.
+static i32 av_regname_(av_str n, i32 *size)
+{
+    for (i32 r = 0; r < 16; r++) {
+        if (av_eq_(n, av_cstr_(av_r64_[r]))) { *size = 8; return r; }
+        if (av_eq_(n, av_cstr_(av_r32_[r]))) { *size = 4; return r; }
+        if (av_eq_(n, av_cstr_(av_r16_[r]))) { *size = 2; return r; }
+        if (av_eq_(n, av_cstr_(av_r8_[r]))) { *size = 1; return r; }
+    }
+    return -1;
+}
+
+enum { AO_NONE, AO_REG, AO_IMM, AO_MEM, AO_LBL };
+typedef struct { i32 kind, reg, size; i64 imm; av_rm m; i32 lbl; b32 back; } av_aop;
+
+typedef struct {
+    av_cg *g;
+    i32    at;
+    char const *p, *end;
+    b32    bad;
+    iz     lbloff[10];          // last definition of each local label
+    struct { iz at; i32 lbl; } fwd[64];
+    i32    nfwd;
+} av_asmp;
+
+static void av_asmskip_(av_asmp *A)
+{
+    while (A->p < A->end && (*A->p == ' ' || *A->p == '\t')) A->p++;
+}
+
+static b32 av_asmnum_(av_asmp *A, i64 *v)
+{
+    av_asmskip_(A);
+    b32 neg = 0;
+    if (A->p < A->end && (*A->p == '-' || *A->p == '+')) neg = *A->p++ == '-';
+    if (A->p >= A->end || *A->p < '0' || *A->p > '9') return 0;
+    u64 x = 0;
+    if (A->end - A->p > 1 && A->p[0] == '0' && (A->p[1] | 32) == 'x') {
+        A->p += 2;
+        for (; A->p < A->end; A->p++) {
+            char c = *A->p;
+            i32 d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+            if (d < 0) break;
+            x = x*16 + (u64)d;
+        }
+    } else {
+        for (; A->p < A->end && *A->p >= '0' && *A->p <= '9'; A->p++) x = x*10 + (u64)(*A->p - '0');
+    }
+    *v = neg ? -(i64)x : (i64)x;
+    return 1;
+}
+
+static i32 av_asmreg_(av_asmp *A, i32 *size)
+{
+    av_asmskip_(A);
+    if (A->p >= A->end || *A->p != '%') return -1;
+    char const *b = ++A->p;
+    while (A->p < A->end && ((*A->p >= 'a' && *A->p <= 'z') || (*A->p >= '0' && *A->p <= '9'))) A->p++;
+    av_str n = {(char *)b, A->p - b};
+    return av_regname_(n, size);
+}
+
+static b32 av_asmop_(av_asmp *A, av_aop *o)
+{
+    av_zero_(o, (iz)sizeof(*o));
+    av_asmskip_(A);
+    if (A->p >= A->end) return 0;
+    i8 seg = 0;
+    if (A->end - A->p > 4 && A->p[0] == '%' && (A->p[1] == 'f' || A->p[1] == 'g') && A->p[2] == 's'
+            && A->p[3] == ':') {
+        seg = A->p[1] == 'f' ? 0x64 : 0x65;
+        A->p += 4;
+    }
+    if (*A->p == '$') {
+        A->p++;
+        o->kind = AO_IMM;
+        return av_asmnum_(A, &o->imm);
+    }
+    if (*A->p == '%') {
+        o->kind = AO_REG;
+        o->reg = av_asmreg_(A, &o->size);
+        return o->reg >= 0;
+    }
+    if (*A->p == '*') A->p++;   // indirect jump operand
+    // a numeric label reference: 1b or 1f
+    if (A->end - A->p >= 2 && *A->p >= '0' && *A->p <= '9' && (A->p[1] == 'b' || A->p[1] == 'f')) {
+        o->kind = AO_LBL;
+        o->lbl = *A->p - '0';
+        o->back = A->p[1] == 'b';
+        A->p += 2;
+        return 1;
+    }
+    // memory: disp(base, index, scale)
+    i64 disp = 0;
+    av_asmnum_(A, &disp);
+    av_asmskip_(A);
+    o->kind = AO_MEM;
+    o->m = av_M_(NOREG, (i32)disp);
+    o->m.seg = seg;
+    if (A->p < A->end && *A->p == '(') {
+        A->p++;
+        i32 sz;
+        av_asmskip_(A);
+        if (A->p < A->end && *A->p == '%') {
+            i32 b = av_asmreg_(A, &sz);
+            if (b < 0) return 0;
+            o->m.base = (i8)b;
+        }
+        av_asmskip_(A);
+        if (A->p < A->end && *A->p == ',') {
+            A->p++;
+            i32 x = av_asmreg_(A, &sz);
+            if (x < 0) return 0;
+            o->m.index = (i8)x;
+            i64 sc = 1;
+            av_asmskip_(A);
+            if (A->p < A->end && *A->p == ',') {
+                A->p++;
+                if (!av_asmnum_(A, &sc)) return 0;
+            }
+            o->m.scale = (u8)sc;
+        }
+        av_asmskip_(A);
+        if (A->p >= A->end || *A->p != ')') return 0;
+        A->p++;
+    }
+    return 1;
+}
+
+static i32 av_ccname_(av_str s)
+{
+    static char const *n[] = {"o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np",
+                              "l", "ge", "le", "g"};
+    for (i32 i = 0; i < 16; i++) if (av_eq_(s, av_cstr_(n[i]))) return i;
+    static const struct { char const *n; i32 cc; } alias[] = {
+        {"c", 2}, {"nae", 2}, {"nb", 3}, {"nc", 3}, {"z", 4}, {"nz", 5}, {"na", 6},
+        {"nbe", 7}, {"pe", 10}, {"po", 11}, {"nge", 12}, {"nl", 13}, {"ng", 14}, {"nle", 15},
+    };
+    for (i32 i = 0; i < countof(alias); i++) if (av_eq_(s, av_cstr_(alias[i].n))) return alias[i].cc;
+    return -1;
+}
+
+static av_rm av_aoprm_(av_aop *o) { return o->kind == AO_REG ? av_R_(o->reg) : o->m; }
+
+// One instruction (mnemonic with operands, AT&T order: source first).
+static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
+{
+    av_asm *a = &A->g->a;
+    av_aop *src = nop > 1 ? &op[0] : 0, *dst = nop ? &op[nop - 1] : 0;
+    static const struct { char const *n; u8 b[3]; i32 len; } zero[] = {
+        {"cpuid", {0x0f, 0xa2}, 2}, {"rdtsc", {0x0f, 0x31}, 2}, {"rdtscp", {0x0f, 0x01, 0xf9}, 3},
+        {"pause", {0xf3, 0x90}, 2}, {"mfence", {0x0f, 0xae, 0xf0}, 3},
+        {"lfence", {0x0f, 0xae, 0xe8}, 3}, {"sfence", {0x0f, 0xae, 0xf8}, 3}, {"nop", {0x90}, 1},
+        {"syscall", {0x0f, 0x05}, 2}, {"ud2", {0x0f, 0x0b}, 2}, {"int3", {0xcc}, 1},
+        {"hlt", {0xf4}, 1}, {"cld", {0xfc}, 1}, {"std", {0xfd}, 1},
+        {"xgetbv", {0x0f, 0x01, 0xd0}, 3}, {"cltq", {0x48, 0x98}, 2}, {"cqto", {0x48, 0x99}, 2},
+        {"cqo", {0x48, 0x99}, 2}, {"cltd", {0x99}, 1}, {"cdq", {0x99}, 1}, {"leave", {0xc9}, 1},
+        {"ret", {0xc3}, 1}, {"clc", {0xf8}, 1}, {"stc", {0xf9}, 1}, {"rdpid", {0}, 0},
+        {"movsb", {0xa4}, 1}, {"movsq", {0x48, 0xa5}, 2}, {"movsl", {0xa5}, 1},
+        {"stosb", {0xaa}, 1}, {"stosq", {0x48, 0xab}, 2}, {"stosl", {0xab}, 1},
+    };
+    if (!nop) {
+        for (i32 i = 0; i < countof(zero); i++) {
+            if (zero[i].len && av_eq_(mn, av_cstr_(zero[i].n))) {
+                for (i32 k = 0; k < zero[i].len; k++) av_e1_(a, zero[i].b[k]);
+                return 1;
+            }
+        }
+    }
+    // size: from a register operand, else from the suffix
+    i32 sz = 0;
+    for (i32 i = 0; i < nop; i++) if (op[i].kind == AO_REG && !sz) sz = op[i].size;
+    static char const *const names[] = {
+        "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "mov", "lea", "test", "xchg",
+        "cmpxchg", "xadd", "bswap", "bsf", "bsr", "popcnt", "lzcnt", "tzcnt", "inc", "dec",
+        "neg", "not", "mul", "imul", "div", "idiv", "shl", "sal", "shr", "sar", "rol", "ror",
+        "push", "pop", "jmp", "call", "bt", "bts", "btr", "btc",
+    };
+    i32 which = -1;
+    av_str base = mn;
+    for (i32 pass = 0; pass < 2 && which < 0; pass++) {
+        if (pass) {
+            char c = mn.data[mn.len - 1];
+            if (mn.len < 2 || (c != 'b' && c != 'w' && c != 'l' && c != 'q')) break;
+            base.len = mn.len - 1;
+            i32 ssz = c == 'b' ? 1 : c == 'w' ? 2 : c == 'l' ? 4 : 8;
+            if (!sz) sz = ssz;
+        }
+        for (i32 i = 0; i < countof(names); i++) if (av_eq_(base, av_cstr_(names[i]))) which = i;
+    }
+    // movzbl & co
+    if (which < 0 && mn.len >= 5 && (av_eq_((av_str){mn.data, 4}, S("movz"))
+                                      || av_eq_((av_str){mn.data, 4}, S("movs"))) && nop == 2) {
+        b32 sign = mn.data[3] == 's';
+        char f = mn.data[4], t = mn.len > 5 ? mn.data[5] : 'l';
+        if (f == 'l' && t == 'q' && sign) { av_movsxd_(a, dst->reg, av_aoprm_(src)); return 1; }
+        if (f != 'b' && f != 'w') return 0;
+        av_movx_(a, sign, f == 'b' ? 1 : 2, t == 'q', dst->reg, av_aoprm_(src));
+        return 1;
+    }
+    if (which < 0 && mn.len > 4 && av_eq_((av_str){mn.data, 4}, S("cmov")) && nop == 2) {
+        av_str c = {mn.data + 4, mn.len - 4};
+        i32 cc = av_ccname_(c);
+        if (cc < 0 && (c.data[c.len - 1] == 'l' || c.data[c.len - 1] == 'q')) {
+            if (!sz) sz = c.data[c.len - 1] == 'q' ? 8 : 4;
+            c.len--;
+            cc = av_ccname_(c);
+        }
+        if (cc < 0) return 0;
+        av_enc_(a, 0, sz == 8, 0, 0x0f40 + (u32)cc, dst->reg, av_aoprm_(src), 0);
+        return 1;
+    }
+    if (which < 0 && mn.len > 3 && mn.data[0] == 's' && mn.data[1] == 'e' && mn.data[2] == 't' && nop == 1) {
+        i32 cc = av_ccname_((av_str){mn.data + 3, mn.len - 3});
+        if (cc < 0) return 0;
+        av_enc_(a, 0, 0, 2, 0x0f90 + (u32)cc, 0, av_aoprm_(dst), 0);
+        return 1;
+    }
+    if (which < 0 && mn.len > 1 && mn.data[0] == 'j' && nop == 1 && dst->kind == AO_LBL) {
+        i32 cc = av_ccname_((av_str){mn.data + 1, mn.len - 1});
+        if (cc < 0) return 0;
+        which = 1000 + cc;
+    }
+    if (which < 0) return 0;
+    if (!sz) sz = 8;
+    if (which >= 1000 || (which == 36 && dst->kind == AO_LBL)) {   // jumps to local labels
+        iz at = which >= 1000 ? av_jcc32_(a, which - 1000) : av_jmp32_(a);
+        if (dst->back) {
+            if (A->lbloff[dst->lbl] < 0) return 0;
+            av_patch32_(a, at, A->lbloff[dst->lbl]);
+        } else if (A->nfwd < 64) {
+            A->fwd[A->nfwd].at = at;
+            A->fwd[A->nfwd++].lbl = dst->lbl;
+        } else return 0;
+        return 1;
+    }
+    switch (which) {
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:   // ALU
+        if (nop != 2) return 0;
+        if (src->kind == AO_IMM) av_alui_(a, which, sz, av_aoprm_(dst), src->imm);
+        else if (src->kind == AO_REG) av_xop_(a, sz, (u32)which*8, (u32)which*8 + 1, src->reg, av_aoprm_(dst), 0);
+        else if (dst->kind == AO_REG) av_xop_(a, sz, (u32)which*8 + 2, (u32)which*8 + 3, dst->reg, src->m, 0);
+        else return 0;
+        return 1;
+    case 8:   // mov
+        if (nop != 2) return 0;
+        if (src->kind == AO_IMM && dst->kind == AO_REG) av_movi_(a, sz < 4 ? 4 : sz, dst->reg, src->imm);
+        else if (src->kind == AO_IMM) av_movmi_(a, sz, dst->m, src->imm);
+        else if (src->kind == AO_REG) av_store_(a, sz, av_aoprm_(dst), src->reg);
+        else if (dst->kind == AO_REG) av_load_(a, sz, dst->reg, src->m);
+        else return 0;
+        return 1;
+    case 9:   // lea
+        if (nop != 2 || src->kind != AO_MEM || dst->kind != AO_REG) return 0;
+        av_enc_(a, sz == 2 ? 0x66 : 0, sz == 8, 0, 0x8d, dst->reg, src->m, 0);
+        return 1;
+    case 10:  // test
+        if (nop != 2) return 0;
+        if (src->kind == AO_IMM) {
+            av_xop_(a, sz, 0xf6, 0xf7, 0, av_aoprm_(dst), sz == 1 ? 1 : sz == 2 ? 2 : 4);
+            av_putle_(a->m, a->b, (u64)src->imm, sz == 1 ? 1 : sz == 2 ? 2 : 4);
+        } else if (src->kind == AO_REG) {
+            av_test_(a, sz, av_aoprm_(dst), src->reg);
+        } else return 0;
+        return 1;
+    case 11: case 12: case 13: {   // xchg, cmpxchg, xadd
+        if (nop != 2 || src->kind != AO_REG) return 0;
+        static const u32 o8[] = {0x86, 0x0fb0, 0x0fc0}, o[] = {0x87, 0x0fb1, 0x0fc1};
+        av_xop_(a, sz, o8[which - 11], o[which - 11], src->reg, av_aoprm_(dst), 0);
+        return 1;
+    }
+    case 14:  // bswap
+        if (nop != 1 || dst->kind != AO_REG) return 0;
+        if (sz == 8 || (dst->reg & 8)) av_e1_(a, 0x40 | (sz == 8 ? 8 : 0) | (dst->reg >> 3));
+        av_e1_(a, 0x0f);
+        av_e1_(a, 0xc8 + (dst->reg & 7));
+        return 1;
+    case 15: case 16: case 17: case 18: case 19: {   // bsf bsr popcnt lzcnt tzcnt
+        if (nop != 2 || dst->kind != AO_REG) return 0;
+        static const u32 o[] = {0x0fbc, 0x0fbd, 0x0fb8, 0x0fbd, 0x0fbc};
+        av_enc_(a, which >= 17 ? 0xf3 : 0, sz == 8, 0, o[which - 15], dst->reg, av_aoprm_(src), 0);
+        return 1;
+    }
+    case 20: case 21:   // inc dec
+        if (nop != 1) return 0;
+        av_xop_(a, sz, 0xfe, 0xff, which - 20, av_aoprm_(dst), 0);
+        return 1;
+    case 22: case 23: case 24: case 26: case 27:   // neg not mul div idiv
+        if (nop != 1) return 0;
+        av_f7_(a, which == 22 ? 3 : which == 23 ? 2 : which == 24 ? 4 : which == 26 ? 6 : 7, sz, av_aoprm_(dst));
+        return 1;
+    case 25:  // imul
+        if (nop == 1) av_f7_(a, 5, sz, av_aoprm_(dst));
+        else if (nop == 2 && dst->kind == AO_REG && src->kind != AO_IMM) av_imul_(a, sz, dst->reg, av_aoprm_(src));
+        else return 0;
+        return 1;
+    case 28: case 29: case 30: case 31: case 32: case 33: {   // shifts and rotates
+        static const i32 d[] = {4, 4, 5, 7, 0, 1};
+        i32 dg = d[which - 28];
+        if (nop == 1) av_shi_(a, dg, sz, av_aoprm_(dst), 1);
+        else if (nop == 2 && src->kind == AO_IMM) av_shi_(a, dg, sz, av_aoprm_(dst), (i32)src->imm);
+        else if (nop == 2 && src->kind == AO_REG && src->reg == RCX) av_shcl_(a, dg, sz, av_aoprm_(dst));
+        else return 0;
+        return 1;
+    }
+    case 34: case 35:   // push pop
+        if (nop != 1 || dst->kind != AO_REG) return 0;
+        if (which == 34) av_push_(a, dst->reg);
+        else av_pop_(a, dst->reg);
+        return 1;
+    case 36: case 37:   // jmp/call *reg
+        if (nop != 1 || dst->kind == AO_IMM) return 0;
+        av_enc_(a, 0, 0, 0, 0xff, which == 36 ? 4 : 2, av_aoprm_(dst), 0);
+        return 1;
+    case 38: case 39: case 40: case 41: {   // bt bts btr btc
+        if (nop != 2) return 0;
+        static const u32 o[] = {0x0fa3, 0x0fab, 0x0fb3, 0x0fbb};
+        if (src->kind == AO_IMM) {
+            av_enc_(a, sz == 2 ? 0x66 : 0, sz == 8, 0, 0x0fba, 4 + which - 38, av_aoprm_(dst), 1);
+            av_e1_(a, src->imm);
+        } else if (src->kind == AO_REG) {
+            av_enc_(a, sz == 2 ? 0x66 : 0, sz == 8, 0, o[which - 38], src->reg, av_aoprm_(dst), 0);
+        } else return 0;
+        return 1;
+    }
+    }
+    return 0;
+}
+
+static b32 av_assemble_(av_cg *g, av_str text, i32 at)
+{
+    av_asmp A = {0};
+    A.g = g;
+    A.at = at;
+    for (i32 i = 0; i < 10; i++) A.lbloff[i] = -1;
+    char const *p = text.data, *end = text.data + text.len;
+    while (p < end) {
+        char const *e = p;
+        while (e < end && *e != '\n' && *e != ';') e++;
+        char const *c = p;   // comments
+        while (c < e && *c != '#') c++;
+        A.p = p;
+        A.end = c;
+        p = e < end ? e + 1 : e;
+        av_asmskip_(&A);
+        if (A.p >= A.end) continue;
+        // local label definition "1:"
+        if (A.end - A.p >= 2 && *A.p >= '0' && *A.p <= '9' && A.p[1] == ':') {
+            i32 l = *A.p - '0';
+            iz here = g->a.b->len;
+            A.lbloff[l] = here;
+            for (i32 k = 0; k < A.nfwd; k++) {
+                if (A.fwd[k].lbl == l) {
+                    av_patch32_(&g->a, A.fwd[k].at, here);
+                    A.fwd[k--] = A.fwd[--A.nfwd];
+                }
+            }
+            A.p += 2;
+            av_asmskip_(&A);
+            if (A.p >= A.end) continue;
+        }
+        if (*A.p == '.') continue;   // directives (alignment and the like) are dropped
+        char const *mb = A.p;
+        while (A.p < A.end && *A.p != ' ' && *A.p != '\t') A.p++;
+        av_str mn = {(char *)mb, A.p - mb};
+        // prefixes
+        while (av_eq_(mn, S("lock")) || av_eq_(mn, S("rep")) || av_eq_(mn, S("repe"))
+               || av_eq_(mn, S("repz")) || av_eq_(mn, S("repne")) || av_eq_(mn, S("repnz"))) {
+            av_e1_(&g->a, mn.data[0] == 'l' ? 0xf0 : mn.len > 3 && mn.data[3] == 'n' ? 0xf2 : 0xf3);
+            av_asmskip_(&A);
+            mb = A.p;
+            while (A.p < A.end && *A.p != ' ' && *A.p != '\t') A.p++;
+            mn = (av_str){(char *)mb, A.p - mb};
+            if (!mn.len) break;
+        }
+        if (!mn.len) continue;
+        av_aop ops[3];
+        i32 nop = 0;
+        av_asmskip_(&A);
+        while (A.p < A.end && nop < 3) {
+            if (!av_asmop_(&A, &ops[nop])) {
+                av_cgerr_(g, at, "inline asm: bad operand in '%S'", (av_str){(char *)mb, c - mb});
+                return 0;
+            }
+            nop++;
+            av_asmskip_(&A);
+            if (A.p < A.end && *A.p == ',') A.p++;
+            else break;
+        }
+        if (!av_asminsn_(&A, mn, ops, nop)) {
+            av_cgerr_(g, at, "inline asm: unsupported instruction '%S'", (av_str){(char *)mb, c - mb});
+            return 0;
+        }
+    }
+    if (A.nfwd) {
+        av_cgerr_(g, at, "inline asm: undefined local label");
+        return 0;
+    }
+    return 1;
+}
+
+static b32 av_hasclobber_(av_str clob, char const *reg)
+{
+    av_str r = av_cstr_(reg);
+    for (iz i = 0; i + r.len <= clob.len; i++) {
+        if (av_eq_((av_str){clob.data + i, r.len}, r)
+                && (i == 0 || clob.data[i - 1] == '"' || clob.data[i - 1] == ',' || clob.data[i - 1] == ' '
+                    || clob.data[i - 1] == '%')
+                && (i + r.len == clob.len || clob.data[i + r.len] == ','
+                    || clob.data[i + r.len] == ' ' || clob.data[i + r.len] == '"')) return 1;
+    }
+    return 0;
+}
+
+static void av_genasm_(av_cg *g, av_ins *in, i32 at)
+{
+    av_fn *f = g->f;
+    av_module *m = g->m;
+    struct av_asmrec *r = &f->asms[in->imm];
+    i32 n = r->nout + r->nin;
+    i32 reg[32], kind[32];   // kind: 0 register, 1 memory, 2 immediate
+    u32 taken = 1u << RSP | 1u << RBP;
+    for (i32 r16 = 0; r16 < 16; r16++) {
+        if (av_hasclobber_(r->clobbers, av_r64_[r16]) || av_hasclobber_(r->clobbers, av_r32_[r16])) {
+            taken |= 1u << r16;
+        }
+    }
+    // fixed registers first, then the rest
+    for (i32 pass = 0; pass < 3; pass++) {
+        for (i32 i = 0; i < n; i++) {
+            av_str c = r->op[i].cons;
+            i32 fixed = -1, k = 0, tie = -1;
+            b32 isreg = 0, ismem = 0, isimm = 0;
+            for (iz j = 0; j < c.len; j++) {
+                char ch = c.data[j];
+                switch (ch) {
+                case 'a': fixed = RAX; break;
+                case 'b': fixed = RBX; break;
+                case 'c': fixed = RCX; break;
+                case 'd': fixed = RDX; break;
+                case 'S': fixed = RSI; break;
+                case 'D': fixed = RDI; break;
+                case 'r': case 'q': case 'R': case 'Q': case 'g': case 'x': isreg = 1; break;
+                case 'm': case 'o': case 'V': ismem = 1; break;
+                case 'i': case 'n': case 'e': case 'I': case 'J': case 'K': case 'L': case 'M':
+                case 'N': case 'Z': isimm = 1; break;
+                default: if (ch >= '0' && ch <= '9') tie = ch - '0'; break;
+                }
+            }
+            (void)k;
+            if (pass == 0) {
+                if (fixed >= 0) {
+                    kind[i] = 0;
+                    reg[i] = fixed;
+                    taken |= 1u << fixed;
+                } else if (ismem && !isreg) {
+                    kind[i] = 1;
+                    reg[i] = -1;
+                } else if (isimm && !isreg && f->vals[r->op[i].val].kind == V_INT) {
+                    kind[i] = 2;
+                    reg[i] = -1;
+                } else if (isimm && f->vals[r->op[i].val].kind == V_INT && !isreg) {
+                    kind[i] = 2;
+                    reg[i] = -1;
+                } else {
+                    kind[i] = tie >= 0 ? 3 : 0;   // 3: tied to an earlier operand
+                    reg[i] = tie >= 0 ? -tie - 2 : -1;
+                }
+            } else if (pass == 1 && kind[i] == 3) {
+                i32 t = -reg[i] - 2;
+                if (t >= n || t == i) {
+                    av_cgerr_(g, at, "inline asm: bad matching constraint");
+                    return;
+                }
+                reg[i] = reg[t];
+                kind[i] = kind[t] == 1 ? 1 : 0;
+            } else if (pass == 2 && reg[i] == -1 && kind[i] != 2) {
+                static const u8 pool[] = {R10, R11, RSI, RDI, R8, R9, RAX, RCX, RDX, RBX, R12, R13, R14, R15};
+                for (i32 k2 = 0; k2 < countof(pool); k2++) {
+                    if (!(taken & (1u << pool[k2]))) {
+                        reg[i] = pool[k2];
+                        taken |= 1u << pool[k2];
+                        break;
+                    }
+                }
+                if (reg[i] < 0) {
+                    av_cgerr_(g, at, "inline asm: out of registers");
+                    return;
+                }
+            }
+        }
+    }
+    av_asm *a = &g->a;
+    // load: inputs, "+" outputs and memory addresses
+    for (i32 i = 0; i < n; i++) {
+        i32 v = r->op[i].val;
+        if (!v || kind[i] == 2) continue;
+        if (i < r->nout && kind[i] == 0 && !r->op[i].val) continue;
+        av_ldi_(g, reg[i], v);
+    }
+    // the template with operands substituted
+    av_buf t = {0};
+    av_str tx = r->text;
+    for (iz i = 0; i < tx.len; i++) {
+        char ch = tx.data[i];
+        if (ch != '%') {
+            av_put1_(m, &t, ch);
+            continue;
+        }
+        if (i + 1 < tx.len && (tx.data[i + 1] == '%' || tx.data[i + 1] == '=')) {
+            av_put1_(m, &t, '%');
+            i++;
+            continue;
+        }
+        char mod = 0;
+        if (i + 1 < tx.len && (tx.data[i + 1] == 'k' || tx.data[i + 1] == 'w' || tx.data[i + 1] == 'b'
+                               || tx.data[i + 1] == 'q' || tx.data[i + 1] == 'c' || tx.data[i + 1] == 'P'
+                               || tx.data[i + 1] == 'a' || tx.data[i + 1] == 'h')) {
+            if (i + 2 < tx.len && tx.data[i + 2] >= '0' && tx.data[i + 2] <= '9') mod = tx.data[++i];
+        }
+        if (i + 1 >= tx.len || tx.data[i + 1] < '0' || tx.data[i + 1] > '9') {
+            av_put1_(m, &t, '%');   // a register name like %eax
+            continue;
+        }
+        i32 k = tx.data[++i] - '0';
+        if (i + 1 < tx.len && tx.data[i + 1] >= '0' && tx.data[i + 1] <= '9') k = k*10 + tx.data[++i] - '0';
+        if (k >= n) {
+            av_cgerr_(g, at, "inline asm: no operand %%%d", k);
+            return;
+        }
+        if (kind[k] == 2) {
+            if (mod != 'c' && mod != 'P') av_put1_(m, &t, '$');
+            av_putdec_(m, &t, f->vals[r->op[k].val].imm);
+        } else if (kind[k] == 1) {
+            av_fmt_(m, &t, "(%%%s)", av_r64_[reg[k]]);
+        } else {
+            i32 sz = 8;
+            i32 v = k < r->nout && r->op[k].slot ? 0 : r->op[k].val;
+            av_type vt = v ? f->vals[v].type : AV_I64;
+            if (k < r->nout && r->op[k].slot) {
+                // the output variable's type decides the size
+                for (i32 x = (i32)(in - f->ins) + 1; x < f->nins; x++) {
+                    av_ins *ld = &f->ins[x];
+                    if (ld->op == O_LOAD && ld->a == r->op[k].slot) { vt = ld->type; break; }
+                }
+            }
+            i64 ts = m->types[vt].size;
+            sz = ts >= 8 ? 8 : ts == 4 ? 4 : ts == 2 ? 2 : ts == 1 ? 1 : 8;
+            if (mod == 'k') sz = 4;
+            if (mod == 'w') sz = 2;
+            if (mod == 'b') sz = 1;
+            if (mod == 'q') sz = 8;
+            char const *nm = sz == 8 ? av_r64_[reg[k]] : sz == 4 ? av_r32_[reg[k]]
+                           : sz == 2 ? av_r16_[reg[k]] : av_r8_[reg[k]];
+            av_fmt_(m, &t, "%%%s", nm);
+        }
+    }
+    if (!av_assemble_(g, (av_str){(char *)t.data, t.len}, at)) return;
+    // outputs to their slots
+    for (i32 i = 0; i < r->nout; i++) {
+        if (!r->op[i].slot || kind[i] != 0) continue;
+        av_store_(a, 8, av_slotrm_(g, r->op[i].slot, 0), reg[i]);
+    }
+}
+
 static void av_genins_(av_cg *g, i32 i)
 {
     av_fn *f = g->f;
@@ -5139,6 +5826,7 @@ static void av_genins_(av_cg *g, i32 i)
         break;
     case O_CALL:    av_gencall_(g, in, i); break;
     case O_SPSAVE:  av_sti_(g, in->dst, RSP); break;
+    case O_ASM:     av_genasm_(g, in, i); break;
     case O_SPRESTORE:
         av_ldi_(g, RAX, in->a);
         av_mov_rr_(a, 8, RSP, RAX);
@@ -5302,6 +5990,7 @@ static void av_genfn_(av_out *out, av_fn *f)
 
     av_dfn *df = PUSH(m, out->fns, out->nfns, out->cfns);
     g->dfn = df;
+    if (f->hasasm) g->usedcs |= 1u << RBX | 1u << R12 | 1u << R13 | 1u << R14 | 1u << R15;
     av_frame_(g);
 
     av_secalign_(m, text, 16);
@@ -6309,9 +6998,17 @@ typedef struct {
 typedef struct { i32 obj, sym; } av_gotent;
 typedef struct { u64 off; u32 type; i32 dyn; i64 add; } av_drel;
 
+typedef struct {
+    av_str  data, name, longnames;
+    av_str *symname;   // archive symbol index: name -> member header offset
+    u64    *symoff;
+    i32     nsyms;
+} av_archive;
+
 struct av_image {
     av_module  *m;
-    av_obj     *objs;  i32 nobjs;
+    av_obj     *objs;  i32 nobjs, cobjs;
+    av_archive *ars;   i32 nars, cars;
     av_lsec    *secs;  i32 nsecs;
     av_gsym    *g;     i32 ng, cg;
     av_symtrie *gtab;
@@ -6454,9 +7151,12 @@ static b32 av_istls_(av_image *L, i32 oi, i32 si)
 }
 
 // Resolve symbols, assign sections, lay everything out.
+static void av_pullarchives_(av_image *L);
+
 static b32 av_linkprep_(av_image *L)
 {
     av_module *m = L->m;
+    av_pullarchives_(L);
     // comdat groups: keep the first of each signature
     for (i32 oi = 0; oi < L->nobjs; oi++) {
         av_obj *o = &L->objs[oi];
@@ -7037,13 +7737,177 @@ static void av_startobj_(av_module *m, av_obj *o, b32 dynamic)
     o->name = S("<start>");
 }
 
+// ar archives: members are loaded only when they define something still
+// undefined, as linkers do
+
+static u64 av_ardec_(u8 const *p, i32 n)
+{
+    u64 v = 0;
+    for (i32 i = 0; i < n && p[i] >= '0' && p[i] <= '9'; i++) v = v*10 + (u64)(p[i] - '0');
+    return v;
+}
+
+// the member whose header is at off: its name and contents
+static b32 av_armember_(av_archive *ar, u64 off, av_str *name, av_str *body)
+{
+    u8 const *p = (u8 const *)ar->data.data;
+    u64 n = (u64)ar->data.len;
+    if (off > n || n - off < 60 || p[off + 58] != '`') return 0;
+    u64 size = av_ardec_(p + off + 48, 10);
+    if (size > n - off - 60) return 0;
+    body->data = (char *)p + off + 60;
+    body->len = (iz)size;
+    char const *nm = (char const *)p + off;
+    iz len = 0;
+    if (nm[0] == '/' && nm[1] >= '0' && nm[1] <= '9') {   // "/123": in the long names
+        u64 lo = av_ardec_((u8 const *)nm + 1, 15);
+        if (lo >= (u64)ar->longnames.len) return 0;
+        name->data = ar->longnames.data + lo;
+        while (lo + (u64)len < (u64)ar->longnames.len && name->data[len] != '/'
+               && name->data[len] != '\n') len++;
+    } else {
+        name->data = (char *)nm;
+        while (len < 16 && nm[len] != '/' && nm[len] != ' ') len++;
+    }
+    name->len = len;
+    return 1;
+}
+
+static b32 av_readarchive_(av_image *L, av_str data, av_str name)
+{
+    av_module *m = L->m;
+    av_archive *ar = PUSH(m, L->ars, L->nars, L->cars);
+    av_zero_(ar, (iz)sizeof(*ar));
+    ar->data = data;
+    ar->name = name;
+    u8 const *p = (u8 const *)data.data;
+    u64 n = (u64)data.len, off = 8;
+    av_str symtab = {0, 0};
+    b32 sym64 = 0;
+    while (off + 60 <= n) {
+        u64 size = av_ardec_(p + off + 48, 10);
+        if (p[off + 58] != '`' || size > n - off - 60) {
+            av_merr_(m, "%S: bad archive", name);
+            return 0;
+        }
+        char const *nm = (char const *)p + off;
+        if (nm[0] == '/' && nm[1] == ' ') symtab = (av_str){(char *)p + off + 60, (iz)size};
+        else if (av_eq_((av_str){(char *)nm, 7}, S("/SYM64/"))) {
+            symtab = (av_str){(char *)p + off + 60, (iz)size};
+            sym64 = 1;
+        }
+        else if (nm[0] == '/' && nm[1] == '/') ar->longnames = (av_str){(char *)p + off + 60, (iz)size};
+        off += 60 + size + (size & 1);
+    }
+    if (symtab.len >= 4) {
+        i32 w = sym64 ? 8 : 4;
+        u8 const *q = (u8 const *)symtab.data;
+        u64 cnt = 0;
+        for (i32 i = 0; i < w; i++) cnt = cnt << 8 | q[i];
+        if (cnt > (u64)symtab.len / (u64)w) cnt = 0;
+        ar->symname = NEW(m, (iz)cnt, av_str);
+        ar->symoff = NEW(m, (iz)cnt, u64);
+        u64 so = (u64)w * (cnt + 1);
+        for (u64 k = 0; k < cnt && so < (u64)symtab.len; k++) {
+            u64 mo = 0;
+            for (i32 i = 0; i < w; i++) mo = mo << 8 | q[(u64)w * (k + 1) + (u64)i];
+            av_str sn = {(char *)q + so, 0};
+            while (so + (u64)sn.len < (u64)symtab.len && sn.data[sn.len]) sn.len++;
+            so += (u64)sn.len + 1;
+            ar->symname[ar->nsyms] = sn;
+            ar->symoff[ar->nsyms++] = mo;
+        }
+        return 1;
+    }
+    // no index: read every member's symbols
+    i32 cap = 0;
+    for (off = 8; off + 60 <= n;) {
+        av_str mn, body;
+        if (!av_armember_(ar, off, &mn, &body)) break;
+        u64 next = off + 60 + (u64)body.len + ((u64)body.len & 1);
+        if (body.len >= 4 && body.data[0] == 0x7f) {
+            av_obj o = {0};
+            if (av_readobj_(m, body, &o, mn)) {
+                for (i32 i = 1; i < o.nsyms; i++) {
+                    av_osym *sy = &o.syms[i];
+                    if (sy->bind == STB_LOCAL || sy->sec == SEC_UNDEF || !sy->name.len) continue;
+                    GROW(m, ar->symname, ar->nsyms, cap, ar->nsyms + 1);
+                    i32 c2 = cap - 1;
+                    GROW(m, ar->symoff, ar->nsyms, c2, cap);
+                    ar->symname[ar->nsyms] = sy->name;
+                    ar->symoff[ar->nsyms++] = off;
+                }
+            }
+        }
+        off = next;
+    }
+    return 1;
+}
+
+// Load the archive members needed to define undefined symbols.
+static void av_ardefs_(av_image *def, av_obj *o)
+{
+    for (i32 si = 1; si < o->nsyms; si++) {
+        av_osym *s = &o->syms[si];
+        if (s->bind == STB_LOCAL || !s->name.len || s->sec == SEC_UNDEF) continue;
+        av_gsym_(def, s->name);
+    }
+}
+
+static void av_pullarchives_(av_image *L)
+{
+    av_module *m = L->m;
+    if (!L->nars) return;
+    av_image def = {0}, idx = {0};
+    def.m = idx.m = m;
+    for (i32 oi = 0; oi < L->nobjs; oi++) av_ardefs_(&def, &L->objs[oi]);
+    for (i32 ai = 0; ai < L->nars; ai++) {   // first archive defining a name wins
+        av_archive *ar = &L->ars[ai];
+        for (i32 k = 0; k < ar->nsyms; k++) {
+            i32 before = idx.ng;
+            i32 gi = av_gsym_(&idx, ar->symname[k]);
+            if (gi >= before) {
+                idx.g[gi].obj = ai;
+                idx.g[gi].sym = k;
+            }
+        }
+    }
+    for (i32 oi = 0; oi < L->nobjs; oi++) {   // nobjs grows as members load
+        for (i32 si = 1; si < L->objs[oi].nsyms; si++) {
+            av_osym *s = &L->objs[oi].syms[si];
+            if (s->bind != STB_GLOBAL || s->sec != SEC_UNDEF || !s->name.len) continue;
+            if (av_findgsym_(&def, s->name) >= 0) continue;
+            i32 gi = av_findgsym_(&idx, s->name);
+            if (gi < 0) continue;
+            av_archive *ar = &L->ars[idx.g[gi].obj];
+            u64 mo = ar->symoff[idx.g[gi].sym];
+            if (mo == (u64)-1) continue;
+            for (i32 j = 0; j < ar->nsyms; j++) if (ar->symoff[j] == mo) ar->symoff[j] = (u64)-1;
+            av_str mn, body;
+            if (!av_armember_(ar, mo, &mn, &body)) continue;
+            if (L->nobjs == L->cobjs) {
+                av_obj *no = NEW(m, L->cobjs * 2, av_obj);
+                av_cpy_(no, L->objs, (iz)L->nobjs * (iz)sizeof(av_obj));
+                L->objs = no;
+                L->cobjs *= 2;
+            }
+            av_obj *nobj = &L->objs[L->nobjs];
+            if (!av_readobj_(m, body, nobj, mn)) continue;
+            for (i32 x = 0; x < nobj->nsyms; x++) nobj->syms[x].glob = -1;
+            L->nobjs++;
+            av_ardefs_(&def, nobj);
+        }
+    }
+}
+
 static av_image *av_linkinit_(av_module *m, av_str const *objs, i32 nobjs, b32 jit,
                               b32 start, b32 dynstart)
 {
     av_image *L = NEW(m, 1, av_image);
     L->m = m;
     L->jit = jit;
-    L->objs = NEW(m, nobjs + 2, av_obj);
+    L->cobjs = nobjs + 2;
+    L->objs = NEW(m, L->cobjs, av_obj);
     av_out out = {0};
     if (!av_compile_(&out, m, jit)) return 0;
     for (i32 i = 0; i < out.o.nsecs; i++) out.o.secs[i].out = -1;
@@ -7054,6 +7918,10 @@ static av_image *av_linkinit_(av_module *m, av_str const *objs, i32 nobjs, b32 j
         av_buf nm = {0};
         av_fmt_(m, &nm, "object %d", i + 1);
         av_str name = {(char *)nm.data, nm.len};
+        if (objs[i].len >= 8 && av_eq_((av_str){objs[i].data, 8}, S("!<arch>\n"))) {
+            if (!av_readarchive_(L, objs[i], name)) return 0;
+            continue;
+        }
         if (!av_readobj_(m, objs[i], &L->objs[L->nobjs], name)) return 0;
         L->nobjs++;
     }
