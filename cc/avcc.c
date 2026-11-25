@@ -46,6 +46,7 @@
 
 static cp_unit *U;
 static av_module *M;
+static int optlevel;
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
 static int nerrors, gdebug;
@@ -2794,9 +2795,10 @@ static void *dlopen_(char const *, int);
 
 int main(int argc, char **argv)
 {
-    Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0};
+    Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
     char *out = 0;
     int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0;
+    char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
         if (runfile) {   // after -run FILE: the program's arguments
@@ -2804,7 +2806,9 @@ int main(int argc, char **argv)
             continue;
         }
         if (a[0] != '-' || !a[1]) {
-            if (endswith(a, ".c") || endswith(a, ".i")) push(&srcs, a);
+            if (lang == 'c') push(&srcs, a);
+            else if (lang == 's') push(&asms, a);
+            else if (endswith(a, ".c") || endswith(a, ".i")) push(&srcs, a);
             else if (endswith(a, ".s") || endswith(a, ".S")) push(&asms, a);
             else push(&objs, a);
             if (run) runfile = 1;
@@ -2816,8 +2820,18 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
-        else if (!strncmp(a, "-l", 2)) push(&libs, a[2] ? a + 2 : argv[++i]);
-        else if (!strncmp(a, "-L", 2)) { if (!a[2]) i++; }
+        else if (!strncmp(a, "-l", 2)) {
+            // a static library in a -L directory is linked like an object
+            char *l = a[2] ? a + 2 : argv[++i], *found = 0;
+            for (int k = 0; k < ldirs.n && !found; k++) {
+                char *so = fmt("%s/lib%s.so", ldirs.v[k], l), *ar = fmt("%s/lib%s.a", ldirs.v[k], l);
+                FILE *t;
+                if ((t = fopen(so, "rb"))) { fclose(t); found = so; }
+                else if ((t = fopen(ar, "rb"))) { fclose(t); found = ar; push(&objs, ar); }
+            }
+            if (!found || endswith(found, ".so")) push(&libs, l);
+        }
+        else if (!strncmp(a, "-L", 2)) push(&ldirs, a[2] ? a + 2 : argv[++i]);
         else if (!strncmp(a, "-I", 2) || !strncmp(a, "-D", 2) || !strncmp(a, "-U", 2)) {
             push(&ppargs, a);
             if (!a[2] && i + 1 < argc) push(&ppargs, argv[++i]);
@@ -2826,10 +2840,16 @@ int main(int argc, char **argv)
             if (i + 1 < argc) push(&ppargs, argv[++i]);
         } else if (!strncmp(a, "-std=", 5)) {
             push(&ppargs, a);
-        } else if (!strcmp(a, "-x") || !strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) {
+        } else if (!strncmp(a, "-x", 2)) {
+            char const *l = a[2] ? a + 2 : i + 1 < argc ? argv[++i] : "none";
+            lang = !strcmp(l, "c") || !strcmp(l, "cpp-output") ? 'c'
+                 : !strncmp(l, "assembler", 9) ? 's' : 0;
+        } else if (!strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) {
             i++;
+        } else if (!strncmp(a, "-O", 2)) {
+            optlevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : 2;
         }
-        // other flags (-O, -W, -f, -m, -pipe, -M...) are ignored
+        // other flags (-W, -f, -m, -pipe, -M...) are ignored
     }
     // assembly sources go to the system assembler (through cc)
     for (int i = 0; i < asms.n; i++) {
@@ -2883,6 +2903,7 @@ int main(int argc, char **argv)
             continue;
         }
         M = av_new(&aa);
+        av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);

@@ -1,0 +1,13 @@
+build_avcc=ok
+ctime_avcc=551
+build_gcc0=ok
+ctime_gcc0=2507
+build_gcc2=ok
+ctime_gcc2=6247
+build_clang2=ok
+ctime_clang2=4470
+tests=In order to run the tests, you need to build Wren first!
+agree=NO
+rtime_avcc=4605
+rtime_gcc2=1053
+rtime_clang2=948

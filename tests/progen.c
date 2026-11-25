@@ -554,6 +554,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; i++) rnd(2);
     av_arena a = av_newarena(1 << 22);
     M = av_new(&a);
+    if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
+    if (getenv("ANVIL_OPTSTOP")) av_optstop_ = atoi(getenv("ANVIL_OPTSTOP"));
     if (getenv("PROGEN_DEBUG")) av_srcfile(M, AV_S("prog.c"));   // line = statement + 1
     char mode = argv[2][0];
     Str cf = {0};
@@ -597,7 +599,8 @@ int main(int argc, char **argv)
         if (!o.data) return av_printerrors(M), 3;
         return !av_writefile(argv[3], o, 0);
     }
-    if (mode == 'd') {
+    if (mode == 'd' || mode == 'D') {   // D: after optimization
+        if (mode == 'D') av_object(&a, M);
         av_str d = av_dump(&a, M);
         fwrite(d.data, 1, (size_t)d.len, stdout);
         return 0;

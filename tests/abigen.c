@@ -428,6 +428,7 @@ int main(int argc, char **argv)
     }
     av_arena a = av_newarena(1 << 22);
     av_module *m = av_new(&a);
+    if (getenv("ANVIL_OPT")) av_optlevel(m, atoi(getenv("ANVIL_OPT")));
     buildav(m);
     if (av_printerrors(m)) return 3;
     if (mode == 'o') {

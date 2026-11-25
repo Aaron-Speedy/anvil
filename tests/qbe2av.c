@@ -988,6 +988,7 @@ int main(int argc, char **argv)
     memcpy(src, text.data, (size_t)text.len);
     src[text.len] = 0;
     M = av_new(&A);
+    if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
     parse();
     if (errors()) return 3;
     av_str *ob = malloc(sizeof(av_str) * (size_t)(nobjs + 1));
