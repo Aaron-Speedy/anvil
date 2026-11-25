@@ -25,10 +25,9 @@
 // Executables are linked against libc and libm.
 //
 // long double is the x87 80-bit type. Not supported, and reported as
-// errors: _Complex, __int128, _BitInt wider than 64, vector types, inline
-// assembly, __builtin_frame_address. Atomic builtins and
-// _Atomic compile to ordinary loads and stores (fine single-threaded,
-// not atomic). Bit-field types promote as cparse types them, which for
+// errors: _Complex, _BitInt wider than 64, vector types. The atomic
+// builtins and _Atomic objects are real atomics (sequentially
+// consistent). Bit-field types promote as cparse types them, which for
 // fields wider than int differs from gcc.
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
@@ -193,6 +192,7 @@ static av_type sty(cp_type *t, cp_node *where)
         case CP_BT_USHORT: return AV_U16;
         case CP_BT_INT: case CP_BT_UINT: return AV_I32;
         case CP_BT_LONG: case CP_BT_ULONG: case CP_BT_LLONG: case CP_BT_ULLONG: return AV_I64;
+        case CP_BT_INT128: case CP_BT_UINT128: return AV_I128;
         case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
         case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
         case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return AV_F80;
@@ -468,6 +468,9 @@ static MT common(MT a, MT b)
     a = promote(a);
     b = promote(b);
     if (a.t == AV_PTR || b.t == AV_PTR) return (MT){AV_PTR, 1};
+    if (a.t == AV_I128 || b.t == AV_I128) {
+        return (MT){AV_I128, (a.t == AV_I128 && a.uns) || (b.t == AV_I128 && b.uns)};
+    }
     if (a.t == b.t) return (MT){a.t, a.uns | b.uns};
     return a.t == AV_I64 ? a : b;
 }
@@ -569,6 +572,8 @@ static char const *linkname(cp_sym *s)
 
 // ---------------------------------------------------------------- lvalues
 
+static int isatomicq(cp_type *t);
+
 enum { LV_VAR, LV_MEM, LV_BIT };
 typedef struct { int k; av_val p; cp_type *t; int64_t boff; int bw; } LV;
 
@@ -578,7 +583,8 @@ static av_val lvload(LV lv, cp_node *where)
     av_type t = sty(lv.t, where);
     if (lv.k == LV_MEM) {
         if (isrec(lv.t) || isarr(lv.t)) return lv.p;
-        return av_load(F, t, lv.p);
+        if (isatomicq(lv.t) && av_sizeof(M, t) <= 8 && t != AV_F80) return av_aload(F, t, lv.p);
+        return cp_typeis(lv.t, CP_IS_VOLATILE) ? av_vload(F, t, lv.p) : av_load(F, t, lv.p);
     }
     // bit-field: load the bytes covering it, shift and mask in 64 bits
     int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
@@ -608,6 +614,12 @@ static void lvstore(LV lv, av_val v, cp_node *where)
     }
     if (lv.k == LV_MEM) {
         if (isrec(lv.t)) av_copy(F, lv.p, v, rect(lv.t, where));
+        else if (isatomicq(lv.t) && av_sizeof(M, av_typeof(F, v)) <= 8 && av_typeof(F, v) != AV_F80
+                 && (isint(lv.t) || isptr(lv.t))) av_astore(F, lv.p, v);
+        else if (isatomicq(lv.t) && (av_typeof(F, v) == AV_F32 || av_typeof(F, v) == AV_F64)) {
+            av_astore(F, lv.p, av_bitcast(F, av_typeof(F, v) == AV_F32 ? AV_I32 : AV_I64, v));
+        }
+        else if (cp_typeis(lv.t, CP_IS_VOLATILE)) av_vstore(F, lv.p, v);
         else av_store(F, lv.p, v);
         return;
     }
@@ -927,44 +939,94 @@ static av_val binary(cp_node *e)
 }
 
 // lhs op= rhs, ++ and --; returns the new value (or old for postfix)
+// the new value of lhs op= rhs (or ++/--), from the old one; rv is the
+// already evaluated right operand
+static av_val updval(av_val old, cp_node *e, cp_node *lhs, int op, cp_node *rhs, av_val rv)
+{
+    cp_type *lt = ST(lhs->ty);
+    if (isptr(lt)) {
+        av_val i = rhs ? rv : I64(1);
+        return ptradd(old, lt, i, rhs ? rhs->ty : 0, op == CP_SUBEQ || op == CP_DEC, e);
+    }
+    if (isbool(lt) && !rhs) {
+        return op == CP_INC ? av_int(F, AV_U8, 1)
+                            : av_cast(F, AV_U8, av_eq(F, av_cast(F, AV_I32, old), I32(0)));
+    }
+    MT ml = mt(lt, lhs), c;
+    av_val y;
+    if (!rhs) {
+        c = promote(ml);
+        y = aflt(c.t) ? av_float(F, c.t, 1) : av_int(F, c.t, 1);
+        op = op == CP_INC ? CP_ADDEQ : CP_SUBEQ;
+    } else if (op == CP_SHLEQ || op == CP_SHREQ) {
+        c = promote(ml);
+        MT mb = promote(mt(rhs->ty, rhs));
+        y = mcvt(rv, mt(rhs->ty, rhs), mb);
+    } else {
+        MT mr = mt(rhs->ty, rhs);
+        c = common(ml, mr);
+        y = mcvt(rv, mr, c);
+    }
+    av_val r = arith(op, mcvt(old, ml, c), y, c, e);
+    if (isbool(lt)) return av_cast(F, AV_U8, av_ne(F, r, zero(c.t)));
+    return mcvt(r, c, ml);
+}
+
+static int isatomicq(cp_type *t)
+{
+    return t && ((t->sem ? t->sem : t)->quals & CP_Q_ATOMIC);
+}
+
+// op= on an _Atomic object in memory: one atomic instruction when x86 has
+// it, else a compare-and-swap loop
+static av_val atomicupdate(cp_node *e, LV lv, cp_node *lhs, int op, cp_node *rhs, int post)
+{
+    cp_type *lt = ST(lhs->ty);
+    av_val rv = rhs ? rval(rhs) : AV_NONE;
+    av_type t = sty(lt, lhs);
+    int aop = op == CP_ADDEQ || op == CP_INC ? AV_AADD : op == CP_SUBEQ || op == CP_DEC ? AV_ASUB
+            : op == CP_ANDEQ ? AV_AAND : op == CP_OREQ ? AV_AOR : op == CP_XOREQ ? AV_AXOR : -1;
+    if (aop >= 0 && (isptr(lt) || (isint(lt) && !isbool(lt) && t != AV_I128))
+            && (!rhs || isint(rhs->ty))) {
+        av_val y;
+        if (isptr(lt)) {
+            int64_t sz = ptarget(lt) && ptarget(lt)->size > 0 ? ptarget(lt)->size : 1;
+            y = rhs ? av_mul(F, toi64(rv, rhs->ty), I64(sz)) : I64(sz);
+        } else {
+            y = rhs ? mcvt(rv, mt(rhs->ty, rhs), mt(lt, lhs)) : av_int(F, t, 1);
+        }
+        av_val old = av_atomic(F, aop, lv.p, y);
+        if (post) return old;
+        return updval(old, e, lhs, op, rhs, rv);
+    }
+    av_type it = t == AV_F32 ? AV_I32 : t == AV_F64 ? AV_I64 : t;
+    if (av_sizeof(M, t) > 8 || isrec(lt)) {
+        error(e, "this atomic operation is not supported");
+        return rv;
+    }
+    av_val oldv = av_var(F, t), res = av_var(F, t);
+    av_set(F, oldv, av_aload(F, t, lv.p));
+    av_loop(F);
+        av_val nv = updval(oldv, e, lhs, op, rhs, rv);
+        av_set(F, res, post ? oldv : nv);
+        av_val ob = it == t ? oldv : av_bitcast(F, it, oldv);
+        av_val nb = it == t ? nv : av_bitcast(F, it, nv);
+        av_val prev = av_cmpxchg(F, lv.p, ob, nb);
+        av_if(F, av_eq(F, prev, ob));
+            av_break(F);
+        av_end(F);
+        av_set(F, oldv, it == t ? prev : av_bitcast(F, t, prev));
+    av_end(F);
+    return res;
+}
+
 static av_val update(cp_node *e, cp_node *lhs, int op, cp_node *rhs, int post)
 {
     LV lv = lval(lhs);
-    cp_type *lt = ST(lhs->ty);
+    if (lv.k == LV_MEM && isatomicq(lhs->ty)) return atomicupdate(e, lv, lhs, op, rhs, post);
     av_val old = lvload(lv, lhs);
-    av_val nv;
-    if (isptr(lt)) {
-        av_val i;
-        cp_type *it;
-        if (rhs) { i = rval(rhs); it = rhs->ty; }
-        else { i = I64(1); it = 0; }
-        nv = ptradd(old, lt, i, it, op == CP_SUBEQ || op == CP_DEC, e);
-    } else if (isbool(lt) && !rhs) {
-        nv = op == CP_INC ? av_int(F, AV_U8, 1)
-                          : av_cast(F, AV_U8, av_eq(F, av_cast(F, AV_I32, old), I32(0)));
-    } else {
-        MT ml = mt(lt, lhs), c;
-        av_val y;
-        if (!rhs) {
-            c = promote(ml);
-            y = aflt(c.t) ? av_float(F, c.t, 1) : av_int(F, c.t, 1);
-            op = op == CP_INC ? CP_ADDEQ : CP_SUBEQ;
-        } else if (op == CP_SHLEQ || op == CP_SHREQ) {
-            c = promote(ml);
-            MT mb = promote(mt(rhs->ty, rhs));
-            y = mcvt(rval(rhs), mt(rhs->ty, rhs), mb);
-        } else {
-            MT mr = mt(rhs->ty, rhs);
-            c = common(ml, mr);
-            y = mcvt(rval(rhs), mr, c);
-        }
-        av_val r = arith(op, mcvt(old, ml, c), y, c, e);
-        if (isbool(lt)) {
-            nv = av_cast(F, AV_U8, av_ne(F, r, zero(c.t)));
-        } else {
-            nv = mcvt(r, c, ml);
-        }
-    }
+    av_val rv = rhs ? rval(rhs) : AV_NONE;
+    av_val nv = updval(old, e, lhs, op, rhs, rv);
     if (post && lv.k == LV_VAR) {
         av_val keep = av_var(F, av_typeof(F, old));
         av_set(F, keep, old);
@@ -1112,30 +1174,79 @@ static char const *libcbuiltins[] = {
     "strspn", "strcspn", "strpbrk", "bzero", "stpcpy", "mempcpy", "index", "rindex", 0,
 };
 
-// atomic and __sync builtins, not atomic: a single-threaded rendering
+static int64_t constof(cp_node *);
+
+// The __sync, __atomic and __c11_atomic builtins, on anvil's atomics.
+// Every memory order is treated as sequentially consistent.
 static av_val atomicop(cp_node *e, cp_str name, int *done)
 {
-    char n[64];
-    if (name.len >= 64) return AV_NONE;
+    char n[160];
+    if (name.len >= 64) return AV_NONE;   // no builtin is that long
     memcpy(n, name.data, (size_t)name.len);
     n[name.len] = 0;
+    if (strncmp(n, "__atomic_", 9) && strncmp(n, "__sync_", 7) && strncmp(n, "__c11_atomic_", 13)) {
+        return AV_NONE;
+    }
+    if (!strncmp(n, "__c11_atomic_", 13)) {   // clang: same as __atomic_*_n
+        static char m[128];
+        snprintf(m, sizeof m, "__atomic_%.60s", n + 13);
+        if (!strcmp(n + 13, "load") || !strcmp(n + 13, "store") || !strcmp(n + 13, "exchange")
+                || !strncmp(n + 13, "compare_exchange", 16)) {
+            snprintf(m, sizeof m, "__atomic_%.60s%s", !strncmp(n + 13, "compare", 7) ? "compare_exchange" : n + 13, "_n");
+        }
+        if (!strcmp(n + 13, "init")) {
+            cp_node *p0 = argn(e, 0), *p1 = argn(e, 1);
+            cp_type *pt = ptarget(p0->ty);
+            av_store(F, rval(p0), mcvt(rval(p1), mt(p1->ty, p1), mt(pt, e)));
+            *done = 1;
+            return I32(0);
+        }
+        snprintf(n, sizeof n, "%s", m);
+    }
     cp_node *a0 = argn(e, 0), *a1 = argn(e, 1), *a2 = argn(e, 2);
     if (!strcmp(n, "__sync_synchronize") || !strcmp(n, "__atomic_thread_fence")
-            || !strcmp(n, "__atomic_signal_fence")) {
+            || !strcmp(n, "__c11_atomic_thread_fence")) {
+        if (a0) discard(a0);
+        av_fence(F);
+        *done = 1;
+        return I32(0);
+    }
+    if (!strcmp(n, "__atomic_signal_fence") ) {
         if (a0) discard(a0);
         *done = 1;
         return I32(0);
     }
+    if (!strcmp(n, "__atomic_always_lock_free") || !strcmp(n, "__atomic_is_lock_free")) {
+        int64_t sz = a0 ? constof(a0) : 0;
+        if (a1) discard(a1);
+        *done = 1;
+        return I32(sz == 1 || sz == 2 || sz == 4 || sz == 8);
+    }
     if (!a0) return AV_NONE;
     cp_type *pt = ptarget(a0->ty);
-    if (!pt || (!isint(pt) && !isptr(pt))) return AV_NONE;
-    av_type t = sty(pt, e);
-    MT m = mt(pt, e);
-    static const struct { char const *name; int op, fetchfirst; } rmw[] = {
-        {"add", CP_PLUS, 1}, {"sub", CP_MINUS, 1}, {"or", CP_OR, 1}, {"and", CP_AMP, 1},
-        {"xor", CP_XOR, 1}, {"nand", 0, 1},
+    if (!pt) return AV_NONE;
+    // the generic forms work on any object of 1, 2, 4 or 8 bytes
+    int generic = !isint(pt) && !isptr(pt);
+    av_type t;
+    if (generic) {
+        int64_t sz = pt->size;
+        t = sz == 1 ? AV_U8 : sz == 2 ? AV_U16 : sz == 4 ? AV_I32 : sz == 8 ? AV_I64 : AV_VOID;
+        if (t == AV_VOID) {
+            error(e, "%s on a %lld-byte object is not supported", n, (long long)sz);
+            *done = 1;
+            return I32(0);
+        }
+    } else {
+        t = sty(pt, e);
+    }
+    MT m = generic ? (MT){t, 1} : mt(pt, e);
+    // the value argument, converted to the object's type
+    #define VALUE(x) (mcvt(rval(x), mt((x)->ty, x), m))
+    static const struct { char const *name; int op, aop; } rmw[] = {
+        {"add", CP_PLUS, AV_AADD}, {"sub", CP_MINUS, AV_ASUB}, {"or", CP_OR, AV_AOR},
+        {"and", CP_AMP, AV_AAND}, {"xor", CP_XOR, AV_AXOR}, {"nand", 0, AV_ANAND},
     };
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < 6 && !generic; k++) {
         char f1[48], f2[48], f3[48], f4[48];
         snprintf(f1, sizeof f1, "__sync_fetch_and_%s", rmw[k].name);
         snprintf(f2, sizeof f2, "__sync_%s_and_fetch", rmw[k].name);
@@ -1144,44 +1255,67 @@ static av_val atomicop(cp_node *e, cp_str name, int *done)
         int fetchfirst = !strcmp(n, f1) || !strcmp(n, f3);
         if (!fetchfirst && strcmp(n, f2) && strcmp(n, f4)) continue;
         av_val p = rval(a0);
-        av_val v = mcvt(rval(a1), mt(a1->ty, a1), m);
+        av_val v;
+        if (isptr(pt)) {   // pointer arithmetic is in bytes for atomics
+            v = toi64(rval(a1), a1->ty);
+        } else {
+            v = VALUE(a1);
+        }
         if (a2) discard(a2);
-        av_val old = av_load(F, t, p);
-        av_val nv;
-        if (!rmw[k].op) nv = av_not(F, av_and(F, old, v));
-        else if (isptr(pt)) nv = rmw[k].op == CP_PLUS ? av_add(F, old, v) : av_sub(F, old, v);
-        else nv = arith(rmw[k].op, old, v, m, e);
-        av_store(F, p, nv);
+        av_val old = av_atomic(F, rmw[k].aop, p, v);
         *done = 1;
-        return fetchfirst ? old : nv;
+        if (fetchfirst) return old;
+        if (!rmw[k].op) return av_not(F, av_and(F, old, v));
+        if (isptr(pt)) return rmw[k].op == CP_PLUS ? av_add(F, old, v) : av_sub(F, old, v);
+        return arith(rmw[k].op, old, v, m, e);
     }
     if (!strcmp(n, "__atomic_load_n") || !strcmp(n, "__atomic_load")) {
         av_val p = rval(a0);
-        av_val v = av_load(F, t, p);
+        av_val v = av_aload(F, t, p);
         *done = 1;
-        if (n[13] == 0 && a1) {   // __atomic_load(p, ret, order)
+        if (!strcmp(n, "__atomic_load")) {   // (p, ret, order)
             av_store(F, rval(a1), v);
+            if (a2) discard(a2);
             return I32(0);
         }
+        if (a1) discard(a1);
         return v;
     }
     if (!strcmp(n, "__atomic_store_n") || !strcmp(n, "__atomic_store")
-            || !strcmp(n, "__sync_lock_release")) {
+            || !strcmp(n, "__sync_lock_release") || !strcmp(n, "__atomic_clear")) {
         av_val p = rval(a0);
         av_val v;
-        if (n[2] == 's' && n[7] == 'l') v = av_int(F, t, 0);
-        else if (!strcmp(n, "__atomic_store")) v = av_load(F, t, rval(a1));
-        else v = mcvt(rval(a1), mt(a1->ty, a1), m);
-        av_store(F, p, v);
+        if (!strcmp(n, "__sync_lock_release") || !strcmp(n, "__atomic_clear")) {
+            v = av_int(F, t, 0);
+            if (a1) discard(a1);
+            av_vstore(F, p, v);   // a release store: plain on x86
+        } else {
+            v = !strcmp(n, "__atomic_store") ? av_load(F, t, rval(a1)) : VALUE(a1);
+            if (a2) discard(a2);
+            av_astore(F, p, v);
+        }
         *done = 1;
         return I32(0);
     }
-    if (!strcmp(n, "__atomic_exchange_n") || !strcmp(n, "__sync_lock_test_and_set")) {
-        av_val p = rval(a0);
-        av_val v = mcvt(rval(a1), mt(a1->ty, a1), m);
-        av_val old = av_load(F, t, p);
-        av_store(F, p, v);
+    if (!strcmp(n, "__atomic_test_and_set")) {
+        av_val old = av_atomic(F, AV_AXCHG, rval(a0), av_int(F, AV_U8, 1));
+        if (a1) discard(a1);
         *done = 1;
+        return av_cast(F, AV_U8, av_ne(F, old, av_int(F, AV_U8, 0)));
+    }
+    if (!strcmp(n, "__atomic_exchange_n") || !strcmp(n, "__sync_lock_test_and_set")
+            || !strcmp(n, "__atomic_exchange")) {
+        av_val p = rval(a0);
+        int gen = !strcmp(n, "__atomic_exchange");
+        av_val v = gen ? av_load(F, t, rval(a1)) : VALUE(a1);
+        av_val old = av_atomic(F, AV_AXCHG, p, v);
+        *done = 1;
+        if (gen) {   // (p, val, ret, order)
+            av_store(F, rval(a2), old);
+            for (cp_node *x = argn(e, 3); x; x = x->next) discard(x);
+            return I32(0);
+        }
+        if (a2) discard(a2);
         return old;
     }
     if (!strcmp(n, "__sync_bool_compare_and_swap") || !strcmp(n, "__sync_val_compare_and_swap")
@@ -1189,22 +1323,20 @@ static av_val atomicop(cp_node *e, cp_str name, int *done)
         int atomic = n[2] == 'a';
         av_val p = rval(a0);
         av_val expp = atomic ? rval(a1) : AV_NONE;
-        av_val expected = atomic ? av_load(F, t, expp) : mcvt(rval(a1), mt(a1->ty, a1), m);
-        av_val desired = !strcmp(n, "__atomic_compare_exchange") ? av_load(F, t, rval(a2))
-                       : mcvt(rval(a2), mt(a2->ty, a2), m);
+        av_val expected = atomic ? av_load(F, t, expp) : VALUE(a1);
+        av_val desired = !strcmp(n, "__atomic_compare_exchange") ? av_load(F, t, rval(a2)) : VALUE(a2);
         for (cp_node *x = argn(e, 3); x; x = x->next) discard(x);
-        av_val old = av_load(F, t, p);
+        av_val old = av_cmpxchg(F, p, expected, desired);
         av_val ok = av_eq(F, old, expected);
-        av_if(F, ok);
-            av_store(F, p, desired);
-        if (atomic) {
-        av_else(F);
-            av_store(F, expp, old);
+        if (atomic) {   // on failure, expected gets the value seen
+            av_if(F, av_eq(F, ok, I32(0)));
+                av_store(F, expp, old);
+            av_end(F);
         }
-        av_end(F);
         *done = 1;
-        return n[7] == 'v' ? old : ok;
+        return n[7] == 'v' ? old : av_cast(F, AV_U8, ok);
     }
+    #undef VALUE
     return AV_NONE;
 }
 
@@ -1313,10 +1445,8 @@ static av_val builtin(cp_node *e, int *done)
     if (namedis(c, "__builtin_huge_valf") || namedis(c, "__builtin_inff")) return av_float(F, AV_F32, 1e308 * 10);
     if (namedis(c, "__builtin_nan")) return av_bitcast(F, AV_F64, I64(0x7ff8000000000000));
     if (namedis(c, "__builtin_nanf")) return av_bitcast(F, AV_F32, I32(0x7fc00000));
-    if (namedis(c, "__builtin_frame_address") || namedis(c, "__builtin_return_address")) {
-        error(e, "%.*s is not supported", (int)name.len, name.data);
-        return av_int(F, AV_PTR, 0);
-    }
+    if (namedis(c, "__builtin_frame_address")) return av_frameaddr(F, (int32_t)constof(a0));
+    if (namedis(c, "__builtin_return_address")) return av_retaddr(F, (int32_t)constof(a0));
     if (namedis(c, "__builtin_add_overflow") || namedis(c, "__builtin_sub_overflow")
             || namedis(c, "__builtin_mul_overflow")) {
         // compute in 64 bits; check the result fits the destination
@@ -1436,12 +1566,26 @@ static int involvesld(cp_node *e)
     return involvesld(e->a) || involvesld(e->b) || involvesld(e->c);
 }
 
+static int namedis(cp_node *callee, char const *name);
+
 static int ldeval(cp_node *e, long double *v)
 {
     long double x, y;
     cp_type *t = ST(e->ty);
     switch (e->kind) {
     case CP_E_FLOAT: *v = ldlit(e); return 1;
+    case CP_E_CALL: {   // NAN, INFINITY and HUGE_VAL are builtin calls
+        cp_node *c = e->a;
+        static char const *nan[] = {"__builtin_nan", "__builtin_nanf", "__builtin_nanl"};
+        static char const *inf[] = {"__builtin_inf", "__builtin_inff", "__builtin_infl",
+                                    "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall"};
+        for (int i = 0; i < 3; i++) {
+            if (namedis(c, nan[i])) { *v = (long double)__builtin_nan(""); return 1; }
+        }
+        for (int i = 0; i < 6; i++) {
+            if (namedis(c, inf[i])) { *v = (long double)__builtin_inf(); return 1; }
+        }
+    } break;
     case CP_E_UNARY:
         if (e->op == CP_K_EXTENSION || e->op == CP_PLUS) return ldeval(e->a, v);
         if (e->op == CP_MINUS && ldeval(e->a, &x)) { *v = -x; return 1; }
@@ -1517,7 +1661,8 @@ static av_val rval(cp_node *e)
         av_val r;
         if (ldconst(e, &r)) return r;
     }
-    if (e->isconst == 1 && t && (isint(t) || isptr(t))) return av_int(F, vty(t, e), e->cval);
+    // cparse folds in 64 bits: 128-bit constants are computed instead
+    if (e->isconst == 1 && t && (isint(t) || isptr(t)) && sty(t, e) != AV_I128) return av_int(F, vty(t, e), e->cval);
     if (e->isconst == 2 && t && isflt(t)) {
         if (vty(t, e) == AV_F80) return floatlit(e);
         return av_float(F, vty(t, e), e->fval);
@@ -1978,7 +2123,7 @@ static void sfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
     av_type at = sty(t, v);
     uint64_t bits;
     long double ldv;
-    if (involvesld(v) && ldeval(v, &ldv)) {
+    if ((involvesld(v) || (!v->isconst && aflt(at))) && ldeval(v, &ldv)) {
         if (at == AV_F80) {
             memcpy(c->b + off, &ldv, 10);
             return;
@@ -2951,6 +3096,7 @@ int main(int argc, char **argv)
     }
     if (run) {
         dlopen_("libm.so.6", 0x102);
+        dlopen_("libgcc_s.so.1", 0x102);   // __int128 helpers
         for (int i = 0; i < libs.n; i++) {
             char *n = fmt("lib%s.so", libs.v[i]);
             if (!dlopen_(n, 0x102)) dlopen_(fmt("lib%s.so.6", libs.v[i]), 0x102);

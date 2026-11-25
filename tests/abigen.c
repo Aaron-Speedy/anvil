@@ -28,13 +28,13 @@ static unsigned rnd(unsigned n)
 }
 
 enum { SC, ST, UN, AR };
-enum { SCHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, FLOAT, DOUBLE, PTR, LDOUBLE, NSC };
+enum { SCHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, FLOAT, DOUBLE, PTR, LDOUBLE, INT128, NSC };
 static char const *cname[] = {
     "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned",
-    "long", "float", "double", "void *", "long double",
+    "long", "float", "double", "void *", "long double", "__int128",
 };
 static av_type avsc[] = {AV_I8, AV_U8, AV_I16, AV_U16, AV_I32, AV_I32, AV_I64, AV_F32, AV_F64,
-                         AV_PTR, AV_F80};
+                         AV_PTR, AV_F80, AV_I128};
 static int isfp(int sc) { return sc == FLOAT || sc == DOUBLE || sc == LDOUBLE; }
 
 typedef struct T T;
@@ -59,7 +59,7 @@ static T *gentype(int depth, int allowagg)
 {
     if (!allowagg || depth > 2 || rnd(3) == 0) {
         int sc = (int)rnd(NSC);
-        if (sc == LDOUBLE && rnd(2)) sc = DOUBLE;   // less often
+        if ((sc == LDOUBLE || sc == INT128) && rnd(2)) sc = DOUBLE;   // less often
         return scalar(sc);
     }
     T *t = &types[ntypes++];
@@ -163,7 +163,7 @@ static void constant(int sc, unsigned seed, long long *iv, double *dv)
     case USHORT: *iv = (unsigned short)r; break;
     case INT:    *iv = (int)r; break;
     case UINT:   *iv = (unsigned)r; break;
-    case LONG:   *iv = (long long)(r * 0x9e3779b97f4a7c15ull); break;
+    case LONG: case INT128: *iv = (long long)(r * 0x9e3779b97f4a7c15ull); break;
     case PTR:    *iv = (long long)(r & 0xffffff); break;
     default:     *dv = (double)(int)(r % 20001 - 10000) / 8; break;
     }
@@ -179,6 +179,7 @@ static void cconst(FILE *o, int sc, unsigned seed)
     else if (sc == LDOUBLE) fprintf(o, "(long double)%.17g", dv);
     else if (sc == PTR) fprintf(o, "(void *)%lldL", iv);
     else if (sc == LONG) fprintf(o, "%lldLL", iv);
+    else if (sc == INT128) fprintf(o, "((__int128)%lldLL << 64 | (unsigned long long)%lldLL)", iv ^ 0x5555, iv);
     else if (sc == UINT) fprintf(o, "%lluU", (unsigned long long)iv);
     else fprintf(o, "%lld", iv);
 }
@@ -258,6 +259,7 @@ static void writec(FILE *o)
             Leaf *l = &leaves[k];
             fprintf(o, "    rec_%c((%s)p%d%s);\n", isfp(l->sc) ? 'd' : 'i',
                     isfp(l->sc) ? "double" : "long long", i, l->path);
+            if (l->sc == INT128) fprintf(o, "    rec_i((long long)(p%d%s >> 64));\n", i, l->path);
         }
     }
     if (variadic) fprintf(o, "    va_end(ap);\n");
@@ -301,6 +303,7 @@ static void writec(FILE *o)
             Leaf *l = &leaves[k];
             int f = isfp(l->sc);
             fprintf(o, "    rec_%c((%s)r%s);\n", f ? 'd' : 'i', f ? "double" : "long long", l->path);
+            if (l->sc == INT128) fprintf(o, "    rec_i((long long)(r%s >> 64));\n", l->path);
         }
     }
     fprintf(o, "}\n");
@@ -320,6 +323,10 @@ static void rec(av_fn *f, int sc, av_val v)
     else if (sc == PTR) x = av_bitcast(f, AV_I64, v);
     else x = av_cast(f, AV_I64, v);
     av_call(f, av_sym(f, isf ? AV_S("rec_d") : AV_S("rec_i")), AV_VOID, 1, &x);
+    if (sc == INT128) {
+        x = av_cast(f, AV_I64, av_shr(f, v, av_int(f, AV_I128, 64)));
+        av_call(f, av_sym(f, AV_S("rec_i")), AV_VOID, 1, &x);
+    }
 }
 
 static av_val leafconst(av_fn *f, int sc, unsigned seed)
@@ -329,6 +336,10 @@ static av_val leafconst(av_fn *f, int sc, unsigned seed)
     constant(sc, seed, &iv, &dv);
     if (isfp(sc)) return av_float(f, avsc[sc], dv);
     if (sc == PTR) return av_bitcast(f, AV_PTR, av_int(f, AV_I64, iv));
+    if (sc == INT128) {
+        av_val hi = av_shl(f, av_int(f, AV_I128, iv ^ 0x5555), av_int(f, AV_I128, 64));
+        return av_or(f, hi, av_ucast(f, AV_I128, av_int(f, AV_I64, iv)));
+    }
     return av_int(f, avsc[sc], iv);
 }
 
@@ -431,6 +442,12 @@ int main(int argc, char **argv)
     if (getenv("ANVIL_OPT")) av_optlevel(m, atoi(getenv("ANVIL_OPT")));
     buildav(m);
     if (av_printerrors(m)) return 3;
+    if (mode == 'd') {   // the anvil half as text, after lowering
+        av_object(&a, m);
+        av_str d = av_dump(&a, m);
+        fwrite(d.data, 1, (size_t)d.len, stdout);
+        return 0;
+    }
     if (mode == 'o') {
         av_str o = av_object(&a, m);
         if (!o.data) return av_printerrors(m), 3;
