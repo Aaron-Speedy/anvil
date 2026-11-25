@@ -8,3 +8,7 @@ build_clang2=ok
 ctime_clang2=22354
 tests=
 agree=yes
+rtime_avcc=4284
+rtime_gcc0=4160
+rtime_gcc2=5048
+rtime_clang2=3620

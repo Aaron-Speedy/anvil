@@ -4944,8 +4944,16 @@ int main(int argc, char **argv)
         }
         int bad = 0;
         for (cp_error *e = U->errors; e; e = e->next) {
-            if (e->warning) continue;
             cp_str m = cp_errorstr(&CA, e);
+            // cparse guesses at names it does not know (for code with
+            // missing headers); a compiler must reject them, as gcc does
+            int guess = 0;
+            for (ptrdiff_t k = 0; k + 17 < m.len && !guess; k++) {
+                guess = !memcmp(m.data + k, "unknown type name", 17)
+                     || (k + 46 < m.len && !memcmp(m.data + k, "unknown name taken for an attribute macro: ", 43)
+                         && m.data[k + 43] != '_');   // reserved names: extensions (__block)
+            }
+            if (e->warning && !guess) continue;
             fprintf(stderr, "%.*s\n", (int)m.len, m.data);
             bad = 1;
         }
