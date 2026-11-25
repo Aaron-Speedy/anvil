@@ -791,6 +791,7 @@ struct av_fn {
     struct av_asmrec *asms; i32 nasms, casms;  // inline assembly
     b32        hasasm;
     b32        hasasmgoto; // not optimized: the asm jumps to the labels itself
+    b32        hasframe;   // uses av_frameaddr or av_retaddr: no tail calls
     b32        has128;     // uses I128 (lowered before code generation)
     b32        optimized;
     av_ins     scratch;                      // target for unreachable code
@@ -2090,6 +2091,7 @@ static av_val av_frameop_(av_fn *f, u8 sub, int32_t level)
     in->dst  = r;
     in->sub  = sub;
     in->imm  = level < 0 ? 0 : level;
+    f->hasframe = 1;
     return av_mkh_(f, r);
 }
 
@@ -5662,6 +5664,24 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
     }
     if (nsse) av_movi_(a, 4, RAX, nsse);
     else av_alu_(a, 6, 4, RAX, av_R_(RAX));   // xor eax, eax: al for varargs
+    // a tail call (level 2): the call returns straight to our caller. Only
+    // when nothing of this frame can be in use: no stack objects at all.
+    av_ins *nx = at + 1 < f->nins ? &f->ins[at + 1] : 0;
+    if (m->opt >= 2 && !total && !f->nslots && !retmem && !x87ret && !cx87 && in->type != AV_F80
+            && nx && nx->op == O_RET && nx->a == in->dst && in->type == f->ret && !f->hasasm
+            && !f->hasframe) {
+        av_dfn *df = g->dfn;
+        for (i32 k = df->ncs - 1; k >= 0; k--) av_load_(a, 8, df->csreg[k], av_M_(RBP, df->csoff[k]));
+        av_e1_(a, 0xc9);   // leave
+        if (direct) {
+            av_e1_(a, 0xe9);
+            av_addrel_(m, a->sec, a->b->len, R_X86_64_PLT32, g->out->symmap[cv->ref], cv->imm - 4);
+            av_e4_(a, 0);
+        } else {
+            av_enc_(a, 0, 0, 0, 0xff, 4, av_R_(R11), 0);   // jmp r11
+        }
+        return;
+    }
     if (direct) {
         av_e1_(a, 0xe8);
         av_addrel_(m, a->sec, a->b->len, R_X86_64_PLT32, g->out->symmap[cv->ref], cv->imm - 4);
