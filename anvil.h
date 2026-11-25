@@ -129,6 +129,9 @@ av_type av_array(av_module *, av_type elem, int64_t count);
 av_type av_opaque(av_module *, int64_t size, int32_t align);
 // A copy of an aggregate type with at least the given alignment.
 av_type av_aligned(av_module *, av_type, int32_t align);
+// C's _Complex: a struct of two elem (real, imaginary). It differs from
+// the plain struct only for AV_F80, which returns in st(0) and st(1).
+av_type av_complex(av_module *, av_type elem);
 
 int64_t av_sizeof(av_module *, av_type);
 int32_t av_alignof(av_module *, av_type);
@@ -641,6 +644,7 @@ typedef struct {
     av_type elem;
     i64     count;
     i32     dwarf;    // DIE offset during debug info output
+    b32     cx87;     // complex long double: returned in st(0), st(1)
 } av_tinfo;
 
 enum { TK_SCALAR, TK_STRUCT, TK_UNION, TK_ARRAY, TK_OPAQUE };
@@ -1228,6 +1232,15 @@ av_type av_opaque(av_module *m, int64_t size, int32_t align)
     ti.align = align;
     ti.size  = (size + align - 1) & -(i64)align;
     return av_addtype_(m, ti);
+}
+
+av_type av_complex(av_module *m, av_type elem)
+{
+    GUARD(m, AV_I8);
+    av_type f[2] = {elem, elem};
+    av_type t = av_struct(m, 2, f);
+    if (elem == AV_F80 && t >= 16) m->types[t].cx87 = 1;
+    return t;
 }
 
 av_type av_aligned(av_module *m, av_type t, int32_t align)
@@ -4347,7 +4360,8 @@ static void av_paramabi_(av_cg *g)
     av_fn *f = g->f;
     g->pabi = NEW(g->m, f->nparams, av_pabi);
     av_abi ra = f->ret != AV_VOID ? av_classify_(g->m, f->ret) : (av_abi){0, {0, 0}, 0};
-    g->retmem = f->ret != AV_VOID && av_isagg_(f->ret) && ra.mem && !av_x87rec_(g->m, f->ret);
+    g->retmem = f->ret != AV_VOID && av_isagg_(f->ret) && ra.mem && !av_x87rec_(g->m, f->ret)
+             && !av_ti_(g->m, f->ret)->cx87;
     i32 ngp = g->retmem, nsse = 0;
     i64 stk = 0;
     for (i32 p = 0; p < f->nparams; p++) {
@@ -5388,7 +5402,8 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
     i64 stk = 0;
     av_abi ra = in->type != AV_VOID ? av_classify_(m, in->type) : (av_abi){0, {0, 0}, 0};
     b32 x87ret = in->type != AV_VOID && av_x87rec_(m, in->type);
-    b32 retmem = in->type != AV_VOID && av_isagg_(in->type) && ra.mem && !x87ret;
+    b32 cx87 = in->type != AV_VOID && av_ti_(m, in->type)->cx87;
+    b32 retmem = in->type != AV_VOID && av_isagg_(in->type) && ra.mem && !x87ret && !cx87;
     if (retmem) ngp = 1;
     for (i32 i = 0; i < n; i++) {
         i32 v = (i32)f->pool[in->b + i];
@@ -5532,6 +5547,13 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
         else av_x87raw_(g, 0xdd, 0xd8);
         return;
     }
+    if (cx87) {   // st(0) real, st(1) imaginary
+        for (i32 k = 0; k < 2; k++) {
+            if (in->dst) av_x87op_(g, 0xdb, 7, av_slotrm_(g, in->dst, 16*k));
+            else av_x87raw_(g, 0xdd, 0xd8);
+        }
+        return;
+    }
     if (!in->dst) return;
     av_type rt = in->type;
     if (av_isagg_(rt)) {
@@ -5559,6 +5581,9 @@ static void av_genret_(av_cg *g, av_ins *in)
         if (t == AV_F80) {
             av_x87ld_(g, in->a);
         } else if (av_x87rec_(m, t)) {
+            av_x87op_(g, 0xdb, 5, av_addr_(g, in->a, RCX, 0));
+        } else if (av_ti_(m, t)->cx87) {
+            av_x87op_(g, 0xdb, 5, av_addr_(g, in->a, RCX, 16));   // imaginary below
             av_x87op_(g, 0xdb, 5, av_addr_(g, in->a, RCX, 0));
         } else if (av_isagg_(t)) {
             av_abi ab = av_classify_(m, t);
@@ -10037,7 +10062,7 @@ static b32 av_linkprep_(av_image *L)
         ls[LS_HASH].align = 8;
         av_putstr_(m, &ls[LS_INTERP].b, L->interp);
         av_put1_(m, &ls[LS_INTERP].b, 0);
-        // the helpers of lowered 128-bit arithmetic live in libgcc_s
+        // the helpers of 128-bit and complex arithmetic live in libgcc_s
         b32 gcc = 0, hasgcc = 0;
         for (i32 i = 0; i < L->nlibs; i++) hasgcc |= av_eq_(L->libs[i], S("libgcc_s.so.1"));
         for (i32 gi = 0; gi < L->ng && !hasgcc && !gcc; gi++) {
@@ -10046,7 +10071,8 @@ static b32 av_linkprep_(av_image *L)
             static char const *h[] = {"__divti3", "__udivti3", "__modti3", "__umodti3",
                 "__floattidf", "__floatuntidf", "__floattisf", "__floatuntisf", "__floattixf",
                 "__floatuntixf", "__fixdfti", "__fixunsdfti", "__fixsfti", "__fixunssfti",
-                "__fixxfti", "__fixunsxfti"};
+                "__fixxfti", "__fixunsxfti", "__mulsc3", "__muldc3", "__mulxc3", "__divsc3",
+                "__divdc3", "__divxc3"};
             for (i32 k = 0; k < countof(h); k++) gcc |= av_eq_(n, av_cstr_(h[k]));
         }
         if (gcc) {
