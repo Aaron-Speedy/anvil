@@ -833,6 +833,7 @@ struct av_module {
     void       *jittlsctx;
     struct av_dt *dts;  i32 ndts, cdts;      // debug types
     struct av_dglobal *dglobals; i32 ndglobals, cdglobals;
+    u8         *once;        // optimizing: a static function called from one place only
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -5360,6 +5361,28 @@ static void av_genbin_(av_cg *g, av_ins *in)
         return;
     }
     i32 sz = av_is64_(t) ? 8 : 4;
+    // three registers, or a register and a constant: lea, no copy first
+    if ((in->sub == B_ADD || in->sub == B_SUB) && t != AV_I8 && t != AV_U8 && t != AV_I16 && t != AV_U16
+            && in->dst && g->f->vals[in->dst].kind == V_REG && g->reg[in->dst] >= 0 && g->reg[in->dst] < 16) {
+        av_value *xa = &g->f->vals[in->a], *yb = &g->f->vals[in->b];
+        i32 r = g->reg[in->dst];
+        i32 rx = xa->kind == V_REG ? g->reg[in->a] : -1, ry = yb->kind == V_REG ? g->reg[in->b] : -1;
+        b32 ok = 0;
+        av_rm m = av_M_(0, 0);
+        if (rx >= 0 && rx < 16 && rx != r && yb->kind == V_INT) {
+            i64 k = in->sub == B_ADD ? yb->imm : -yb->imm;
+            if (av_fits32_(k) && (in->sub == B_ADD || yb->imm != INT64_MIN)) { m = av_M_(rx, (i32)k); ok = 1; }
+        } else if (in->sub == B_ADD && rx >= 0 && rx < 16 && ry >= 0 && ry < 16 && rx != r && ry != r && ry != RSP) {
+            m = av_M_(rx, 0);
+            m.index = (i8)ry;
+            m.scale = 1;
+            ok = 1;
+        }
+        if (ok) {
+            av_enc_(a, 0, sz == 8, 0, 0x8d, r, m, 0);
+            return;
+        }
+    }
     switch (in->sub) {
     case B_ADD: case B_SUB: case B_AND: case B_OR: case B_XOR: case B_MUL: {
         i32 x = in->a, y = in->b;
@@ -7531,8 +7554,9 @@ static void av_inline_(av_module *m, av_fn *f)
         av_fn *g = 0;
         if (call.op == O_CALL && f->vals[call.a].kind == V_SYM && !f->vals[call.a].imm && !call.idx) {
             av_symbol *s = &m->syms[f->vals[call.a].ref];
+            b32 force = (s->flags & AV_INLINE) || (m->once && m->once[f->vals[call.a].ref]);
             if (s->kind == SK_FUNC && s->fn && s->fn != f && !(s->flags & AV_NOINLINE)
-                    && s->fn->nparams == call.imm && av_inlinable_(m, s->fn, (s->flags & AV_INLINE) != 0)
+                    && s->fn->nparams == call.imm && av_inlinable_(m, s->fn, force)
                     && grown < 4000) {
                 g = s->fn;
                 for (i32 p = 0; p < g->nparams; p++) {
@@ -10493,6 +10517,34 @@ static void av_optfn_(av_module *m, av_fn *f)
 static void av_optall_(av_module *m)
 {
     u8 *seen = NEW(m, m->nsyms, u8);
+    if (m->opt >= 2) {   // static functions called once, and named nowhere else
+        i32 *ncall = NEW(m, m->nsyms, i32);
+        u8 *other = NEW(m, m->nsyms, u8);
+        for (av_fn *f = m->fns; f; f = f->next) {
+            for (i32 i = 0; i < f->nins; i++) {
+                av_ins *in = &f->ins[i];
+                av_uslots u;
+                av_uslots_(f, in, &u);
+                for (i32 k = 0; k < u.n + u.np; k++) {
+                    i32 v = k < u.n ? *u.v[k] : (i32)u.pp[k - u.n];
+                    if (!v || f->vals[v].kind != V_SYM) continue;
+                    i32 sy = f->vals[v].ref;
+                    if (in->op == O_CALL && k < u.n && u.v[k] == &in->a && !f->vals[v].imm) ncall[sy]++;
+                    else other[sy] = 1;
+                }
+            }
+        }
+        for (av_data *d = m->datas; d; d = d->next) for (i32 r = 0; r < d->nrels; r++) other[d->rels[r].sym] = 1;
+        m->once = NEW(m, m->nsyms, u8);
+        for (i32 sy = 0; sy < m->nsyms; sy++) {
+            av_symbol *s = &m->syms[sy];
+            if (s->kind == SK_ALIAS) other[s->alias] = 1;
+        }
+        for (i32 sy = 0; sy < m->nsyms; sy++) {
+            av_symbol *s = &m->syms[sy];
+            m->once[sy] = s->kind == SK_FUNC && s->fn && (s->flags & AV_STATIC) && ncall[sy] == 1 && !other[sy];
+        }
+    }
     struct { av_fn *f; i32 at; } *st = 0;
     i32 nst = 0, cst = 0;
     for (av_fn *root = m->fns; root; root = root->next) {
@@ -10520,6 +10572,7 @@ static void av_optall_(av_module *m)
             nst--;
         }
     }
+    m->once = 0;
 }
 
 static void av_genfn_(av_out *out, av_fn *f)
