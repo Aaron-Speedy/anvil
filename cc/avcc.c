@@ -666,13 +666,26 @@ static av_label gotolbl;   // and the one block that dispatches on it
 static av_val vlasp[256];          // stack saves of blocks holding VLAs
 static int nvlasp, brkh, conth;   // and the depth a break/continue returns to
 // cleanup attributes: calls owed when their block is left
-typedef struct { av_val fn, addr; int depth; } Cleanup;
+typedef struct { av_val fn, addr; int depth; cp_node *fin; } Cleanup;   // fin: a __finally block
 static Cleanup cln[512];
 static int ncln, bdepth, brkc, contc;
+static av_label leavelbl;   // __leave: the end of the __try block
+static int leavec;
+
+static void stmt(cp_node *s);
 
 static void runcleanups(int downto)
 {
-    for (int i = ncln - 1; i >= downto; i--) av_call(F, cln[i].fn, AV_VOID, 1, &cln[i].addr);
+    for (int i = ncln - 1; i >= downto; i--) {
+        if (cln[i].fin) {   // compiled at every exit (its own cleanups: none of ours)
+            int keep = ncln;
+            ncln = i;
+            stmt(cln[i].fin);
+            ncln = keep;
+        } else {
+            av_call(F, cln[i].fn, AV_VOID, 1, &cln[i].addr);
+        }
+    }
 }
 static int returns_twice, nanon;
 static cp_type *fnret;
@@ -3597,6 +3610,39 @@ static void stmt(cp_node *s)
         deadend();
         return;
     case CP_S_RETURN: retstmt(s); return;
+    case CP_S_TRY: {
+        // __finally runs on every way out of the __try block; __except
+        // handlers never run (Linux has no structured exceptions)
+        av_label end = av_newlabel(F), sl = leavelbl;
+        int sc = leavec;
+        leavelbl = end;
+        leavec = ncln;
+        cp_node *h = s->b;
+        int fin = h && h->kind == CP_S_FINALLY && ncln < 512;
+        if (fin) {
+            memset(&cln[ncln], 0, sizeof(cln[ncln]));
+            cln[ncln].fin = h->b;
+            cln[ncln++].depth = bdepth;
+        }
+        stmt(s->a);
+        av_jmp(F, end);
+        av_place(F, end);
+        if (fin) {
+            ncln--;
+            stmt(h->b);
+        }
+        leavelbl = sl;
+        leavec = sc;
+        return;
+    }
+    case CP_S_LEAVE:
+        runcleanups(leavec + 1);
+        av_jmp(F, leavelbl);
+        deadend();
+        return;
+    case CP_S_MSASM:
+        error(s, "MSVC inline assembly (Intel syntax) is not supported");
+        return;
     case CP_S_ASM: asmstmt(s); return;
     }
     cp_str k = cp_nodename(s->kind);
@@ -4586,10 +4632,11 @@ static void globals(void)
         if (!t || isfunc(t)) continue;
         int fl = 0;
         if (s->linkage == CP_LINK_INTERNAL) fl |= AV_STATIC;
-        if (s->flags & CP_YF_THREADDUR) fl |= AV_TLS;
+        if ((s->flags & CP_YF_THREADDUR) || symattr(s, "thread")) fl |= AV_TLS;
         if (cp_typeis(s->ty, CP_IS_CONST)) fl |= AV_RDONLY;
         fl = symattrflags(s, fl);
         cp_attr *al = symattr(s, "aligned");
+        if (!al) al = symattr(s, "align");   // __declspec(align(n))
         forcealign = al ? attrint(al, 16) : 0;
         staticobj(t, def ? def->a : 0, fl, linkname(s));
         forcealign = 0;
