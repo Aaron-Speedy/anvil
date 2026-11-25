@@ -1,0 +1,5 @@
+url=https://download.redis.io/releases/redis-7.2.6.tar.gz
+build() { make -j4 CC="$CC" OPTIMIZATION="$CFLAGS" MALLOC=libc USE_JEMALLOC=no BUILD_TLS=no redis-server redis-cli redis-benchmark > /dev/null 2>&1 || make -j4 -C src CC="$CC" OPTIMIZATION="$CFLAGS" MALLOC=libc redis-server redis-cli redis-benchmark > /dev/null; }
+check() { (src/redis-server --port 16399 --save '' --daemonize no > rs.log 2>&1 &); sleep 1; r=$(src/redis-cli -p 16399 ping); src/redis-cli -p 16399 set k v > /dev/null; v=$(src/redis-cli -p 16399 get k); src/redis-cli -p 16399 shutdown nosave > /dev/null 2>&1; [ "$r$v" = PONGv ] && echo 1/1 || echo 0/1; }
+work() { (src/redis-server --port 16398 --save '' > rs2.log 2>&1 &); sleep 1; for i in $(seq 1 200); do echo "RPUSH l $i"; echo "INCRBY c $i"; done | src/redis-cli -p 16398 > /dev/null; src/redis-cli -p 16398 lrange l 0 4 | tr '\n' ' '; src/redis-cli -p 16398 get c; src/redis-cli -p 16398 shutdown nosave > /dev/null 2>&1; }
+bench() { (src/redis-server --port 16397 --save '' > rs3.log 2>&1 &); sleep 1; src/redis-benchmark -p 16397 -q -n 100000 -t set,get,lpush,incr > /dev/null; src/redis-cli -p 16397 shutdown nosave > /dev/null 2>&1; }

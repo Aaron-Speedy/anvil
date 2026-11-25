@@ -162,6 +162,8 @@ enum {
     AV_WEAK   = 1<<1,  // weak definition or reference
     AV_RDONLY = 1<<2,  // data: read-only
     AV_TLS    = 1<<3,  // data: thread-local
+    AV_NOINLINE = 1<<4,  // function: never inlined (optimization level 2)
+    AV_INLINE = 1<<5,  // function: inlined whenever possible
 };
 void av_symflags(av_module *, av_str name, int32_t flags);
 // Put data in a named section (".init_array" and ".fini_array" entries,
@@ -446,6 +448,12 @@ typedef struct {
     int32_t       nlibs;
     av_str        entry;    // entry symbol, default: built-in _start
     av_str        interp;   // default /lib64/ld-linux-x86-64.so.2
+    // The libraries' contents (ELF shared objects), one per libs entry,
+    // optional: when given, every strong import must be defined by one of
+    // them, else it is an "undefined reference" error, as with ld.
+    av_str const *libbytes;
+    av_str const *alsobytes;   // more libraries that define symbols (the
+    int32_t       nalso;       // dynamic loader, libgcc_s), not DT_NEEDED
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -7054,6 +7062,183 @@ static void av_lower128_(av_fn *f)
 }
 
 // ----------------------------------------------------------------------
+// Inlining (level 2)
+// ----------------------------------------------------------------------
+//
+// Calls to small functions of the module are replaced by a copy of the
+// callee: its values and stack slots renumbered into the caller,
+// parameters assigned from the arguments, returns turned into a copy of
+// the result and a jump past the call. Only callees with scalar
+// parameters and results and none of varargs, alloca, inline assembly,
+// a static chain or 128-bit lowering are copied; the copy is not inlined
+// into again (no recursion).
+
+static b32 av_inlinable_(av_module *m, av_fn *g, b32 force)
+{
+    if (g->variadic || g->hasasm || g->hasasmgoto || g->has128) return 0;
+    if (g->ret != AV_VOID && (av_isagg_(g->ret) || g->ret == AV_F80)) return 0;
+    for (i32 p = 0; p < g->nparams; p++) {
+        av_value *v = &g->vals[g->params[p]];
+        if (v->kind != V_REG || (v->flags & VF_CHAIN) || v->type == AV_F80) return 0;
+    }
+    i32 n = 0;
+    for (i32 i = 0; i < g->nins; i++) {
+        av_ins *in = &g->ins[i];
+        switch (in->op) {
+        case O_ALLOCA: case O_VASTART: case O_VAARG: case O_SPSAVE: case O_SPRESTORE: case O_ASM:
+            return 0;
+        case O_CALL:
+            if (in->idx) return 0;   // a static chain
+            break;
+        }
+        n += in->op != O_LABEL;
+    }
+    (void)m;
+    return n <= (force ? 400 : 40);
+}
+
+static void av_inline_(av_module *m, av_fn *f)
+{
+    i32 nins0 = f->nins;
+    av_ins *old = f->ins;
+    i32 cnew = nins0 + 64;
+    av_ins *ni = NEW(m, cnew, av_ins);
+    i32 nn = 0, grown = 0;
+    for (i32 i = 0; i < nins0; i++) {
+        av_ins call = old[i];
+        av_fn *g = 0;
+        if (call.op == O_CALL && f->vals[call.a].kind == V_SYM && !f->vals[call.a].imm && !call.idx) {
+            av_symbol *s = &m->syms[f->vals[call.a].ref];
+            if (s->kind == SK_FUNC && s->fn && s->fn != f && !(s->flags & AV_NOINLINE)
+                    && s->fn->nparams == call.imm && av_inlinable_(m, s->fn, (s->flags & AV_INLINE) != 0)
+                    && grown < 4000) {
+                g = s->fn;
+                for (i32 p = 0; p < g->nparams; p++) {
+                    if (f->vals[(i32)f->pool[call.b + p]].type != g->vals[g->params[p]].type) g = 0;
+                    if (!g) break;
+                }
+                if (g && call.dst && f->vals[call.dst].type != g->ret) g = 0;
+            }
+        }
+        if (!g) {
+            GROW(m, ni, nn, cnew, nn + 1);
+            ni[nn++] = call;
+            continue;
+        }
+        // renumber the callee's values, slots and labels
+        i32 *vmap = NEW(m, g->nvals, i32), *lmap = NEW(m, g->nlbls + 1, i32), *smap = NEW(m, g->nslots + 1, i32);
+        for (i32 s2 = 0; s2 < g->nslots; s2++) {
+            av_slot *sl = PUSH(m, f->slots, f->nslots, f->cslots);
+            *sl = g->slots[s2];
+            sl->param = 0;
+            smap[s2] = f->nslots - 1;
+        }
+        for (i32 v = 1; v < g->nvals; v++) {
+            av_value x = g->vals[v];
+            i32 nv = av_newval_(f, x.type, x.kind);
+            f->vals[nv] = x;
+            f->vals[nv].flags &= (u8)~VF_PARAM;
+            if (x.kind == V_SLOT) f->vals[nv].ref = smap[x.ref];
+            vmap[v] = nv;
+        }
+        for (i32 l = 0; l < g->nlbls; l++) lmap[l] = av_newlbl_(f);
+        i32 cont = av_newlbl_(f);
+        av_ins base = call;   // location of the call
+        // parameters from the arguments
+        for (i32 p = 0; p < g->nparams; p++) {
+            GROW(m, ni, nn, cnew, nn + 1);
+            av_ins *c = &ni[nn++];
+            av_zero_(c, (iz)sizeof(*c));
+            c->op = O_COPY;
+            c->dst = vmap[g->params[p]];
+            c->a = (i32)f->pool[call.b + p];
+            c->type = f->vals[c->dst].type;
+            c->line = base.line;
+            c->file = base.file;
+        }
+        // the entry block of the callee has no label: it follows directly
+        for (i32 k = 0; k < g->nins; k++) {
+            av_ins in = g->ins[k];
+            if (in.dst) in.dst = vmap[in.dst];
+            if (in.a && in.op != O_LABEL && in.op != O_JMP) in.a = vmap[in.a];
+            if (in.idx) in.idx = vmap[in.idx];
+            switch (in.op) {
+            case O_LABEL: case O_JMP:
+                in.imm = lmap[in.imm];
+                break;
+            case O_BR:
+                in.b = lmap[in.b];
+                in.imm = lmap[in.imm];
+                break;
+            case O_BIN: case O_CMP: case O_STORE: case O_COPYMEM:
+                in.b = vmap[in.b];
+                break;
+            case O_ATOMIC:
+                if (in.b) in.b = vmap[in.b];
+                if (in.imm) in.imm = vmap[in.imm];
+                break;
+            case O_CALL: {
+                GROW(m, f->pool, f->npool, f->cpool, f->npool + (i32)in.imm);
+                i32 at = f->npool;
+                for (i64 q = 0; q < in.imm; q++) f->pool[f->npool++] = vmap[(i32)g->pool[in.b + q]];
+                in.b = at;
+                break;
+            }
+            case O_SWITCH: {
+                i64 nc = g->pool[in.imm];
+                GROW(m, f->pool, f->npool, f->cpool, f->npool + 1 + 2*(i32)nc);
+                i32 at = f->npool;
+                f->pool[f->npool++] = nc;
+                for (i64 q = 0; q < nc; q++) {
+                    f->pool[f->npool++] = g->pool[in.imm + 1 + 2*q];
+                    f->pool[f->npool++] = lmap[g->pool[in.imm + 2 + 2*q]];
+                }
+                in.imm = at;
+                in.b = lmap[in.b];
+                break;
+            }
+            case O_RET: {   // the result, then on past the call
+                if (call.dst && in.a) {
+                    GROW(m, ni, nn, cnew, nn + 1);
+                    av_ins *c = &ni[nn++];
+                    av_zero_(c, (iz)sizeof(*c));
+                    c->op = O_COPY;
+                    c->dst = call.dst;
+                    c->a = in.a;
+                    c->type = f->vals[call.dst].type;
+                    c->line = in.line;
+                    c->file = in.file;
+                }
+                av_zero_(&in, (iz)sizeof(in));
+                in.op = O_JMP;
+                in.imm = cont;
+                break;
+            }
+            }
+            if (in.op == O_LABEL) {
+                // the callee's labels need placing in the caller
+                f->lbl[in.imm] = nn;
+            }
+            GROW(m, ni, nn, cnew, nn + 1);
+            ni[nn++] = in;
+        }
+        // fall through into the continuation
+        GROW(m, ni, nn, cnew, nn + 2);
+        av_ins *j = &ni[nn++];
+        av_zero_(j, (iz)sizeof(*j));
+        j->op = O_LABEL;
+        j->imm = cont;
+        f->lbl[cont] = nn - 1;
+        grown += g->nins;
+    }
+    f->ins = ni;
+    f->nins = nn;
+    f->cins = cnew;
+    // label positions
+    for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
+}
+
+// ----------------------------------------------------------------------
 // Optimizer
 // ----------------------------------------------------------------------
 //
@@ -8056,6 +8241,87 @@ static void av_ocopies_(av_opt *o)
     }
 }
 
+
+// Algebra on SSA form: identities (x+0, x*1, x>>0, x&-1, ...), multiply
+// and unsigned divide by powers of two as shifts, and branches on a
+// widened value or a comparison with zero tested directly.
+static void av_opeep_(av_opt *o)
+{
+    av_fn *f = o->f;
+    av_module *m = o->m;
+    i32 nv = f->nvals;
+    i32 *def = NEW(m, nv, i32), *nuse = NEW(m, nv, i32);
+    for (i32 v = 0; v < nv; v++) def[v] = -1;
+    av_uslots u;
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            av_ins *in = &f->ins[b->ins[j]];
+            i32 d = av_odef_(f, in);
+            if (d && !av_omulti_(o, d)) def[d] = b->ins[j];
+            av_uslots_(f, in, &u);
+            for (i32 q = 0; q < u.n; q++) nuse[*u.v[q]]++;
+            for (i32 q = 0; q < u.np; q++) nuse[u.pp[q]]++;
+        }
+    }
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            av_ins *in = &f->ins[b->ins[j]];
+            if (in->op == O_BIN && av_isint_(in->type) && in->type != AV_I128 && !av_omulti_(o, in->dst)) {
+                av_value *vb = &f->vals[in->b];
+                if (vb->kind != V_INT) continue;
+                i64 c = vb->imm;
+                b32 w64 = av_is64_(in->type);
+                u64 ones = w64 ? ~(u64)0 : 0xffffffffu;
+                i32 sh = -1;
+                if (c > 0 && !(c & (c - 1))) for (sh = 0; ((u64)1 << sh) != (u64)c; sh++) ;
+                u8 op = in->sub;
+                b32 small = av_issmall_(in->type);
+                if (((op == B_ADD || op == B_SUB || op == B_OR || op == B_XOR || op == B_SHL
+                      || op == B_SHR || op == B_USHR) && c == 0)
+                        || ((op == B_MUL || op == B_DIV || op == B_UDIV) && c == 1)
+                        || (op == B_AND && ((u64)c & ones) == ones && !small)) {
+                    if (f->vals[in->a].type == in->type) {   // just the operand
+                        in->op = O_COPY;
+                        in->b = 0;
+                        in->sub = 0;
+                    }
+                } else if (op == B_MUL && sh > 0 && !small) {
+                    in->sub = B_SHL;
+                    in->b = av_intval_(f, w64 ? AV_I64 : AV_I32, sh);
+                } else if (op == B_UDIV && sh > 0 && !small) {
+                    in->sub = B_USHR;
+                    in->b = av_intval_(f, w64 ? AV_I64 : AV_I32, sh);
+                } else if (op == B_UREM && sh >= 0 && !small) {
+                    in->sub = B_AND;
+                    in->b = av_intval_(f, in->type == AV_PTR ? AV_I64 : in->type, c - 1);
+                }
+                continue;
+            }
+            if (in->op != O_BR) continue;
+            // branch on x itself, not on its widening or on x != 0
+            for (i32 guard = 0; guard < 4; guard++) {
+                i32 c = in->a;
+                if (c >= nv || def[c] < 0 || nuse[c] != 1) break;
+                av_ins *d = &f->ins[def[c]];
+                if (d->op == O_CAST && d->sub != K_BITS && av_isint_(d->type) && d->type != AV_I128
+                        && av_isint_(f->vals[d->a].type) && f->vals[d->a].type != AV_I128
+                        && m->types[d->type].size >= m->types[f->vals[d->a].type].size) {
+                    in->a = d->a;
+                    continue;
+                }
+                if (d->op == O_CMP && d->sub == AV_NE && av_isint_(f->vals[d->a].type)
+                        && f->vals[d->a].type != AV_I128 && f->vals[d->b].kind == V_INT && !f->vals[d->b].imm) {
+                    in->a = d->a;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+}
+
 // Value numbering of pure instructions over the dominator tree.
 typedef struct { u64 h; i32 ins; i32 next; } av_gvne;
 
@@ -8267,6 +8533,11 @@ static void av_olicm_(av_opt *o)
             }
         }
         if (nout != 1 || o->b[outside].ns != 1) continue;
+        // a big loop (an interpreter's dispatch, say) already wants every
+        // register: values hoisted out of it would only be spilled
+        i32 nblk = 0;
+        for (i32 k = 0; k < o->nb; k++) nblk += inl[k];
+        if (nblk > 48) continue;
         av_ob *pre = &o->b[outside];
         // hoist, in dominance order within the loop
         for (b32 ch = 1; ch;) {
@@ -8696,8 +8967,9 @@ static void av_optimize_(av_module *m, av_fn *f, b32 debug)
     av_ofindmulti_(&o);
     if (av_optstop_ > 1) { av_osccp_(&o); av_ocompact_(&o); av_orecfg_(&o); }
     if (av_optstop_ > 2) { av_ocopies_(&o); av_ocompact_(&o); }
-    if (av_optstop_ > 3) { av_ognn_(&o); av_ocopies_(&o); av_ocompact_(&o); }
-    if (av_optstop_ > 4) av_olicm_(&o);
+    if (av_optstop_ > 2 && !(av_optbits_ & 32)) { av_opeep_(&o); av_ocopies_(&o); av_ocompact_(&o); }
+    if (av_optstop_ > 3 && !(av_optbits_ & 16)) { av_ognn_(&o); av_ocopies_(&o); av_ocompact_(&o); }
+    if (av_optstop_ > 4 && !(av_optbits_ & 8)) av_olicm_(&o);
     if (av_optstop_ > 5) av_odce_(&o);
     av_ophicopies_(&o);
     if (av_optstop_ != 50) av_osimplify_(&o);
@@ -9377,6 +9649,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         }
         if (m->opt && !f->optimized && !f->hasasmgoto) {
             f->optimized = 1;
+            if (m->opt >= 2 && !(av_optbits_ & 4)) av_inline_(m, f);
             av_optcount_++;
             if (av_optcount_ >= av_optfirst_ && av_optcount_ <= av_optlast_) av_optimize_(m, f, out->debug);
         }
@@ -9832,6 +10105,7 @@ typedef struct {
     b32    strong;    // some reference or definition is not weak
     b32    import;
     b32    synth;     // defined by the linker
+    b32    found;     // an import some given shared library defines
     i32    synsec;    // __start_X, __stop_X: output section + 1
     iz     synoff;    // and the offset in it
     i32    got, plt, dyn;
@@ -11174,6 +11448,33 @@ static void av_ehhdr_(av_image *L, u64 base)
     h->len = 12 + 8*(iz)n;
 }
 
+
+// Mark the imports a shared library (ELF bytes) defines.
+static void av_libsyms_(av_image *L, av_str lib)
+{
+    u8 const *p = (u8 const *)lib.data;
+    iz n = lib.len;
+    if (n < 64 || p[0] != 0x7f || p[1] != 'E' || p[4] != 2) return;
+    u64 shoff = av_rd_(p + 40, 8), shnum = av_rd_(p + 60, 2);
+    if (shoff > (u64)n || shnum > ((u64)n - shoff) / 64) return;
+    for (u64 i = 0; i < shnum; i++) {
+        u8 const *h = p + shoff + 64*i;
+        if (av_rd_(h + 4, 4) != 11) continue;   // SHT_DYNSYM
+        u64 off = av_rd_(h + 24, 8), size = av_rd_(h + 32, 8), link = av_rd_(h + 40, 4);
+        if (link >= shnum || off > (u64)n || size > (u64)n - off) return;
+        u8 const *sh = p + shoff + 64*link;
+        u64 soff = av_rd_(sh + 24, 8), ssize = av_rd_(sh + 32, 8);
+        if (soff > (u64)n || ssize > (u64)n - soff) return;
+        av_str strtab = {(char *)p + soff, (iz)ssize};
+        for (u64 k = 1; k < size / 24; k++) {
+            u8 const *e = p + off + 24*k;
+            if (!av_rd_(e + 6, 2)) continue;   // undefined here
+            i32 gi = av_findgsym_(L, av_cstrat_(strtab, av_rd_(e, 4)));
+            if (gi >= 0) L->g[gi].found = 1;
+        }
+    }
+}
+
 static av_str av_link_(av_module *m, av_linkopts const *opt)
 {
     av_str none = {0, 0};
@@ -11220,7 +11521,18 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
             av_obj *so = &L->objs[L->nobjs - 1];
             for (i32 i = 0; i < so->nsyms; i++) so->syms[i].glob = -1;
         }
-        if (av_linkprep_(L)) {
+        b32 prepped = av_linkprep_(L);
+        if (prepped && L->dynamic && opt->libbytes) {
+            for (i32 i = 0; i < opt->nlibs; i++) av_libsyms_(L, opt->libbytes[i]);
+            for (i32 i = 0; i < opt->nalso; i++) av_libsyms_(L, opt->alsobytes[i]);
+            for (i32 gi = 0; gi < L->ng; gi++) {
+                av_gsym *g = &L->g[gi];
+                if (g->obj < 0 && !g->synth && g->strong && !g->found) {
+                    av_lerr_(L, "undefined reference to %S", g->name);
+                }
+            }
+        }
+        if (prepped && !m->errors) {
             av_str ename = start ? S("_start") : opt->entry;
             i32 gi = av_findgsym_(L, ename);
             i32 gm = av_findgsym_(L, S("main"));

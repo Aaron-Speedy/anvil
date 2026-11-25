@@ -2080,13 +2080,15 @@ static av_val builtin(cp_node *e, int *done)
     }
     if (namedis(c, "__builtin_frame_address")) return av_frameaddr(F, (int32_t)constof(a0));
     if (namedis(c, "__builtin_return_address")) return av_retaddr(F, (int32_t)constof(a0));
-    if (namedis(c, "__builtin_add_overflow") || namedis(c, "__builtin_sub_overflow")
+    int ovp = namedis(c, "__builtin_add_overflow_p") || namedis(c, "__builtin_sub_overflow_p")
+           || namedis(c, "__builtin_mul_overflow_p");   // the third operand only gives a type
+    if (ovp || namedis(c, "__builtin_add_overflow") || namedis(c, "__builtin_sub_overflow")
             || namedis(c, "__builtin_mul_overflow")) {
         // compute in 64 bits; check the result fits the destination
         cp_node *a2 = argn(e, 2);
-        cp_type *rt = ptarget(a2->ty);
+        cp_type *rt = ovp ? ST(a2->ty) : ptarget(a2->ty);
         av_val x = toi64(rval(a0), a0->ty), y = toi64(rval(a1), a1->ty);
-        av_val p = rval(a2);
+        av_val p = ovp ? av_local(F, sty(rt, e)) : rval(a2);
         char k = name.data[10];
         av_val r = k == 'a' ? av_add(F, x, y) : k == 's' ? av_sub(F, x, y) : av_mul(F, x, y);
         av_val res = av_cast(F, sty(rt, e), r);
@@ -4084,6 +4086,13 @@ static void funcdef(cp_node *d)
     }
     if (s->linkage == CP_LINK_INTERNAL || s->func) av_symflags(M, avs(name), AV_STATIC);
     else if ((d->flags & CP_SC_INLINE) || symattr(s, "weak")) av_symflags(M, avs(name), AV_WEAK);
+    {   // inlining hints keep the linkage flags
+        int fl = s->linkage == CP_LINK_INTERNAL || s->func ? AV_STATIC
+               : (d->flags & CP_SC_INLINE) || symattr(s, "weak") ? AV_WEAK : 0;
+        if (symattr(s, "noinline")) fl |= AV_NOINLINE;
+        if (symattr(s, "always_inline") || symattr(s, "__forceinline")) fl |= AV_INLINE;
+        if (fl & (AV_NOINLINE | AV_INLINE)) av_symflags(M, avs(name), fl);
+    }
     for (int k = 0; k < 2; k++) {   // constructors and destructors: .init_array / .fini_array
         cp_attr *a = symattr(s, k ? "destructor" : "constructor");
         if (!a) continue;
@@ -4758,6 +4767,72 @@ static char *objname(char const *src)
 
 static void *dlopen_(char const *, int);
 
+static uint64_t rdle(unsigned char const *p, int n)
+{
+    uint64_t v = 0;
+    for (int i = n - 1; i >= 0; i--) v = v << 8 | p[i];
+    return v;
+}
+
+
+// shared libraries: found in the -L directories, then the system's
+static av_str readso(av_arena *a, char const *name, Strs *dirs)
+{
+    static char const *sys[] = {"/usr/lib64", "/usr/lib", "/lib64", "/lib",
+                                "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", 0};
+    av_str none = {0, 0};
+    for (int k = 0; k < dirs->n + 6; k++) {
+        char const *d = k < dirs->n ? dirs->v[k] : sys[k - dirs->n];
+        if (!d) break;
+        char *path = name[0] == '/' ? (char *)name : fmt("%s/%s", d, name);
+        FILE *t = fopen(path, "rb");
+        if (!t) continue;
+        fclose(t);
+        av_str b = av_readfile(a, path);
+        if (!b.data) continue;
+        if (b.len > 4 && !memcmp(b.data, "\x7f" "ELF", 4)) return b;
+        // a linker script: the first shared library it names
+        for (ptrdiff_t i = 0; i + 3 < b.len; i++) {
+            if (memcmp(b.data + i, ".so", 3)) continue;
+            ptrdiff_t s0 = i, e = i + 3;
+            while (s0 > 0 && !strchr(" \t\n(", b.data[s0 - 1])) s0--;
+            while (e < b.len && !strchr(" \t\n)", b.data[e])) e++;
+            char *p = xstrdup(b.data + s0, (size_t)(e - s0));
+            if (!strcmp(p, name)) continue;
+            char *base = strrchr(p, '/');
+            return readso(a, p[0] == '/' ? p : base ? base + 1 : p, dirs);
+        }
+        return none;
+    }
+    return none;
+}
+
+// a shared library's DT_SONAME
+static char *soname(av_str b)
+{
+    unsigned char const *p = (unsigned char const *)b.data;
+    #define RD(q, n) rdle(q, n)
+    if (b.len < 64) return 0;
+    uint64_t shoff = RD(p + 40, 8), shnum = RD(p + 60, 2);
+    if (shoff + 64*shnum > (uint64_t)b.len) return 0;
+    for (uint64_t i = 0; i < shnum; i++) {
+        unsigned char const *h = p + shoff + 64*i;
+        if (RD(h + 4, 4) != 6) continue;   // SHT_DYNAMIC
+        uint64_t off = RD(h + 24, 8), size = RD(h + 32, 8), link = RD(h + 40, 4);
+        if (link >= shnum || off + size > (uint64_t)b.len) return 0;
+        unsigned char const *sh = p + shoff + 64*link;
+        uint64_t soff = RD(sh + 24, 8), ssize = RD(sh + 32, 8);
+        for (uint64_t k = 0; k + 16 <= size; k += 16) {
+            if (RD(p + off + k, 8) == 14) {   // DT_SONAME
+                uint64_t at = RD(p + off + k + 8, 8);
+                if (at < ssize && soff + ssize <= (uint64_t)b.len) return xstrdup((char *)p + soff + at, strlen((char *)p + soff + at));
+            }
+        }
+    }
+    #undef RD
+    return 0;
+}
+
 static av_jit *jitimage;   // -run: its destructors run at exit
 static void jitfini(void) { av_jit_ctors(jitimage, 1); }
 
@@ -4966,13 +5041,29 @@ int main(int argc, char **argv)
         push(&needed, "libm.so.6");
         for (int i = 0; i < libs.n; i++) {
             char *l = libs.v[i];
-            if (!strcmp(l, "c") || !strcmp(l, "pthread") || !strcmp(l, "dl") || !strcmp(l, "rt")) continue;
-            if (strcmp(l, "m")) push(&needed, fmt("lib%s.so", l));
+            if (!strcmp(l, "c") || !strcmp(l, "pthread") || !strcmp(l, "dl") || !strcmp(l, "rt")
+                    || !strcmp(l, "m")) continue;
+            push(&needed, fmt("lib%s.so", l));
         }
-        av_str *ls = xalloc(sizeof(av_str) * (size_t)needed.n);
-        for (int i = 0; i < needed.n; i++) ls[i] = avs(needed.v[i]);
+        // read each library: the import check, and its real DT_NEEDED name
+        av_str *ls = xalloc(sizeof(av_str) * (size_t)needed.n), *lb = xalloc(sizeof(av_str) * (size_t)needed.n);
+        int all = 1;
+        for (int i = 0; i < needed.n; i++) {
+            lb[i] = readso(&aa, needed.v[i], &ldirs);
+            char *so = lb[i].data ? soname(lb[i]) : 0;
+            ls[i] = avs(so ? so : needed.v[i]);
+            all &= lb[i].data != 0;
+        }
+        static av_str also[2];
+        also[0] = readso(&aa, "ld-linux-x86-64.so.2", &ldirs);
+        also[1] = readso(&aa, "libgcc_s.so.1", &ldirs);
         lo.libs = ls;
         lo.nlibs = needed.n;
+        if (all && also[0].data && also[1].data) {
+            lo.libbytes = lb;
+            lo.alsobytes = also;
+            lo.nalso = 2;
+        }
     }
     av_str x = av_link(&aa, last, &lo);
     if (!x.data) return av_printerrors(last) ? 1 : 1;
