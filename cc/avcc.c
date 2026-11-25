@@ -874,6 +874,7 @@ typedef struct { int k; av_val p; cp_type *t; int64_t boff; int bw; } LV;
 static av_val lvload(LV lv, cp_node *where)
 {
     if (lv.k == LV_VAR) return lv.p;
+    if (lv.k == LV_MEM && isvoid(lv.t)) return AV_NONE;   // *(void *)p: nothing to read
     av_type t = sty(lv.t, where);
     if (lv.k == LV_MEM) {
         if (isrec(lv.t) || isarr(lv.t)) return lv.p;
@@ -1706,6 +1707,18 @@ static av_val call(cp_node *e)
 
 // ---------------------------------------------------------------- builtins
 
+// __builtin_popcount, ctz, clz, ffs, parity, with l or ll for 64 bits
+static int bitbuiltin(cp_str n)
+{
+    static char const *const f[] = {"popcount", "ctz", "clz", "ffs", "parity"};
+    char b[32];
+    for (int i = 0; i < 15; i++) {
+        snprintf(b, sizeof b, "__builtin_%s%s", f[i / 3], i % 3 == 0 ? "" : i % 3 == 1 ? "l" : "ll");
+        if ((size_t)n.len == strlen(b) && !memcmp(n.data, b, strlen(b))) return 1;
+    }
+    return 0;
+}
+
 static char const *libcbuiltins[] = {
     "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp",
     "strcpy", "strncpy", "strcat", "strncat", "strchr", "strrchr", "strstr", "strdup",
@@ -1940,14 +1953,7 @@ static av_val builtin(cp_node *e, int *done)
         if (bits == 16) x = av_ushr(F, x, I32(16));
         return av_cast(F, sty(e->ty, e), x);
     }
-    if (namedis(c, "__builtin_popcount") || namedis(c, "__builtin_popcountl")
-            || namedis(c, "__builtin_popcountll") || namedis(c, "__builtin_ctz")
-            || namedis(c, "__builtin_ctzl") || namedis(c, "__builtin_ctzll")
-            || namedis(c, "__builtin_clz") || namedis(c, "__builtin_clzl")
-            || namedis(c, "__builtin_clzll") || namedis(c, "__builtin_ffs")
-            || namedis(c, "__builtin_ffsl") || namedis(c, "__builtin_ffsll")
-            || namedis(c, "__builtin_parity") || namedis(c, "__builtin_parityl")
-            || namedis(c, "__builtin_parityll")) {
+    if (bitbuiltin(name)) {
         av_type t = name.data[name.len - 1] == 'l' ? AV_I64 : AV_I32;   // ...l, ...ll
         av_val x = av_ucast(F, t, rval(a0)), r;
         char k = name.data[10];
@@ -2601,6 +2607,10 @@ struct InitCtx {
     Rel *r;
     int nr, cr;
     int ok;
+    int inrange;     // a range's values are evaluated once, as gcc does:
+    int nseen;       // the first element's, kept for the others
+    cp_node *seen[32];
+    av_val seenv[32];
 };
 
 static int isstrlit(cp_node *v)
@@ -2717,7 +2727,10 @@ static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int br
                 if (!braced) return it;
                 if (d->kind != CP_E_DINDEX) { error(d, "bad designator"); return 0; }
                 int64_t lo = constof(d->a), hi = d->b ? constof(d->b) : lo;
+                int outer = c->inrange;
+                if (hi > lo && !outer) { c->inrange = 1; c->nseen = 0; }
                 for (int64_t k = lo; k <= hi; k++) designated(c, et, off + k*es, -1, 0, d->next, v);
+                c->inrange = outer;
                 idx = hi + 1;
                 it = it->next;
                 continue;
@@ -3066,7 +3079,7 @@ static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *n
     if (size < 0 && isarr(t)) size = ST(t->base)->size > 0 ? ST(t->base)->size : 1;
     if (size < 0) size = 0;
     if (!name) name = fmt(".Lc%d", nanon++);
-    InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1};
+    InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
     if (init) initval(&c, t, 0, -1, 0, init);
     if (c.nr) flags &= ~AV_RDONLY;
     av_data *d = av_global(M, avs(name), flags);
@@ -3122,13 +3135,18 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
         if (n > 0) av_copy(F, p, rval(s), av_opaque(M, n, 1));
         return;
     }
+    av_val x = AV_NONE;
+    for (int i = 0; c->inrange && i < c->nseen && !x.id; i++) if (c->seen[i] == v) x = c->seenv[i];
+    if (!x.id) {
+        x = rval(v);
+        if (c->inrange && c->nseen < 32) { c->seen[c->nseen] = v; c->seenv[c->nseen++] = x; }
+    }
     if (isrec(t)) {
-        av_val x = rval(v);
         if (isboxed(t)) x = cvt(x, v->ty, t, v);
         av_copy(F, p, x, rect(t, v));
         return;
     }
-    av_val x = cvt(rval(v), v->ty, t, v);
+    x = cvt(x, v->ty, t, v);
     if (bw > 0) {
         LV lv = {LV_BIT, c->base, t, boff, bw};
         lvstore(lv, x, v);
@@ -3140,7 +3158,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
 static void initlocal(av_val base, cp_type *t, cp_node *init)
 {
     t = ST(t);
-    InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1};
+    InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
     if (init->kind == CP_E_INITLIST || (isagg(t) && !fits(init, t))
             || (isarr(t) && isstrlit(init))) {
         zerofill(base, t->size);
@@ -4072,10 +4090,16 @@ static void funcdef(cp_node *d)
     loc(d);
     // parameters
     cp_type *syn = functype(decl->type);
-    int kr = ft->flags & CP_TF_KR;
+    // an old-style definition with no prototype in scope takes its
+    // arguments promoted (with one, gcc follows the prototype)
+    int kr = 0;
     cp_node *ps[1024];
     int np = 0;
     for (cp_node *p = syn ? syn->params : 0; p && np < 1024; p = p->next) {
+        if (p->kind == CP_E_IDENT) {
+            cp_type *st = ST(decl->sym ? decl->sym->ty : 0);
+            kr = (ft->flags & CP_TF_NOPROTO) && (!st || st->kind != CP_T_FUNC || (st->flags & CP_TF_NOPROTO));
+        }
         if (p->kind == CP_D_DECL) {
             for (cp_node *m = p->list; m; m = m->next) {
                 if (m->kind == CP_D_DECLARATOR && !isvoid(m->ty)) ps[np++] = m;

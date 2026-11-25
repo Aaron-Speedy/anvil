@@ -42,3 +42,23 @@ int main(void) { static struct stat s; return sizeof s.st_birthtim; }
 ```
 
 Workaround: avcc walks the unit and reports every untyped member access.
+
+## A conditional with a void operand is not void
+
+`c ? x : (void)0` should have type `void` (C11 6.5.15p5). cparse gives it
+the other operand's type (`long` below), so a `_Generic` on a type built
+from it selects the wrong association, or none (`e->ref` stays null).
+`_Generic((__typeof(fp ? 0L : (void)0) *)0, void *: 7, long *: 3)` is 7
+with gcc and 3 with cparse. From tcc's tests2/33_ternary_op.c:
+
+```c
+int main(void)
+{
+    int fp = 1;
+    _Generic((__typeof(fp ? 0L : (void)0) *){0}, void *: (void)0);
+    return 0;
+}
+```
+
+gcc accepts it; avcc reports "unsupported expression (GENERIC)". No
+workaround: avcc relies on cparse's selection.

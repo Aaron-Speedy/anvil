@@ -84,12 +84,16 @@ I/O, and the JIT (mmap, dlsym).
   names fields and types pointers), and `.eh_frame` for unwinding.
 
 Optimization levels (`av_optlevel`): 0 compiles fastest and gives about
-`gcc -O0` code; 1 adds SSA-based constant propagation (sparse
-conditional), copy propagation, value numbering, loop-invariant code
-motion, dead code removal, algebraic simplification, branch and block
-cleanup, folding of copies and address arithmetic into instructions, and
-register hints; 2 also inlines small functions. Code at level 2 is
-roughly 1.5 to 3 times slower than `gcc -O2`; see `cc/CORPUS.md`.
+`gcc -O0` code. 1 works on SSA form: sparse conditional constant
+propagation, copy propagation, known bits (casts and masks that change
+nothing), if-conversion to conditional moves, value numbering, range
+checks as one compare, loop-invariant code motion, address arithmetic
+folded into loads and stores, dead code removal; then block cleanup,
+jump tables for dense switches, frameless leaf functions, and linear scan
+register allocation over live ranges with holes, spilling the values
+least used in loops. Functions are optimized callees first, inlining tiny
+ones and `AV_INLINE` ones; 2 inlines more. See `cc/CORPUS.md` for speed
+against gcc and clang at each level.
 
 ## Tests
 
@@ -129,7 +133,7 @@ is covered broadly: nested functions with trampolines, `__int128`,
 sense on Linux. `cc/CORPUS.md` has the coverage table.
 
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
-    cc/corpus/run.sh [-O n] zlib lua ...   real projects; see cc/CORPUS.md
+    cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/tests/fnbisect.sh ./avcc prog.c     which function is miscompiled
     cc/tests/creduce.py ./avcc prog.c out.c   shrink a miscompiled program
 
@@ -138,4 +142,11 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
 - One target: x86-64 Linux, System V ABI, ELF.
 - No AVX code generation, so x86 SIMD intrinsics (`__builtin_ia32_*`)
   are not compiled; GNU vector code is, lane by lane.
-- Static executables cannot use glibc (it needs IFUNC relocations).
+- Static executables cannot use glibc (it needs IFUNC relocations); musl
+  built by avcc links statically (`avcc -static -nostdlib crt1.o ...
+  libc.a`).
+- No shared library output (`-shared`).
+- Inline assembly takes integer and memory operands, not x87 or SSE
+  register operands; MSVC `__asm` blocks are not compiled.
+- In optimized code, variables kept in registers have no debug locations
+  (gdb shows breakpoints, lines and backtraces, not their values).
