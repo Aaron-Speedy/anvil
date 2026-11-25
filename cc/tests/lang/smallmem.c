@@ -44,5 +44,10 @@ int main(int argc, char **argv)
     for (int i = 0; i < 50; i++) t += next(&p) * (unsigned)i;
     printf("%u %d\n", t, (int)(p - buf));
     printf("%g\n", (double)bits2f(0x40490fdbu));
+    unsigned hi[5];   // a byte with its high bit set: every byte of every word
+    memset(hi, 0xF0, sizeof hi);
+    unsigned char hb[13];
+    memset(hb, c + 0xfe, sizeof hb);
+    printf("%x %x %x %x\n", hi[0], hi[4], hb[0], hb[12]);
     return 0;
 }

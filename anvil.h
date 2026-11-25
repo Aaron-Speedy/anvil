@@ -5699,6 +5699,14 @@ static void av_gencast_(av_cg *g, av_ins *in)
     }
     if (av_isint_(from) && av_isint_(to)) {
         i32 r = av_dreg_(g, in->dst, 0, RAX);
+        i32 fs = (i32)av_ti_(g->m, from)->size;
+        if (fs < 4 && av_ti_(g->m, to)->size > fs) {   // widening 8 or 16 bits, as the cast says
+            av_src sx = av_isrc_(g, in->a, r, 0);
+            av_movx_(a, !uns, fs, av_is64_(to) && !uns, r, sx.x);
+            av_canonr_(g, r, to);
+            av_sti_(g, in->dst, r);
+            return;
+        }
         if (av_is64_(to)) {   // straight from where the value is
             av_src sx = av_isrc_(g, in->a, r, 0);
             if (uns) {
@@ -5722,7 +5730,11 @@ static void av_gencast_(av_cg *g, av_ins *in)
         i32 xr = av_dreg_(g, in->dst, 0, XMM15);
         av_ldi_(g, RAX, in->a);
         av_sse_(a, 0, 0, 0x0f57, xr, av_R_(xr));   // break the dependency
-        if (!av_is64_(from)) {
+        i32 fs = (i32)av_ti_(g->m, from)->size;
+        if (fs < 4) {
+            av_movx_(a, !uns, fs, 1, RAX, av_R_(RAX));   // from its own width, as the cast says
+            av_sse_(a, pfx, 1, 0x0f2a, xr, av_R_(RAX));
+        } else if (!av_is64_(from)) {
             if (uns) av_mov_rr_(a, 4, RAX, RAX);
             else av_movsxd_(a, RAX, av_R_(RAX));
             av_sse_(a, pfx, 1, 0x0f2a, xr, av_R_(RAX));
@@ -8524,12 +8536,17 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
         }
         if (av_isint_(at) && av_isint_(t)) {
             i64 v = x;
-            if (!av_is64_(at)) v = uns ? (i64)(u32)x : (i64)(i32)x;
+            i64 as = f->m->types[at].size;
+            if (as == 1) v = uns ? (i64)(u8)x : (i64)(i8)x;   // from the source's width, as the cast says
+            else if (as == 2) v = uns ? (i64)(u16)x : (i64)(i16)x;
+            else if (!av_is64_(at)) v = uns ? (i64)(u32)x : (i64)(i32)x;
             *out = av_canon_(t, v);
             return 1;
         }
         if (av_isint_(at) && av_isflt_(t)) {
-            i64 v = av_is64_(at) ? x : uns ? (i64)(u32)x : (i64)(i32)x;
+            i64 as = f->m->types[at].size;
+            i64 v = av_is64_(at) ? x : as == 1 ? (uns ? (i64)(u8)x : (i64)(i8)x)
+                  : as == 2 ? (uns ? (i64)(u16)x : (i64)(i16)x) : uns ? (i64)(u32)x : (i64)(i32)x;
             if (t == AV_F64) {
                 double d = uns && av_is64_(at) ? (double)(u64)v : (double)v;
                 av_cpy_(out, &d, 8);
