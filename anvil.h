@@ -5571,11 +5571,19 @@ static void av_gencast_(av_cg *g, av_ins *in)
     }
     if (av_isint_(from) && av_isint_(to)) {
         i32 r = av_dreg_(g, in->dst, 0, RAX);
-        av_ldi_(g, r, in->a);
-        if (av_is64_(to)) {
-            if (uns) av_mov_rr_(a, 4, r, r);   // zero-extend
-            else av_movsxd_(a, r, av_R_(r));
+        if (av_is64_(to)) {   // straight from where the value is
+            av_src sx = av_isrc_(g, in->a, r, 0);
+            if (uns) {
+                if (sx.x.isreg) {
+                    av_mov_rr_(a, 4, r, sx.x.reg);   // zero-extends
+                } else {
+                    av_load_(a, 4, r, sx.x);
+                }
+            } else {
+                av_movsxd_(a, r, sx.x);
+            }
         } else {
+            av_ldi_(g, r, in->a);
             av_canonr_(g, r, to);
         }
         av_sti_(g, in->dst, r);
@@ -9361,7 +9369,8 @@ static void av_ognn_(av_opt *o)
                 head[bk] = ++ne;
                 continue;
             }
-            if (in->op != O_BIN && in->op != O_UN && in->op != O_CMP && in->op != O_CAST) continue;
+            if (in->op != O_BIN && in->op != O_UN && in->op != O_CMP && in->op != O_CAST
+                    && !(in->op == O_COPY && f->vals[in->a].kind == V_REG)) continue;
             if (f->vals[in->dst].kind != V_REG) continue;
             if (av_omulti_(o, in->dst) || av_omulti_(o, in->a)
                     || ((in->op == O_BIN || in->op == O_CMP) && av_omulti_(o, in->b))) continue;
@@ -9716,14 +9725,23 @@ static void av_opromem_(av_opt *o)
             av_type t = kty[c];
             // the first value, at the end of the preheader
             av_ob *pb = &o->b[pre];
-            i32 li = av_onew_(o, O_LOAD);
-            i32 v0 = av_newval_(f, t, V_REG);
-            f->ins[li].type = t;
-            f->ins[li].dst = v0;
-            f->ins[li].a = key[c];
-            f->ins[li].imm = kimm[c];
-            f->ins[li].alias = (u8)c;
-            av_oinsert_(o, pb, pb->n - 1, li);
+            i32 v0 = 0;
+            for (i32 j = pb->n - 2; j >= 0; j--) {   // just stored there: that value
+                av_ins *x = &f->ins[pb->ins[j]];
+                if (x->op == O_STORE && x->a == key[c] && x->imm == kimm[c] && !x->idx && x->type == t
+                        && !x->sub && !av_omulti_(o, x->b)) { v0 = x->b; break; }
+                if (av_writesmem_(x)) break;
+            }
+            if (!v0) {
+                i32 li = av_onew_(o, O_LOAD);
+                v0 = av_newval_(f, t, V_REG);
+                f->ins[li].type = t;
+                f->ins[li].dst = v0;
+                f->ins[li].a = key[c];
+                f->ins[li].imm = kimm[c];
+                f->ins[li].alias = (u8)c;
+                av_oinsert_(o, pb, pb->n - 1, li);
+            }
             // a phi where several ways meet in the loop
             for (i32 k = 0; k < nb0; k++) {
                 phiat[k] = 0;
