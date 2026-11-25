@@ -28,3 +28,17 @@ unset for them). Example: `(unsigned __int128)1 << 100`.
 
 Workaround: avcc folds 128-bit expressions itself (`i128eval`) and never
 uses cparse's `cval` for them.
+
+## Unknown struct members are not diagnosed
+
+A member access naming no member of the struct is left untyped without
+an error. Inside `sizeof`, which is folded, nothing ever notices, so
+autoconf's `AC_CHECK_MEMBERS` (which uses `sizeof ac_aggr.member`)
+finds members that do not exist.
+
+```c
+#include <sys/stat.h>
+int main(void) { static struct stat s; return sizeof s.st_birthtim; }
+```
+
+Workaround: avcc walks the unit and reports every untyped member access.

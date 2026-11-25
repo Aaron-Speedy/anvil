@@ -4696,8 +4696,20 @@ static int32_t needwalk(void *ctx, cp_node *n, cp_node *parent)
     return 1;
 }
 
+// cparse leaves a member access it cannot resolve untyped, also inside
+// sizeof, which is never compiled: configure tests rely on the error
+static int32_t checkwalk(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)ctx;
+    (void)parent;
+    if (n->kind == CP_E_MEMBER && !n->ty) error(n, "no member '%.*s'", (int)n->text.len, n->text.data);
+    return 1;
+}
+
 static int compileunit(void)
 {
+    cp_walkunit(U, checkwalk, 0);
+    if (nerrors) return 0;
     mapclear(&gnames);
     mapclear(&needed);
     nwork = 0;
@@ -5067,6 +5079,10 @@ int main(int argc, char **argv)
         int all = 1;
         for (int i = 0; i < needed.n; i++) {
             lb[i] = readso(&aa, needed.v[i], &ldirs);
+            if (!lb[i].data && i >= 2) {   // a -l library that is nowhere
+                fprintf(stderr, "avcc: cannot find -l%.*s\n", (int)strlen(needed.v[i]) - 6, needed.v[i] + 3);
+                return 1;
+            }
             char *so = lb[i].data ? soname(lb[i]) : 0;
             ls[i] = avs(so ? so : needed.v[i]);
             all &= lb[i].data != 0;
