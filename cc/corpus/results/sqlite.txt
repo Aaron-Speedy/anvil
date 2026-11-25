@@ -10,3 +10,5 @@ build_gcc1=ok
 ctime_gcc1=38278
 build_gcc2=ok
 ctime_gcc2=85939
+build_clang1=ok
+ctime_clang1=36962
