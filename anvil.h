@@ -4056,9 +4056,12 @@ typedef struct {
     av_dvar *vars;  i32 nvars, cvars;
     iz       cfi_push, cfi_mov, cfi_saves, cfi_ret;
     b32      leaf;      // no frame: the CFA stays rsp + 8
+    b32      fpo;       // no frame pointer: the CFA is rsp-based throughout
+    i32      cfabase;   // fpo: the CFA's offset from rsp in the body
     i32      ncs;
-    u8       csreg[5];
-    i32      csoff[5];
+    u8       csreg[6];
+    i32      csoff[6];
+    iz      *cfapc; i32 *cfaoff; i32 ncfa, ccfa;   // fpo: where rsp moves, and the CFA offset after
 } av_dfn;
 
 typedef struct {
@@ -4119,6 +4122,8 @@ typedef struct {
     av_dfn    *dfn;
     i32       *foldld;   // instruction -> 1 + the load folded into it as a memory operand
     u8        *folded;   // loads folded into the next instruction
+    b32        fpo;      // no frame pointer: rbp is a register, the frame rsp-based
+    i32        spdelta;  // fpo: how far rsp is below its place (arguments being pushed)
 } av_cg;
 
 // R11 is also the code generator's scratch, but only in calls, atomics
@@ -4130,7 +4135,7 @@ static const u8 av_intregs_[AV_NINTREGS] = {RSI, RDI, R8, R9, R10, R11, RBX, R12
 
 static b32 av_calleesaved_(i32 r)
 {
-    return r == RBX || (r >= R12 && r <= R15);
+    return r == RBX || r == RBP || (r >= R12 && r <= R15);
 }
 
 static void av_cgerr_(av_cg *g, i32 ins, char const *fmt, ...)
@@ -4628,6 +4633,7 @@ static void av_regalloc_(av_cg *g)
             for (i32 r = XMM0; r < XMM0 + AV_NFLTREGS && !cross; r++) ok[r] = 1;
         } else {
             for (i32 j = cross ? AV_NCALLER : 0; j < AV_NINTREGS; j++) ok[av_intregs_[j]] = 1;
+            if (g->fpo) ok[RBP] = 1;
         }
         if (!flt) {   // R11: not at entry, nor where a call or atomic uses it
             b32 bad = p <= 1;
@@ -4653,7 +4659,7 @@ static void av_regalloc_(av_cg *g)
             if (want[h] >= 0 && ok[want[h]] && !busy[want[h]]) pick = want[h];
         }
         for (i32 r = 0; r < 32 && pick < 0; r++) {
-            i32 rr = flt ? r : (r < AV_NINTREGS ? av_intregs_[r] : -1);   // in preference order
+            i32 rr = flt ? r : (r < AV_NINTREGS ? av_intregs_[r] : r == AV_NINTREGS ? RBP : -1);   // in preference order
             if (rr >= 0 && ok[rr] && !busy[rr]) pick = rr;
         }
         if (pick < 0) {
@@ -4800,15 +4806,42 @@ static void av_paramabi_(av_cg *g)
 
 // Code emission helpers
 
+// A place in the frame, given as an offset from where rbp points (the
+// saved rbp; with no frame pointer, from rsp plus the frame's size)
+static av_rm av_fb_(av_cg *g, i64 off)
+{
+    if (!g->fpo) return av_M_(RBP, (i32)off);
+    return av_M_(RSP, (i32)(off + g->frame + g->spdelta));
+}
+
+// fpo: rsp moved by delta here; the unwinder's CFA moves with it
+static void av_cfamove_(av_cg *g, i32 delta)
+{
+    g->spdelta += delta;
+    if (!g->fpo || !g->dfn) return;
+    av_dfn *df = g->dfn;
+    if (df->ncfa == df->ccfa) {
+        i32 nc = df->ccfa ? 2*df->ccfa : 8;
+        iz *pc = NEW(g->m, nc, iz);
+        i32 *off = NEW(g->m, nc, i32);
+        for (i32 k = 0; k < df->ncfa; k++) { pc[k] = df->cfapc[k]; off[k] = df->cfaoff[k]; }
+        df->cfapc = pc;
+        df->cfaoff = off;
+        df->ccfa = nc;
+    }
+    df->cfapc[df->ncfa] = g->a.b->len - df->start;
+    df->cfaoff[df->ncfa++] = g->frame + 16 + g->spdelta;
+}
+
 static av_rm av_slotrm_(av_cg *g, i32 v, i64 extra)
 {
     av_value *x = &g->f->vals[v];
-    return av_M_(RBP, (i32)(g->f->slots[x->ref].off + x->imm + extra));
+    return av_fb_(g, g->f->slots[x->ref].off + x->imm + extra);
 }
 
 static av_rm av_spillrm_(av_cg *g, i32 v)
 {
-    return av_M_(RBP, g->spill[v]);
+    return av_fb_(g, g->spill[v]);
 }
 
 static b32 av_hasloc_(av_cg *g, i32 v)
@@ -5103,7 +5136,7 @@ static void av_x87ld_(av_cg *g, i32 v)
 {
     av_value *x = &g->f->vals[v];
     if (x->kind == V_FLT) {
-        av_rm t = av_M_(RBP, g->x87tmp);
+        av_rm t = av_fb_(g, g->x87tmp);
         av_movi_(&g->a, 8, RAX, x->imm);
         av_store_(&g->a, 8, t, RAX);
         av_movmi_(&g->a, 2, av_rmoff_(t, 8), x->ref);
@@ -5250,7 +5283,7 @@ static void av_fbranch_(av_cg *g, i32 op, b32 flt, i32 tb, i32 fb)
 static void av_genx87_(av_cg *g, av_ins *in)
 {
     av_asm *a = &g->a;
-    av_rm tmp = av_M_(RBP, g->x87tmp);
+    av_rm tmp = av_fb_(g, g->x87tmp);
     switch (in->op) {
     case O_COPY:
         av_x87ld_(g, in->a);
@@ -5933,7 +5966,10 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
         av_cgerr_(g, at, "call arguments too large");
         return;
     }
-    if (total) av_alui_(a, 5, 8, av_R_(RSP), total);
+    if (total) {
+        av_alui_(a, 5, 8, av_R_(RSP), total);
+        av_cfamove_(g, (i32)total);
+    }
     for (i32 i = 0; i < np; i++) {
         av_piece *p = &pc[i];
         if (p->reg >= 0) continue;
@@ -6036,8 +6072,13 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
             && nx && nx->op == O_RET && nx->a == in->dst && in->type == f->ret && !f->hasasm
             && !f->hasframe) {
         av_dfn *df = g->dfn;
-        for (i32 k = df->ncs - 1; k >= 0; k--) av_load_(a, 8, df->csreg[k], av_M_(RBP, df->csoff[k]));
-        av_e1_(a, 0xc9);   // leave
+        for (i32 k = df->ncs - 1; k >= 0; k--) av_load_(a, 8, df->csreg[k], av_fb_(g, df->csoff[k]));
+        if (g->fpo) {
+            av_alui_(a, 0, 8, av_R_(RSP), g->frame + 8);
+            av_cfamove_(g, -(g->frame + 8));
+        } else {
+            av_e1_(a, 0xc9);   // leave
+        }
         if (direct) {
             av_e1_(a, 0xe9);
             av_addrel_(m, a->sec, a->b->len, R_X86_64_PLT32, g->out->symmap[cv->ref], cv->imm - 4);
@@ -6045,6 +6086,7 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
         } else {
             av_enc_(a, 0, 0, 0, 0xff, 4, av_R_(R11), 0);   // jmp r11
         }
+        if (g->fpo) av_cfamove_(g, g->frame + 8);   // the frame again, for what follows
         return;
     }
     if (direct) {
@@ -6054,7 +6096,10 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
     } else {
         av_enc_(a, 0, 0, 0, 0xff, 2, av_R_(R11), 0);
     }
-    if (total) av_alui_(a, 0, 8, av_R_(RSP), total);
+    if (total) {
+        av_alui_(a, 0, 8, av_R_(RSP), total);
+        av_cfamove_(g, -(i32)total);
+    }
     if (in->type == AV_F80) {   // returned in st(0)
         av_x87st_(g, in->dst);
         return;
@@ -6106,7 +6151,7 @@ static void av_genret_(av_cg *g, av_ins *in)
         } else if (av_isagg_(t)) {
             av_abi ab = av_classify_(m, t);
             if (ab.mem) {
-                av_load_(a, 8, RDX, av_M_(RBP, g->sretoff));
+                av_load_(a, 8, RDX, av_fb_(g, g->sretoff));
                 av_memcpy_(g, av_M_(RDX, 0), av_addr_(g, in->a, RCX, 0), av_ti_(m, t)->size);
                 av_mov_rr_(a, 8, RAX, RDX);
             } else {
@@ -7033,7 +7078,7 @@ static void av_genparams_(av_cg *g)
         for (i32 k = 0; k < 6; k++) av_store_(a, 8, av_M_(RBP, g->rsa + 8*k), av_gpargs_[k]);
         for (i32 k = 0; k < 8; k++) av_stf_(a, 1, av_M_(RBP, g->rsa + 48 + 16*k), XMM0 + k);
     }
-    if (g->retmem) av_store_(a, 8, av_M_(RBP, g->sretoff), RDI);
+    if (g->retmem) av_store_(a, 8, av_fb_(g, g->sretoff), RDI);
     struct { i32 dst, src; } mv[14];
     i32 nmv = 0;
     for (i32 p = 0; p < f->nparams; p++) {
@@ -7091,7 +7136,7 @@ static void av_genparams_(av_cg *g)
         av_pabi *pa = &g->pabi[p];
         av_type t = f->vals[v].type;
         if (av_isagg_(t) || !pa->mem || !av_hasloc_(g, v)) continue;
-        av_rm s = av_M_(RBP, (i32)(16 + pa->stk));
+        av_rm s = av_fb_(g, 16 + pa->stk);
         if (t == AV_F80) {
             av_x87op_(g, 0xdb, 5, s);
             av_x87st_(g, v);
@@ -10942,6 +10987,12 @@ static void av_genfn_(av_out *out, av_fn *f)
         av_orotate_(m, f);
     }
     if (f->optimized && !(av_optbits_ & 8192)) av_foldloads_(g);
+    // no frame pointer where nothing needs one: rbp is then a register
+    g->fpo = m->opt >= 2 && !out->debug && !f->variadic && !f->hasframe && !f->hasasm && !(av_optbits_ & 16384);
+    for (i32 i = 0; i < f->nins && g->fpo; i++) {
+        u8 op = f->ins[i].op;
+        g->fpo = op != O_ALLOCA && op != O_SPSAVE && op != O_SPRESTORE && op != O_VASTART && op != O_ASM;
+    }
     if (!av_blocks_(g)) return;
     av_liveness_(g);
     av_paramabi_(g);
@@ -10985,17 +11036,26 @@ static void av_genfn_(av_out *out, av_fn *f)
         }
         if (in->type == AV_F80) df->leaf = 0;
     }
-    if (!df->leaf) {
-        av_push_(a, RBP);
-        df->cfi_push = a->b->len - start;
-        av_mov_rr_(a, 8, RBP, RSP);
-        df->cfi_mov = a->b->len - start;
+    if (df->leaf) g->fpo = 0;
+    df->fpo = g->fpo;
+    if (g->fpo) {   // rsp as it would be after push rbp; mov rbp, rsp; sub rsp, frame
+        av_xop_(a, 8, 0x81, 0x81, 5, av_R_(RSP), 4);
+        av_e4_(a, g->frame + 8);
+        df->cfi_push = df->cfi_mov = a->b->len - start;
+        df->cfabase = g->frame + 16;
+    } else {
+        if (!df->leaf) {
+            av_push_(a, RBP);
+            df->cfi_push = a->b->len - start;
+            av_mov_rr_(a, 8, RBP, RSP);
+            df->cfi_mov = a->b->len - start;
+        }
+        if (g->frame) {
+            av_xop_(a, 8, 0x81, 0x81, 5, av_R_(RSP), 4);   // sub rsp, frame
+            av_e4_(a, g->frame);
+        }
     }
-    if (g->frame) {
-        av_xop_(a, 8, 0x81, 0x81, 5, av_R_(RSP), 4);   // sub rsp, frame
-        av_e4_(a, g->frame);
-    }
-    for (i32 k = 0; k < df->ncs; k++) av_store_(a, 8, av_M_(RBP, df->csoff[k]), df->csreg[k]);
+    for (i32 k = 0; k < df->ncs; k++) av_store_(a, 8, av_fb_(g, df->csoff[k]), df->csreg[k]);
     df->cfi_saves = a->b->len - start;
     av_genparams_(g);
     if (out->debug) {
@@ -11029,8 +11089,9 @@ static void av_genfn_(av_out *out, av_fn *f)
         }
     }
     boff[g->nblk] = a->b->len;
-    for (i32 k = df->ncs - 1; k >= 0; k--) av_load_(a, 8, df->csreg[k], av_M_(RBP, df->csoff[k]));
-    if (!df->leaf) av_e1_(a, 0xc9);   // leave
+    for (i32 k = df->ncs - 1; k >= 0; k--) av_load_(a, 8, df->csreg[k], av_fb_(g, df->csoff[k]));
+    if (g->fpo) av_alui_(a, 0, 8, av_R_(RSP), g->frame + 8);
+    else if (!df->leaf) av_e1_(a, 0xc9);   // leave
     df->cfi_ret = a->b->len - start;
     av_e1_(a, 0xc3);   // ret
     for (i32 i = 0; i < g->nfix; i++) {
@@ -11118,6 +11179,24 @@ static void av_ehframe_(av_out *out)
         av_putle_(m, b, (u64)(df->end - df->start), 4);
         av_putuleb_(m, b, 0);
         if (df->leaf) goto pad;   // the CIE's rule holds throughout
+        if (df->fpo) {   // rsp-based: the CFA moves with rsp
+            av_cfaadv_(m, b, df->cfi_push);
+            av_put1_(m, b, 0x0e); av_putuleb_(m, b, (u64)df->cfabase);
+            av_cfaadv_(m, b, df->cfi_saves - df->cfi_push);
+            for (i32 k = 0; k < df->ncs; k++) {
+                av_put1_(m, b, 0x80 | av_dwreg_[df->csreg[k]]);
+                av_putuleb_(m, b, (u64)((16 - df->csoff[k]) / 8));
+            }
+            iz at2 = df->cfi_saves;
+            for (i32 k = 0; k < df->ncfa; k++) {
+                av_cfaadv_(m, b, df->cfapc[k] - at2);
+                at2 = df->cfapc[k];
+                av_put1_(m, b, 0x0e); av_putuleb_(m, b, (u64)df->cfaoff[k]);
+            }
+            av_cfaadv_(m, b, df->cfi_ret - at2);
+            av_put1_(m, b, 0x0e); av_putuleb_(m, b, 8);
+            goto pad;
+        }
         av_cfaadv_(m, b, df->cfi_push);
         av_put1_(m, b, 0x0e); av_putuleb_(m, b, 16);
         av_put1_(m, b, 0x86); av_putuleb_(m, b, 2);
