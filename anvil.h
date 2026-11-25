@@ -4123,6 +4123,9 @@ typedef struct {
     i32       *foldld;   // instruction -> 1 + the load folded into it as a memory operand
     u8        *folded;   // loads folded into the next instruction
     b32        fpo;      // no frame pointer: rbp is a register, the frame rsp-based
+    u8        *xsave;    // value in a caller-saved register across calls: saved around them
+    i32       *xslot;    // its save slot
+    i32       *xcs, *xcv;   // calls: xcv[xcs[k] .. xcs[k+1]) are the values saved around call k
     i32        spdelta;  // fpo: how far rsp is below its place (arguments being pushed)
 } av_cg;
 
@@ -4132,6 +4135,8 @@ typedef struct {
 static const u8 av_intregs_[AV_NINTREGS] = {RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15};
 #define AV_NCALLER 6
 #define AV_NFLTREGS 14
+
+static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
 static b32 av_calleesaved_(i32 r)
 {
@@ -4618,21 +4623,31 @@ static void av_regalloc_(av_cg *g)
         na = k;
         for (i32 j = 0; j < nt; j++) act[na++] = tmp[j];
         b32 flt = av_isflt_(f->vals[v].type), cross = 0;
-        for (i32 x = ro[d]; x < ro[d + 1] && !cross && g->ncalls; x++) {
+        i64 xcost = 0;   // saving it around the calls it crosses (weighted like wt)
+        i64 dlen = 0;
+        for (i32 x = ro[d]; x < ro[d + 1] && g->ncalls; x++) {
+            dlen += re[x] - rs[x];
             i32 lo = 0, hi = g->ncalls;   // first call after the range's start
             while (lo < hi) {
                 i32 mid = (lo + hi) / 2;
                 if (g->calls[mid] <= rs[x]) lo = mid + 1;
                 else hi = mid;
             }
-            cross = lo < g->ncalls && g->calls[lo] < re[x];
+            for (; lo < g->ncalls && g->calls[lo] < re[x]; lo++) {
+                cross = 1;
+                i32 ci = g->calls[lo] / 2 - 1;
+                xcost += (i64)2 << 3*(depth[ci] < 6 ? depth[ci] : 6);
+            }
         }
+        xcost = xcost * 256 / (dlen + 16);
+        b32 xok = cross && xcost < wt[d] && (!flt || f->vals[v].type == AV_F32 || f->vals[v].type == AV_F64)
+                  && !(av_optbits_ & 32768);
         // the registers it may have, and which are taken where it lives
         u8 ok[32] = {0}, busy[32] = {0};
         if (flt) {
-            for (i32 r = XMM0; r < XMM0 + AV_NFLTREGS && !cross; r++) ok[r] = 1;
+            for (i32 r = XMM0; r < XMM0 + AV_NFLTREGS && (!cross || xok); r++) ok[r] = 1;
         } else {
-            for (i32 j = cross ? AV_NCALLER : 0; j < AV_NINTREGS; j++) ok[av_intregs_[j]] = 1;
+            for (i32 j = cross && !xok ? AV_NCALLER : 0; j < AV_NINTREGS; j++) ok[av_intregs_[j]] = 1;
             if (g->fpo) ok[RBP] = 1;
         }
         if (!flt) {   // R11: not at entry, nor where a call or atomic uses it
@@ -4659,7 +4674,9 @@ static void av_regalloc_(av_cg *g)
             if (want[h] >= 0 && ok[want[h]] && !busy[want[h]]) pick = want[h];
         }
         for (i32 r = 0; r < 32 && pick < 0; r++) {
-            i32 rr = flt ? r : (r < AV_NINTREGS ? av_intregs_[r] : r == AV_NINTREGS ? RBP : -1);   // in preference order
+            // in preference order; across calls the callee-saved ones first
+            i32 j = cross && r < AV_NINTREGS - AV_NCALLER ? r + AV_NCALLER : cross && r < AV_NINTREGS ? r - (AV_NINTREGS - AV_NCALLER) : r;
+            i32 rr = flt ? r : (j < AV_NINTREGS ? av_intregs_[j] : j == AV_NINTREGS ? RBP : -1);
             if (rr >= 0 && ok[rr] && !busy[rr]) pick = rr;
         }
         if (pick < 0) {
@@ -4705,6 +4722,39 @@ static void av_regalloc_(av_cg *g)
         if (av_calleesaved_(pick)) g->usedcs |= 1u << pick;
     }
     #undef COVERS
+    // values left in caller-saved registers across calls: which calls
+    if (g->ncalls) {
+        i32 *cnt = NEW(m, g->ncalls + 1, i32);
+        for (i32 pass = 0; pass < 2; pass++) {
+            for (i32 d = 0; d < n; d++) {
+                i32 v = g->rv[d], r = g->reg[v];
+                if (r < 0 || (r < XMM0 && av_calleesaved_(r))) continue;
+                for (i32 x = ro[d]; x < ro[d + 1]; x++) {
+                    i32 lo = 0, hi = g->ncalls;
+                    while (lo < hi) {
+                        i32 mid = (lo + hi) / 2;
+                        if (g->calls[mid] <= rs[x]) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    for (; lo < g->ncalls && g->calls[lo] < re[x]; lo++) {
+                        if (!pass) { cnt[lo]++; continue; }
+                        g->xcv[g->xcs[lo] + cnt[lo]++] = v;
+                        if (!g->xsave) {
+                            g->xsave = NEW(m, f->nvals, u8);
+                            g->xslot = NEW(m, f->nvals, i32);
+                        }
+                        g->xsave[v] = 1;
+                    }
+                }
+            }
+            if (!pass) {
+                g->xcs = NEW(m, g->ncalls + 1, i32);
+                for (i32 k = 0; k < g->ncalls; k++) g->xcs[k + 1] = g->xcs[k] + cnt[k];
+                g->xcv = NEW(m, g->xcs[g->ncalls] + 1, i32);
+                for (i32 k = 0; k < g->ncalls; k++) cnt[k] = 0;
+            }
+        }
+    }
 }
 
 // Lay out the frame below rbp: saved registers, the register save area
@@ -4733,6 +4783,10 @@ static void av_frame_(av_cg *g)
     b32 x87 = 0;
     for (i32 v = 0; v < f->nvals; v++) {
         if (f->vals[v].type == AV_F80) x87 = 1;
+        if (g->xsave && g->xsave[v]) {
+            off += 8;
+            g->xslot[v] = (i32)-off;
+        }
         if (g->spill[v]) {
             if (f->vals[v].type == AV_F80) off = (off + 16 + 15) & -16;
             else off += 8;
@@ -5921,7 +5975,40 @@ typedef struct {
     b32 wide;     // 16 bytes in one xmm
 } av_piece;
 
+static void av_gencall0_(av_cg *g, av_ins *in, i32 at);
+
+// a call, with the values in caller-saved registers that live across it
+// saved before and loaded again after
 static void av_gencall_(av_cg *g, av_ins *in, i32 at)
+{
+    i32 k = -1;
+    if (g->xcs) {
+        i32 lo = 0, hi = g->ncalls, pos = 2*at + 2;
+        while (lo < hi) {
+            i32 mid = (lo + hi) / 2;
+            if (g->calls[mid] < pos) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < g->ncalls && g->calls[lo] == pos) k = lo;
+    }
+    if (k >= 0) {
+        for (i32 j = g->xcs[k]; j < g->xcs[k + 1]; j++) {
+            i32 v = g->xcv[j], r = g->reg[v];
+            if (r >= XMM0) av_stf_(&g->a, 1, av_fb_(g, g->xslot[v]), r);
+            else av_store_(&g->a, 8, av_fb_(g, g->xslot[v]), r);
+        }
+    }
+    av_gencall0_(g, in, at);
+    if (k >= 0) {
+        for (i32 j = g->xcs[k]; j < g->xcs[k + 1]; j++) {
+            i32 v = g->xcv[j], r = g->reg[v];
+            if (r >= XMM0) av_movf_(&g->a, 1, r, av_fb_(g, g->xslot[v]));
+            else av_load_(&g->a, 8, r, av_fb_(g, g->xslot[v]));
+        }
+    }
+}
+
+static void av_gencall0_(av_cg *g, av_ins *in, i32 at)
 {
     av_fn *f = g->f;
     av_asm *a = &g->a;
