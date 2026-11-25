@@ -6119,11 +6119,26 @@ static void av_asmskip_(av_asmp *A)
     while (A->p < A->end && (*A->p == ' ' || *A->p == '\t')) A->p++;
 }
 
-static b32 av_asmnum_(av_asmp *A, i64 *v)
+static b32 av_asmnum_(av_asmp *A, i64 *v);
+
+// a number, -atom, or (expression); not a "(%reg" address
+static b32 av_asmatom_(av_asmp *A, i64 *v)
 {
     av_asmskip_(A);
     b32 neg = 0;
     if (A->p < A->end && (*A->p == '-' || *A->p == '+')) neg = *A->p++ == '-';
+    av_asmskip_(A);
+    if (A->p < A->end && *A->p == '(') {
+        char const *save = A->p++;
+        av_asmskip_(A);
+        if (A->p < A->end && *A->p == '%') { A->p = save; return 0; }
+        if (!av_asmnum_(A, v)) { A->p = save; return 0; }
+        av_asmskip_(A);
+        if (A->p >= A->end || *A->p != ')') { A->p = save; return 0; }
+        A->p++;
+        if (neg) *v = -*v;
+        return 1;
+    }
     if (A->p >= A->end || *A->p < '0' || *A->p > '9') return 0;
     u64 x = 0;
     if (A->end - A->p > 1 && A->p[0] == '0' && (A->p[1] | 32) == 'x') {
@@ -6138,6 +6153,35 @@ static b32 av_asmnum_(av_asmp *A, i64 *v)
         for (; A->p < A->end && *A->p >= '0' && *A->p <= '9'; A->p++) x = x*10 + (u64)(*A->p - '0');
     }
     *v = neg ? -(i64)x : (i64)x;
+    return 1;
+}
+
+// a constant expression of atoms with *, + and - (1*8, 4*8+2)
+static b32 av_asmnum_(av_asmp *A, i64 *v)
+{
+    i64 sum = 0, prod;
+    if (!av_asmatom_(A, &prod)) return 0;
+    for (;;) {
+        av_asmskip_(A);
+        char const *at = A->p;
+        if (A->p < A->end && *A->p == '*') {
+            A->p++;
+            i64 x;
+            if (!av_asmatom_(A, &x)) { A->p = at; break; }
+            prod = (i64)((u64)prod * (u64)x);
+            continue;
+        }
+        if (A->p < A->end && (*A->p == '+' || *A->p == '-')) {
+            b32 minus = *A->p++ == '-';
+            i64 x;
+            if (!av_asmatom_(A, &x)) { A->p = at; break; }
+            sum = (i64)((u64)sum + (u64)prod);
+            prod = minus ? -x : x;
+            continue;
+        }
+        break;
+    }
+    *v = (i64)((u64)sum + (u64)prod);
     return 1;
 }
 
@@ -6254,7 +6298,7 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
         {"hlt", {0xf4}, 1}, {"cld", {0xfc}, 1}, {"std", {0xfd}, 1},
         {"xgetbv", {0x0f, 0x01, 0xd0}, 3}, {"cltq", {0x48, 0x98}, 2}, {"cqto", {0x48, 0x99}, 2},
         {"cqo", {0x48, 0x99}, 2}, {"cltd", {0x99}, 1}, {"cdq", {0x99}, 1}, {"leave", {0xc9}, 1},
-        {"ret", {0xc3}, 1}, {"clc", {0xf8}, 1}, {"stc", {0xf9}, 1}, {"rdpid", {0}, 0},
+        {"ret", {0xc3}, 1}, {"clc", {0xf8}, 1}, {"stc", {0xf9}, 1}, {"cmc", {0xf5}, 1}, {"rdpid", {0}, 0},
         {"movsb", {0xa4}, 1}, {"movsq", {0x48, 0xa5}, 2}, {"movsl", {0xa5}, 1},
         {"stosb", {0xaa}, 1}, {"stosq", {0x48, 0xab}, 2}, {"stosl", {0xab}, 1},
     };
@@ -10493,6 +10537,16 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         av_secsym_(out, sl);
         av_debuginfo_(out, si, sa, sl);
     }
+    // an external that only unreachable code named (code after a return,
+    // under a constant condition) is weak: no import, no link error
+    u8 *refd = NEW(m, o->nsyms + 1, u8);
+    for (i32 k = 1; k < o->nsecs; k++) {
+        for (i32 r = 0; r < o->secs[k].nrels; r++) refd[o->secs[k].rels[r].sym] = 1;
+    }
+    for (i32 i = 0; i < m->nsyms; i++) {
+        if (m->syms[i].kind != SK_UNDEF || out->symmap[i] < 0 || refd[out->symmap[i]]) continue;
+        o->syms[out->symmap[i]].bind = STB_WEAK;
+    }
     return 1;
 }
 
@@ -10866,6 +10920,7 @@ typedef struct {
     i32    verlib;    // in libs[verlib]
     i32    synsec;    // __start_X, __stop_X: output section + 1
     iz     synoff;    // and the offset in it
+    b32    synend;    // or its end (etext, edata, end)
     i32    got, plt, dyn;
     u64    addr;
     u8     type;
@@ -11140,10 +11195,23 @@ static b32 av_linkprep_(av_image *L)
     if (m->errors) return 0;
     i32 gotsym = av_findgsym_(L, S("_GLOBAL_OFFSET_TABLE_"));
     if (gotsym >= 0 && L->g[gotsym].obj < 0) L->g[gotsym].synth = 1;
-    // __start_X and __stop_X for sections named X
+    // __start_X and __stop_X for sections named X; and the traditional
+    // etext, edata, end, __bss_start
+    static const struct { char const *name; i32 sec; b32 end; } trad[] = {
+        {"etext", LS_TEXT, 1}, {"_etext", LS_TEXT, 1}, {"__etext", LS_TEXT, 1},
+        {"edata", LS_DATA, 1}, {"_edata", LS_DATA, 1}, {"end", LS_BSS, 1}, {"_end", LS_BSS, 1},
+        {"__bss_start", LS_BSS, 0},
+    };
     for (i32 gi = 0; gi < L->ng; gi++) {
         av_gsym *g = &L->g[gi];
         if (g->obj >= 0) continue;
+        for (i32 k = 0; k < (i32)(sizeof trad / sizeof trad[0]) && !L->jit; k++) {
+            if (!av_eq_(g->name, av_cstr_(trad[k].name))) continue;
+            g->synth = 1;
+            g->synsec = trad[k].sec + 1;
+            g->synend = trad[k].end;
+        }
+        if (g->synth) continue;
         av_str n = g->name, x;
         if (n.len > 8 && av_eq_((av_str){n.data, 8}, S("__start_"))) x = (av_str){n.data + 8, n.len - 8};
         else if (n.len > 7 && av_eq_((av_str){n.data, 7}, S("__stop_"))) x = (av_str){n.data + 7, n.len - 7};
@@ -11588,7 +11656,9 @@ static b32 av_linkprep_(av_image *L)
             if (s->sec == SEC_ABS) g->addr = (u64)s->value;   // absolute: fixed later
             else g->addr = av_symaddr2_(L, g->obj, g->sym);
         } else if (g->synth && g->synsec) {
-            g->addr = ls[g->synsec - 1].addr + (u64)g->synoff;
+            av_lsec *ss = &ls[g->synsec - 1];
+            g->addr = ss->addr + (g->synend ? (ss->type == SHT_NOBITS ? (u64)ss->size : (u64)ss->b.len)
+                                            : (u64)g->synoff);
         } else if (g->synth) {
             g->addr = ls[LS_GOT].addr;
         } else if (g->obj < 0 && g->plt >= 0) {

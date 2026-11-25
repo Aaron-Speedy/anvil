@@ -99,6 +99,29 @@ static void error(cp_node *n, char const *f, ...)
     nerrors++;
 }
 
+static int deps;                  // -MD 1, -MMD 2 (no system headers)
+static char *depfile, *deptarget;
+static int depphony;              // -MP
+static int relocatable;           // -r: objects into one, by the system linker
+
+static cp_str readstdin(void)
+{
+    size_t n = 0, cap = 1 << 16;
+    char *b = malloc(cap);
+    for (size_t r; b && (r = fread(b + n, 1, cap - n, stdin)) > 0;) {
+        n += r;
+        if (n == cap) b = realloc(b, cap *= 2);
+    }
+    return (cp_str){b, b ? (ptrdiff_t)n : 0};
+}
+
+static int contains(cp_str s, char const *p)
+{
+    size_t n = strlen(p);
+    for (ptrdiff_t k = 0; k + (ptrdiff_t)n <= s.len; k++) if (!memcmp(s.data + k, p, n)) return 1;
+    return 0;
+}
+
 static int startswith(cp_str s, char const *p)
 {
     size_t n = strlen(p);
@@ -1178,6 +1201,21 @@ static int hasweak(cp_node *e, int depth)
     return hasweak(e->a, depth + 1) || hasweak(e->b, depth + 1) || hasweak(e->c, depth + 1);
 }
 
+static int32_t labelwalk(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)parent;
+    if (n->kind == CP_S_LABEL || n->kind == CP_S_CASE || n->kind == CP_S_DEFAULT) *(int *)ctx = 1;
+    return !*(int *)ctx;
+}
+
+// whether a statement holds labels (cases too) that code outside may reach
+static int haslabel(cp_node *s)
+{
+    int found = 0;
+    if (s) cp_walk(s, labelwalk, &found);
+    return found;
+}
+
 static void cond(cp_node *e, av_label t, av_label f)
 {
     if (e->isconst == 1 && !hasweak(e, 0)) {
@@ -1652,7 +1690,11 @@ static av_val call(cp_node *e)
 {
     int done = 0;
     av_val r = builtin(e, &done);
-    if (done) return r;
+    if (done) {   // an integer result as the type cparse gives the call
+        cp_type *rt = ST(e->ty);
+        if (r.id && rt && isint(rt) && !isboxed(rt) && av_typeof(F, r) != sty(rt, e)) r = av_cast(F, sty(rt, e), r);
+        return r;
+    }
     cp_node *c = e->a;
     cp_type *ct = ST(c->ty);
     cp_type *ft = isptr(ct) ? ptarget(ct) : ct;
@@ -2149,6 +2191,11 @@ static av_val condexpr(cp_node *e)
     cp_type *t = ST(e->ty);
     int isv = isvoid(t);
     av_type rt = isv ? AV_I32 : vty(t, e);
+    if (e->b && e->a->isconst == 1 && !hasweak(e->a, 0)) {   // only the operand chosen
+        cp_node *x = e->a->cval ? e->b : e->c;
+        if (isv) { discard(x); return I32(0); }
+        return cvt(rval(x), x->ty, t, e);
+    }
     av_val r = av_var(F, rt);
     av_label yes = av_newlabel(F), no = av_newlabel(F), done = av_newlabel(F);
     if (!e->b) {   // a ?: c
@@ -3530,6 +3577,12 @@ static void stmt(cp_node *s)
         return;
     case CP_S_EXPR: discard(s->a); return;
     case CP_S_IF: {
+        // a constant condition: the other branch is not compiled (code
+        // under if (0) may name what does not exist, as gcc allows)
+        if (s->a->isconst == 1 && !hasweak(s->a, 0) && !haslabel(s->a->cval ? s->c : s->b)) {
+            stmt(s->a->cval ? s->b : s->c);
+            return;
+        }
         av_label t = av_newlabel(F), f = av_newlabel(F), done = av_newlabel(F);
         cond(s->a, t, f);
         av_place(F, t);
@@ -4674,6 +4727,33 @@ static int toplevelasm(char const *obj)
     return !r;
 }
 
+// make rules for -MD and -MMD: the object depends on every file read
+static void writedeps(char const *obj)
+{
+    char const *target = deptarget ? deptarget : obj;
+    char *name = depfile ? depfile : 0;
+    if (!name) {   // next to the object, .o as .d
+        size_t n = strlen(obj);
+        name = xalloc(n + 3);
+        memcpy(name, obj, n + 1);
+        if (n > 2 && !strcmp(name + n - 2, ".o")) name[n - 1] = 'd';
+        else strcat(name, ".d");
+    }
+    FILE *f = fopen(name, "w");
+    if (!f) return;
+    fprintf(f, "%s:", target);
+    for (int k = 0; k < U->nfiles; k++) {
+        if ((deps == 2 && U->files[k].system) || U->files[k].path.data[0] == '<') continue;   // <predefined>
+        fprintf(f, " \\\n %.*s", (int)U->files[k].path.len, U->files[k].path.data);
+    }
+    fputc('\n', f);
+    for (int k = 1; depphony && k < U->nfiles; k++) {
+        if ((deps == 2 && U->files[k].system) || U->files[k].path.data[0] == '<') continue;
+        fprintf(f, "\n%.*s:\n", (int)U->files[k].path.len, U->files[k].path.data);
+    }
+    fclose(f);
+}
+
 static av_jit *jitimage;   // -run: its destructors run at exit
 static void jitfini(void) { av_jit_ctors(jitimage, 1); }
 
@@ -4690,7 +4770,7 @@ int main(int argc, char **argv)
             continue;
         }
         if (a[0] != '-' || !a[1]) {
-            if (lang == 'c') push(&srcs, a);
+            if (lang == 'c' || !a[1]) push(&srcs, a);   // "-": C from stdin
             else if (lang == 's') push(&asms, a);
             else if (endswith(a, ".c") || endswith(a, ".i")) push(&srcs, a);
             else if (endswith(a, ".s") || endswith(a, ".S")) push(&asms, a);
@@ -4698,6 +4778,11 @@ int main(int argc, char **argv)
             if (run) runfile = 1;
             continue;
         }
+        // queries that configure scripts and build systems make
+        if (!strcmp(a, "-dumpmachine")) { puts("x86_64-pc-linux-gnu"); return 0; }
+        if (!strcmp(a, "-dumpversion") || !strcmp(a, "-dumpfullversion")) { puts("14"); return 0; }
+        if (!strcmp(a, "--version")) { puts("avcc (anvil) 1.0\nC compiler: cparse front end, anvil back end"); return 0; }
+        if (!strncmp(a, "-print-", 7)) return system(fmt("cc '%s'", a)) != 0;   // the system's paths
         if (!strcmp(a, "-c")) compileonly = 1;
         else if (!strcmp(a, "-E")) preprocess = 1;
         else if (!strcmp(a, "-run")) run = 1;
@@ -4705,6 +4790,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
+        else if (!strcmp(a, "-r")) relocatable = 1;
         else if (!strcmp(a, "-nostdlib") || !strcmp(a, "-nostartfiles")) nostart = 1;
         else if (!strncmp(a, "-l", 2)) {
             // a static library in a -L directory is linked like an object
@@ -4730,8 +4816,17 @@ int main(int argc, char **argv)
             char const *l = a[2] ? a + 2 : i + 1 < argc ? argv[++i] : "none";
             lang = !strcmp(l, "c") || !strcmp(l, "cpp-output") ? 'c'
                  : !strncmp(l, "assembler", 9) ? 's' : 0;
-        } else if (!strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) {
-            i++;
+        } else if (!strcmp(a, "-MD") || !strcmp(a, "-MMD")) {
+            deps = a[2] == 'M' ? 2 : 1;
+        } else if (!strncmp(a, "-Wp,-MD,", 8) || !strncmp(a, "-Wp,-MMD,", 9)) {
+            deps = a[6] == 'M' ? 2 : 1;
+            depfile = a + (deps == 2 ? 9 : 8);
+        } else if (!strcmp(a, "-MF") && i + 1 < argc) {
+            depfile = argv[++i];
+        } else if ((!strcmp(a, "-MT") || !strcmp(a, "-MQ")) && i + 1 < argc) {
+            deptarget = argv[++i];
+        } else if (!strcmp(a, "-MP")) {
+            depphony = 1;
         } else if (!strncmp(a, "-O", 2)) {
             optlevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : 2;
         }
@@ -4743,6 +4838,8 @@ int main(int argc, char **argv)
         if (endswith(o, ".S") || endswith(o, ".s")) o = fmt("%.*s.o", (int)strlen(o) - 2, o);
         char *cmd = fmt("cc -c -o '%s' '%s'", o, asms.v[i]);
         for (int k = 0; k < ppargs.n; k++) cmd = fmt("%s '%s'", cmd, ppargs.v[k]);
+        if (deps) cmd = fmt("%s %s%s%s%s", cmd, deps == 2 ? "-MMD" : "-MD", depfile ? fmt(" -MF '%s'", depfile) : "",
+                            deptarget ? fmt(" -MT '%s'", deptarget) : "", depphony ? " -MP" : "");
         if (system(cmd)) return 1;
         if (!compileonly) push(&objs, o);
     }
@@ -4770,7 +4867,8 @@ int main(int argc, char **argv)
         if (!CA.beg) CA = cp_newarena((ptrdiff_t)1 << 30);
         char *cabase = CA.beg;
         cp_str path = {srcs.v[i], (ptrdiff_t)strlen(srcs.v[i])};
-        cp_str src = cfg ? cp_readfile(0, path, &CA) : (cp_str){0, 0};
+        cp_str src = !cfg ? (cp_str){0, 0} : strcmp(srcs.v[i], "-") ? cp_readfile(0, path, &CA) : readstdin();
+        if (!strcmp(srcs.v[i], "-")) path = (cp_str){"<stdin>", 7};
         U = src.data ? cp_parse(&CA, src, path, cfg) : 0;
         if (!U) {
             fprintf(stderr, "avcc: cannot read %s\n", srcs.v[i]);
@@ -4786,19 +4884,19 @@ int main(int argc, char **argv)
                 "member access on incomplete type", "array size is negative", "conflicting types for ",
                 "lvalue required as increment"};
             int guess = 0;
-            for (ptrdiff_t k = 0; k < m.len && !guess; k++) {
-                for (int f = 0; f < 6 && !guess; f++) {
-                    size_t fl = strlen(fatal[f]);
-                    guess = k + (ptrdiff_t)fl <= m.len && !memcmp(m.data + k, fatal[f], fl);
-                }
-                guess |= k + 46 < m.len && !memcmp(m.data + k, "unknown name taken for an attribute macro: ", 43)
-                         && m.data[k + 43] != '_';   // reserved names: extensions (__block)
+            for (int f = 0; f < 6; f++) guess |= contains(m, fatal[f]);
+            for (ptrdiff_t k = 0; k + 46 < m.len && !guess; k++) {
+                guess = !memcmp(m.data + k, "unknown name taken for an attribute macro: ", 43)
+                        && m.data[k + 43] != '_';   // reserved names: extensions (__block)
             }
             if (e->warning && !guess) continue;
+            // -E only preprocesses: the text need not parse as C
+            if (preprocess && !contains(m, "file not found") && !contains(m, "#error")) continue;
             fprintf(stderr, "%.*s\n", (int)m.len, m.data);
             bad = 1;
         }
         if (bad) return 1;
+        if (deps) writedeps(compileonly && out && srcs.n == 1 ? out : objname(srcs.v[i]));
         if (preprocess) {
             cp_str t = cp_print_tokens(&CA, U);
             fwrite(t.data, 1, (size_t)t.len, out ? fopen(out, "w") : stdout);
@@ -4860,6 +4958,15 @@ int main(int argc, char **argv)
         free(cabase);   // nothing anvil keeps points into cparse's arena
     }
     if (compileonly || preprocess) return 0;
+    if (relocatable) {   // ld -r of the objects
+        if (srcs.n) {
+            fprintf(stderr, "avcc: -r takes objects, not sources\n");
+            return 1;
+        }
+        char *cmd = fmt("ld -r -o '%s'", out ? out : "a.out");
+        for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
+        return system(cmd) != 0;
+    }
     for (int i = 0; i < objs.n; i++) {
         objbytes[nob] = av_readfile(&aa, objs.v[i]);
         if (!objbytes[nob++].data) {
