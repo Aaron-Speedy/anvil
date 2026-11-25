@@ -688,8 +688,10 @@ enum { VF_PARAM = 1, VF_NAMED = 2 };
 typedef struct {
     u8      op;
     u8      sub;
+    u8      scale;     // load/store: address a + idx << scale + imm
     av_type type;
     i32     dst, a, b;
+    i32     idx;
     i64     imm;
     i32     line;
     i16     col;
@@ -1692,6 +1694,7 @@ static av_ins *av_emit_(av_fn *f, u8 op)
         return &f->scratch;
     }
     av_ins *in = PUSH(f->m, f->ins, f->nins, f->cins);
+    av_zero_(in, (iz)sizeof(*in));
     in->op   = op;
     in->line = f->line;
     in->col  = (i16)(f->col > 32767 ? 32767 : f->col < 0 ? 0 : f->col);
@@ -2999,6 +3002,17 @@ static void av_dumpval_(av_module *m, av_buf *b, av_fn *f, i32 v)
     }
 }
 
+// the folded part of a load or store address
+static void av_dumpaddr_(av_module *m, av_buf *b, av_fn *f, av_ins *in)
+{
+    if (in->idx) {
+        av_putstr_(m, b, S(" + "));
+        av_dumpval_(m, b, f, in->idx);
+        if (in->scale) av_fmt_(m, b, "*%d", 1 << in->scale);
+    }
+    if (in->imm) av_fmt_(m, b, " %s %D", in->imm < 0 ? "-" : "+", in->imm < 0 ? -in->imm : in->imm);
+}
+
 static void av_dumpfn_(av_module *m, av_buf *b, av_fn *f)
 {
     av_fmt_(m, b, "function %T $%S(", f->ret, m->syms[f->sym].name);
@@ -3050,12 +3064,17 @@ static void av_dumpfn_(av_module *m, av_buf *b, av_fn *f)
                     ? "ucast" : "bitcast", f->vals[in->a].type);
             av_dumpval_(m, b, f, in->a);
             break;
-        case O_LOAD: av_putstr_(m, b, S("load ")); av_dumpval_(m, b, f, in->a); break;
+        case O_LOAD:
+            av_putstr_(m, b, S("load "));
+            av_dumpval_(m, b, f, in->a);
+            av_dumpaddr_(m, b, f, in);
+            break;
         case O_STORE:
             av_fmt_(m, b, "store %T ", in->type);
             av_dumpval_(m, b, f, in->b);
             av_putstr_(m, b, S(", "));
             av_dumpval_(m, b, f, in->a);
+            av_dumpaddr_(m, b, f, in);
             break;
         case O_COPYMEM:
             av_fmt_(m, b, "copy %T ", in->type);
@@ -3876,12 +3895,13 @@ static i32 av_uses_(av_cg *g, av_ins *in)
         if (in->imm) g->tmp[g->ntmp++] = (i32)in->imm;
         return g->ntmp;
     default:
-        GROW(m, g->tmp, g->ntmp, g->ctmp, 2);
+        GROW(m, g->tmp, g->ntmp, g->ctmp, 3);
         if (in->a) g->tmp[g->ntmp++] = in->a;
         if (in->b && (in->op == O_BIN || in->op == O_CMP || in->op == O_STORE
                       || in->op == O_COPYMEM)) {
             g->tmp[g->ntmp++] = in->b;
         }
+        if (in->idx) g->tmp[g->ntmp++] = in->idx;
         return g->ntmp;
     }
 }
@@ -4147,6 +4167,34 @@ static void av_regalloc_(av_cg *g)
         order[no++] = d;
     }
     av_sort_(m, order, no, g->beg);
+    // hints: a parameter wants its argument register, a call argument the
+    // register it is passed in, and the two sides of a copy each other
+    i32 *hreg = NEW(m, n, i32), *hval = NEW(m, n, i32);
+    for (i32 d = 0; d < n; d++) hreg[d] = hval[d] = -1;
+    for (i32 p = 0; p < f->nparams && g->pabi; p++) {
+        i32 d = g->dense[f->params[p]];
+        if (d >= 0 && !g->pabi[p].mem) hreg[d] = g->pabi[p].reg[0];
+    }
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if (in->op == O_COPY && f->vals[in->a].kind == V_REG && in->dst) {
+            i32 x = g->dense[in->dst], y = g->dense[in->a];
+            if (x >= 0 && y >= 0) {
+                if (hval[x] < 0) hval[x] = y;
+                if (hval[y] < 0) hval[y] = x;
+            }
+        } else if (in->op == O_CALL) {
+            i32 ngp = in->type != AV_VOID && av_isagg_(in->type) ? 1 : 0, nsse = 0;
+            for (i64 k = 0; k < in->imm; k++) {
+                i32 v = (i32)f->pool[in->b + k];
+                av_type t = f->vals[v].type;
+                if (av_isagg_(t) || t == AV_F80) break;
+                i32 r = av_isflt_(t) ? (nsse < 8 ? XMM0 + nsse++ : -1) : (ngp < 6 ? av_gpargs_[ngp++] : -1);
+                i32 d = g->dense[v];
+                if (r >= 0 && d >= 0 && hreg[d] < 0) hreg[d] = r;
+            }
+        }
+    }
     i32 *active = NEW(m, n + 1, i32), na = 0;
     i32 owner[32];
     for (i32 r = 0; r < 32; r++) owner[r] = -1;
@@ -4164,7 +4212,17 @@ static void av_regalloc_(av_cg *g)
         b32 flt   = av_isflt_(f->vals[v].type);
         b32 cross = g->ncalls && av_crosses_(g, d);
         i32 pick = -1;
-        if (flt) {
+        i32 want[2] = {hval[d] >= 0 ? g->reg[g->rv[hval[d]]] : -1, hreg[d]};
+        for (i32 h = 0; h < 2 && pick < 0; h++) {
+            i32 r = want[h];
+            if (r < 0 || owner[r] >= 0 || (r >= XMM0) != flt) continue;
+            if (cross && (flt || !av_calleesaved_(r))) continue;
+            b32 ok = flt ? r < XMM0 + AV_NFLTREGS : 0;
+            for (i32 j = 0; j < AV_NINTREGS && !flt; j++) ok |= av_intregs_[j] == r;
+            if (ok) pick = r;
+        }
+        if (pick >= 0) {
+        } else if (flt) {
             if (!cross) {
                 for (i32 r = XMM0; r < XMM0 + AV_NFLTREGS; r++) {
                     if (owner[r] < 0) { pick = r; break; }
@@ -5071,6 +5129,28 @@ static void av_gencast_(av_cg *g, av_ins *in)
     av_stfv_(g, in->dst, xr);
 }
 
+// The address of a scalar load or store: a + idx << scale + imm, with
+// rdx and rcx for whatever is not in a register.
+static av_rm av_maddr_(av_cg *g, av_ins *in)
+{
+    if (!in->idx) return av_addr_(g, in->a, RDX, in->imm);
+    av_fn *f = g->f;
+    i32 b = f->vals[in->a].kind == V_REG && g->reg[in->a] >= 0 ? g->reg[in->a] : -1;
+    if (b < 0) {
+        av_ldi_(g, RDX, in->a);
+        b = RDX;
+    }
+    i32 x = f->vals[in->idx].kind == V_REG && g->reg[in->idx] >= 0 ? g->reg[in->idx] : -1;
+    if (x < 0) {
+        av_ldi_(g, RCX, in->idx);
+        x = RCX;
+    }
+    av_rm r = av_M_(b, (i32)in->imm);
+    r.index = (i8)x;
+    r.scale = (u8)(1 << in->scale);
+    return r;
+}
+
 static void av_genload_(av_cg *g, av_ins *in)
 {
     av_asm *a = &g->a;
@@ -5080,7 +5160,7 @@ static void av_genload_(av_cg *g, av_ins *in)
         av_memcpy_(g, av_slotrm_(g, in->dst, 0), src, av_ti_(g->m, t)->size);
         return;
     }
-    av_rm x = av_addr_(g, in->a, RDX, 0);
+    av_rm x = av_maddr_(g, in);
     if (av_isflt_(t)) {
         i32 xr = av_dreg_(g, in->dst, 0, XMM15);
         av_movf_(a, t == AV_F64, xr, x);
@@ -5103,11 +5183,12 @@ static void av_genstore_(av_cg *g, av_ins *in)
 {
     av_asm *a = &g->a;
     av_type t = in->type;
-    av_rm x = av_addr_(g, in->a, RDX, 0);
     if (av_isagg_(t)) {
+        av_rm x = av_addr_(g, in->a, RDX, 0);
         av_memcpy_(g, x, av_addr_(g, in->b, RCX, 0), av_ti_(g->m, t)->size);
         return;
     }
+    av_rm x = av_maddr_(g, in);
     if (av_isflt_(t)) {
         av_value *v = &g->f->vals[in->b];
         i32 xr;
@@ -5277,19 +5358,7 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
             p->reg  = ab.cls[k] == CL_INT ? av_gpargs_[ngp++] : XMM0 + nsse++;
         }
     }
-    // stage register arguments that sit in argument registers
-    i64 stage = stk;
-    for (i32 i = 0; i < np; i++) {
-        av_piece *p = &pc[i];
-        if (p->reg < 0 || p->part >= 0 || f->vals[p->val].kind != V_REG) continue;
-        i32 r = g->reg[p->val];
-        if (r == RDI || r == RSI || r == R8 || r == R9 || (r >= XMM0 && r <= XMM7)) {
-            p->staged = 1;
-            p->off = stage;
-            stage += 8;
-        }
-    }
-    i64 total = (stage + 15) & -16;
+    i64 total = (stk + 15) & -16;
     if (total > 0x7fff0000) {
         av_cgerr_(g, at, "call arguments too large");
         return;
@@ -5297,7 +5366,7 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
     if (total) av_alui_(a, 5, 8, av_R_(RSP), total);
     for (i32 i = 0; i < np; i++) {
         av_piece *p = &pc[i];
-        if (p->reg >= 0 && !p->staged) continue;
+        if (p->reg >= 0) continue;
         av_rm d = av_M_(RSP, (i32)p->off);
         av_type t = f->vals[p->val].type;
         if (t == AV_F80) {
@@ -5326,15 +5395,46 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
     av_value *cv = &f->vals[in->a];
     b32 direct = cv->kind == V_SYM && !(m->syms[cv->ref].flags & AV_TLS) && av_fits32_(cv->imm);
     if (!direct) av_ldi_(g, R11, in->a);
+    // register to register moves first, as one parallel move (a cycle is
+    // broken through rax or xmm15); then the rest, which read no registers
+    i32 md[24], ms[24], nm = 0;
+    for (i32 i = 0; i < np; i++) {
+        av_piece *p = &pc[i];
+        p->staged = 0;
+        if (p->reg < 0 || p->part >= 0 || f->vals[p->val].kind != V_REG) continue;
+        i32 r = g->reg[p->val];
+        if (r < 0) continue;
+        p->staged = 1;   // done here
+        if (r != p->reg && nm < 24) {
+            md[nm] = p->reg;
+            ms[nm++] = r;
+        }
+    }
+    while (nm) {
+        i32 pick = -1;
+        for (i32 i = 0; i < nm && pick < 0; i++) {
+            b32 busy = 0;
+            for (i32 j = 0; j < nm; j++) busy |= j != i && ms[j] == md[i];
+            if (!busy) pick = i;
+        }
+        if (pick < 0) {   // a cycle: free md[0] by saving it
+            i32 d = md[0], tmp = d >= XMM0 ? XMM15 : RAX;
+            if (d >= XMM0) av_movaps_(a, tmp, d);
+            else av_mov_rr_(a, 8, tmp, d);
+            for (i32 j = 0; j < nm; j++) if (ms[j] == d) ms[j] = tmp;
+            continue;
+        }
+        if (md[pick] >= XMM0) av_movaps_(a, md[pick], ms[pick]);
+        else av_mov_rr_(a, 8, md[pick], ms[pick]);
+        md[pick] = md[nm - 1];
+        ms[pick] = ms[--nm];
+    }
     if (retmem) av_lea_(a, RDI, av_slotrm_(g, in->dst, 0));
     for (i32 i = 0; i < np; i++) {
         av_piece *p = &pc[i];
-        if (p->reg < 0) continue;
+        if (p->reg < 0 || p->staged) continue;
         b32 x = p->reg >= XMM0;
-        if (p->staged) {
-            if (x) av_movf_(a, 1, p->reg, av_M_(RSP, (i32)p->off));
-            else av_load_(a, 8, p->reg, av_M_(RSP, (i32)p->off));
-        } else if (p->part >= 0) {
+        if (p->part >= 0) {
             av_rm s = av_addr_(g, p->val, RAX, 8*p->part);
             if (x) av_movf_(a, 1, p->reg, s);
             else av_load_(a, 8, p->reg, s);
@@ -5344,7 +5444,8 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
             av_ldi_(g, p->reg, p->val);
         }
     }
-    av_movi_(a, 4, RAX, nsse);
+    if (nsse) av_movi_(a, 4, RAX, nsse);
+    else av_alu_(a, 6, 4, RAX, av_R_(RAX));   // xor eax, eax: al for varargs
     if (direct) {
         av_e1_(a, 0xe8);
         av_addrel_(m, a->sec, a->b->len, R_X86_64_PLT32, g->out->symmap[cv->ref], cv->imm - 4);
@@ -6280,6 +6381,8 @@ static i32 av_lemit_(av_l128 *L, u8 op, u8 sub, av_type t, i32 a, i32 b)
     in->a = a;
     in->b = b;
     in->imm = 0;
+    in->idx = 0;
+    in->scale = 0;
     return d;
 }
 
@@ -6708,6 +6811,9 @@ static void av_lower128_(av_fn *f)
 // blocks are laid out again as one instruction list for the code
 // generator, which never sees SSA.
 
+static int av_optbits_;   // for bisecting: parts to leave out
+static i64 av_optlimit_ = INT64_MAX;   // and how many copies to remove
+
 typedef struct {
     i32 *ins;  i32 n, c;    // instruction indices; phis first, a terminator last
     i32 *pred; i32 np, cp;  // one entry per incoming edge
@@ -6727,8 +6833,33 @@ typedef struct {
     i32       *rpo; i32 nrpo;
     i32       *def;         // value -> defining instruction, -1
     i32       *dblk;        // value -> block of its definition, -1
+    u8        *multi;       // values with several definitions (not SSA)
+    i32        nmulti;      // size of multi
     b32        debug;
 } av_opt;
+
+static i32 av_odef_(av_fn *f, av_ins *in);
+
+// whether v is assigned more than once (variables kept out of SSA)
+static b32 av_omulti_(av_opt *o, i32 v) { return v < o->nmulti && o->multi[v]; }
+
+static void av_ofindmulti_(av_opt *o)
+{
+    av_fn *f = o->f;
+    o->nmulti = f->nvals;
+    o->multi = NEW(o->m, f->nvals, u8);
+    u8 *seen = NEW(o->m, f->nvals, u8);
+    for (i32 p = 0; p < f->nparams; p++) seen[f->params[p]] = 1;
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            i32 d = av_odef_(f, &f->ins[b->ins[j]]);
+            if (!d) continue;
+            if (seen[d]) o->multi[d] = 1;
+            seen[d] = 1;
+        }
+    }
+}
 
 static void av_obpush_(av_module *m, i32 **a, i32 *n, i32 *c, i32 v)
 {
@@ -6762,7 +6893,7 @@ static b32 av_opure_(av_fn *f, av_ins *in)
 }
 
 // Visit the value operands of an instruction (call fn on each slot).
-typedef struct { i32 *v[64]; i64 *p[64]; i32 n, np; } av_uslots;
+typedef struct { i32 *v[64]; i64 *pp; i32 n, np; } av_uslots;   // pp: np values in a row
 
 static void av_uslots_(av_fn *f, av_ins *in, av_uslots *u)
 {
@@ -6771,11 +6902,13 @@ static void av_uslots_(av_fn *f, av_ins *in, av_uslots *u)
     case O_LABEL: case O_JMP: case O_UNREACH: case O_NOP: case O_SPSAVE: return;
     case O_CALL:
         u->v[u->n++] = &in->a;
-        for (i64 k = 0; k < in->imm && u->np < 64; k++) u->p[u->np++] = &f->pool[in->b + k];
+        u->pp = &f->pool[in->b];
+        u->np = (i32)in->imm;
         return;
     case O_PHI: {
         i64 n = f->pool[in->imm];
-        for (i64 k = 0; k < n && u->np < 64; k++) u->p[u->np++] = &f->pool[in->imm + 1 + k];
+        u->pp = &f->pool[in->imm + 1];
+        u->np = (i32)n;
         return;
     }
     case O_ASM: {
@@ -6786,17 +6919,19 @@ static void av_uslots_(av_fn *f, av_ins *in, av_uslots *u)
     case O_BIN: case O_CMP: case O_STORE: case O_COPYMEM:
         u->v[u->n++] = &in->a;
         u->v[u->n++] = &in->b;
+        if (in->idx) u->v[u->n++] = &in->idx;
         return;
     case O_ATOMIC:
         if (in->a) u->v[u->n++] = &in->a;
         if (in->b) u->v[u->n++] = &in->b;
-        if (in->imm) u->p[u->np++] = &in->imm;
+        if (in->imm) { u->pp = &in->imm; u->np = 1; }
         return;
     case O_RET:
         if (in->a) u->v[u->n++] = &in->a;
         return;
     default:
         if (in->a) u->v[u->n++] = &in->a;
+        if (in->idx) u->v[u->n++] = &in->idx;
         return;
     }
 }
@@ -6980,7 +7115,7 @@ static void av_ossa_(av_opt *o)
             av_ins *in = &f->ins[b->ins[j]];
             av_uslots_(f, in, &u);
             for (i32 k = 0; k < u.n; k++) if (cand[*u.v[k]] && !killed[*u.v[k]]) global[*u.v[k]] = 1;
-            for (i32 k = 0; k < u.np; k++) if (cand[*u.p[k]] && !killed[*u.p[k]]) global[*u.p[k]] = 1;
+            for (i32 k = 0; k < u.np; k++) if (cand[u.pp[k]] && !killed[u.pp[k]]) global[u.pp[k]] = 1;
             i32 d = av_odef_(f, in);
             if (d && cand[d]) {
                 ndef[d]++;
@@ -7083,7 +7218,7 @@ static void av_ossa_(av_opt *o)
             if (in->op != O_PHI) {
                 av_uslots_(f, in, &u);
                 for (i32 q = 0; q < u.n + u.np; q++) {
-                    i32 x = q < u.n ? *u.v[q] : (i32)*u.p[q - u.n];
+                    i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
                     if (!cand[x] || (!global[x] && ndef[x] <= 1)) continue;
                     i32 r;
                     if (top[x]) r = stv[top[x]];
@@ -7095,7 +7230,7 @@ static void av_ossa_(av_opt *o)
                         r = undef[x];
                     }
                     if (q < u.n) *u.v[q] = r;
-                    else *u.p[q - u.n] = r;
+                    else u.pp[q - u.n] = r;
                 }
             }
             in = &f->ins[b->ins[j]];
@@ -7360,7 +7495,7 @@ static void av_osccp_(av_opt *o)
         for (i32 j = 0; j < b->n; j++) {
             av_uslots_(f, &f->ins[b->ins[j]], &u);
             for (i32 q = 0; q < u.n; q++) ucnt[*u.v[q] + 1]++;
-            for (i32 q = 0; q < u.np; q++) ucnt[*u.p[q] + 1]++;
+            for (i32 q = 0; q < u.np; q++) ucnt[u.pp[q] + 1]++;
         }
     }
     for (i32 v = 0; v < nv; v++) ucnt[v + 1] += ucnt[v];
@@ -7373,7 +7508,7 @@ static void av_osccp_(av_opt *o)
             insblk[ii] = k;
             av_uslots_(f, &f->ins[ii], &u);
             for (i32 q = 0; q < u.n + u.np; q++) {
-                i32 x = q < u.n ? *u.v[q] : (i32)*u.p[q - u.n];
+                i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
                 ulist[ucnt[x] + ufill[x]++] = ii;
             }
         }
@@ -7549,7 +7684,7 @@ static void av_osccp_(av_opt *o)
             }
             av_uslots_(f, in, &u);
             for (i32 q = 0; q < u.n; q++) if (repl[*u.v[q]]) *u.v[q] = repl[*u.v[q]];
-            for (i32 q = 0; q < u.np; q++) if (repl[*u.p[q]]) *u.p[q] = repl[*u.p[q]];
+            for (i32 q = 0; q < u.np; q++) if (repl[u.pp[q]]) u.pp[q] = repl[u.pp[q]];
             if (in->op == O_BR && f->vals[in->a].kind == V_INT) {
                 i32 l = f->vals[in->a].imm ? in->b : (i32)in->imm;
                 in->op = O_JMP;
@@ -7625,14 +7760,18 @@ static void av_ocopies_(av_opt *o)
             av_ob *b = &o->b[o->rpo[i]];
             for (i32 j = 0; j < b->n; j++) {
                 av_ins *in = &f->ins[b->ins[j]];
-                if (in->op == O_COPY && f->vals[in->dst].kind == V_REG && !map[in->dst]
+                if (in->op == O_CAST && in->type == f->vals[in->a].type && in->type != AV_F80) {
+                    in->op = O_COPY;   // a cast to the same type
+                }
+                if (in->op == O_COPY && !(av_optbits_ & 1) && f->vals[in->dst].kind == V_REG && !map[in->dst]
+                        && !av_omulti_(o, in->dst) && !av_omulti_(o, in->a)
                         && !(o->debug && (f->vals[in->dst].flags & VF_NAMED))
                         && av_compat_(f->vals[in->dst].type, f->vals[in->a].type)
                         && f->vals[in->dst].type == f->vals[in->a].type
                         && f->vals[in->a].type != AV_F80) {
                     i32 src = av_oresolve_(map, in->a);
-                    if (src != in->dst) { map[in->dst] = src; in->op = O_NOP; ch = 1; }
-                } else if (in->op == O_PHI && !map[in->dst]) {
+                    if (src != in->dst && av_optlimit_-- > 0) { map[in->dst] = src; in->op = O_NOP; ch = 1; }
+                } else if (in->op == O_PHI && !(av_optbits_ & 2) && !map[in->dst] && !av_omulti_(o, in->dst)) {
                     i64 n = f->pool[in->imm];
                     i32 same = 0;
                     b32 ok = 1;
@@ -7656,7 +7795,7 @@ static void av_ocopies_(av_opt *o)
             av_ins *in = &f->ins[b->ins[j]];
             av_uslots_(f, in, &u);
             for (i32 q = 0; q < u.n; q++) if (map[*u.v[q]]) *u.v[q] = av_oresolve_(map, *u.v[q]);
-            for (i32 q = 0; q < u.np; q++) if (*u.p[q] && map[*u.p[q]]) *u.p[q] = av_oresolve_(map, (i32)*u.p[q]);
+            for (i32 q = 0; q < u.np; q++) if (u.pp[q] && map[u.pp[q]]) u.pp[q] = av_oresolve_(map, (i32)u.pp[q]);
         }
     }
 }
@@ -7703,9 +7842,11 @@ static void av_ognn_(av_opt *o)
             av_uslots u;
             av_uslots_(f, in, &u);
             for (i32 q = 0; q < u.n; q++) if (map[*u.v[q]]) *u.v[q] = map[*u.v[q]];
-            for (i32 q = 0; q < u.np; q++) if (*u.p[q] && map[*u.p[q]]) *u.p[q] = map[*u.p[q]];
+            for (i32 q = 0; q < u.np; q++) if (u.pp[q] && map[u.pp[q]]) u.pp[q] = map[u.pp[q]];
             if (in->op != O_BIN && in->op != O_UN && in->op != O_CMP && in->op != O_CAST) continue;
             if (f->vals[in->dst].kind != V_REG || (o->debug && (f->vals[in->dst].flags & VF_NAMED))) continue;
+            if (av_omulti_(o, in->dst) || av_omulti_(o, in->a)
+                    || ((in->op == O_BIN || in->op == O_CMP) && av_omulti_(o, in->b))) continue;
             if (in->type == AV_F80) continue;
             i32 a = in->a, bb = in->op == O_BIN || in->op == O_CMP ? in->b : 0;
             b32 comm = (in->op == O_BIN && (in->sub == B_ADD || in->sub == B_MUL || in->sub == B_AND
@@ -7783,7 +7924,7 @@ static void av_odce_(av_opt *o)
             if (in->op == O_NOP) continue;
             av_uslots_(f, in, &u);
             for (i32 q = 0; q < u.n + u.np; q++) {
-                i32 x = q < u.n ? *u.v[q] : (i32)*u.p[q - u.n];
+                i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
                 if (x && !live[x]) { live[x] = 1; wl[n++] = x; }
             }
             if (d && !live[d]) live[d] = 1;
@@ -7795,7 +7936,7 @@ static void av_odce_(av_opt *o)
         av_ins *in = &f->ins[defi[v] - 1];
         av_uslots_(f, in, &u);
         for (i32 q = 0; q < u.n + u.np; q++) {
-            i32 x = q < u.n ? *u.v[q] : (i32)*u.p[q - u.n];
+            i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
             if (x && !live[x]) { live[x] = 1; wl[n++] = x; }
         }
     }
@@ -7882,12 +8023,13 @@ static void av_olicm_(av_opt *o)
                     av_ins *in = &f->ins[b->ins[j]];
                     if (in->op == O_PHI || !av_opure_(f, in) || in->op == O_NOP) continue;
                     if (in->type == AV_F80 || (o->debug && (f->vals[in->dst].flags & VF_NAMED))) continue;
+                    if (av_omulti_(o, in->dst)) continue;
                     av_uslots u;
                     av_uslots_(f, in, &u);
                     b32 inv = 1;
                     for (i32 q = 0; q < u.n && inv; q++) {
                         i32 x = *u.v[q];
-                        if (f->vals[x].kind == V_REG && (defb[x] < 0 || inl[defb[x]])) inv = 0;
+                        if (f->vals[x].kind == V_REG && (defb[x] < 0 || inl[defb[x]] || av_omulti_(o, x))) inv = 0;
                     }
                     if (!inv) continue;
                     // move before the preheader's terminator
@@ -7914,6 +8056,8 @@ static void av_ophicopies_(av_opt *o)
     av_fn *f = o->f;
     av_module *m = o->m;
     i32 nb0 = o->nb;
+    i32 nv0 = f->nvals;
+    i32 *readers = NEW(m, nv0, i32), *dstof = NEW(m, nv0, i32);
     for (i32 k = 0; k < nb0; k++) {
         av_ob *b = &o->b[k];
         i32 nphi = 0;
@@ -7926,8 +8070,8 @@ static void av_ophicopies_(av_opt *o)
             for (i32 r = 0; r < q; r++) dup |= b->pred[r] == p;
             if (dup) continue;
             // the copies, as a parallel move
-            i32 dst[256], src[256], n = 0;
-            for (i32 j = 0; j < nphi && n < 256; j++) {
+            i32 *dst = NEW(m, nphi, i32), *src = NEW(m, nphi, i32), n = 0;
+            for (i32 j = 0; j < nphi; j++) {
                 av_ins *pi = &f->ins[o->b[k].ins[j]];
                 i32 a = (i32)f->pool[pi->imm + 1 + q];
                 if (!a || a == pi->dst) continue;
@@ -7975,32 +8119,40 @@ static void av_ophicopies_(av_opt *o)
             }
             av_ob *ab = &o->b[at];
             // sequentialize
-            i32 seq[512], nseq = 0;   // pairs dst, src
-            b32 done[256] = {0};
+            i32 *seq = NEW(m, 4*n + 2, i32), nseq = 0;   // pairs dst, src
+            // sequentialize: a copy can go once nothing pending reads its
+            // destination; a cycle is broken by saving one destination
+            u8 *done = NEW(m, n, u8);
+            i32 *ready = NEW(m, n, i32), nready = 0;
+            for (i32 i = 0; i < n; i++) { dstof[dst[i]] = i + 1; }
+            for (i32 i = 0; i < n; i++) if (src[i] < nv0) readers[src[i]]++;
+            for (i32 i = 0; i < n; i++) if (!readers[dst[i]]) ready[nready++] = i;
             for (i32 left = n; left;) {
-                b32 prog = 0;
-                for (i32 i = 0; i < n; i++) {
-                    if (done[i]) continue;
-                    b32 blocked = 0;
-                    for (i32 j = 0; j < n; j++) if (!done[j] && j != i && src[j] == dst[i]) blocked = 1;
-                    if (blocked) continue;
+                while (nready) {
+                    i32 i = ready[--nready];
                     seq[nseq++] = dst[i];
                     seq[nseq++] = src[i];
                     done[i] = 1;
                     left--;
-                    prog = 1;
-                }
-                if (!prog) {   // a cycle: save one source in a temporary
-                    for (i32 i = 0; i < n; i++) {
-                        if (done[i]) continue;
-                        i32 t = av_newval_(f, f->vals[src[i]].type, V_REG);
-                        seq[nseq++] = t;
-                        seq[nseq++] = src[i];
-                        for (i32 j = 0; j < n; j++) if (!done[j] && src[j] == src[i]) src[j] = t;
-                        break;
+                    if (src[i] < nv0 && --readers[src[i]] == 0 && dstof[src[i]]) {
+                        i32 k = dstof[src[i]] - 1;
+                        if (!done[k]) ready[nready++] = k;
                     }
                 }
+                if (!left) break;
+                for (i32 i = 0; i < n; i++) {   // a cycle
+                    if (done[i]) continue;
+                    i32 d = dst[i];
+                    i32 t = av_newval_(f, f->vals[d].type, V_REG);
+                    seq[nseq++] = t;
+                    seq[nseq++] = d;
+                    for (i32 j = 0; j < n; j++) if (!done[j] && src[j] == d) src[j] = t;
+                    readers[d] = 0;
+                    ready[nready++] = i;
+                    break;
+                }
             }
+            for (i32 i = 0; i < n; i++) { dstof[dst[i]] = 0; if (src[i] < nv0) readers[src[i]] = 0; }
             for (i32 i = 0; i < nseq; i += 2) {
                 i32 c = av_onew_(o, O_COPY);
                 f->ins[c].dst = seq[i];
@@ -8014,6 +8166,90 @@ static void av_ophicopies_(av_opt *o)
         }
         b = &o->b[k];
         for (i32 j = 0; j < nphi; j++) f->ins[b->ins[j]].op = O_NOP;
+    }
+}
+
+
+// the label a jump to label l ends at, through blocks that only jump
+static i32 av_ofinal_(av_opt *o, i32 *fwd, i32 l)
+{
+    i32 k = o->lblk[l];
+    for (i32 hops = 0; hops < 64 && fwd[k] >= 0 && fwd[k] != k; hops++) k = fwd[k];
+    return o->b[k].lbl;
+}
+
+// After phis are gone: jumps to blocks that only jump go straight to the
+// final target, and a block whose only predecessor jumps to it joins
+// that predecessor.
+static void av_osimplify_(av_opt *o)
+{
+    av_fn *f = o->f;
+    av_module *m = o->m;
+    i32 nb = o->nb;
+    // a block's sole jump target, or -1
+    i32 *fwd = NEW(m, nb, i32);
+    for (i32 k = 0; k < nb; k++) {
+        av_ob *b = &o->b[k];
+        fwd[k] = -1;
+        if (!k || (b->rpo < 0 && k)) continue;
+        i32 n = 0, last = -1;
+        for (i32 j = 0; j < b->n; j++) if (f->ins[b->ins[j]].op != O_NOP) { n++; last = b->ins[j]; }
+        if (n == 1 && f->ins[last].op == O_JMP) fwd[k] = o->lblk[f->ins[last].imm];
+        if (fwd[k] == 0) fwd[k] = -1;
+    }
+    #define FINAL(l) av_ofinal_(o, fwd, l)
+    for (i32 k = 0; k < nb; k++) {
+        av_ob *b = &o->b[k];
+        if (b->rpo < 0 && k) continue;
+        av_ins *t = &f->ins[b->ins[b->n - 1]];
+        if (t->op == O_JMP) t->imm = FINAL((i32)t->imm);
+        else if (t->op == O_BR) {
+            t->b = FINAL(t->b);
+            t->imm = FINAL((i32)t->imm);
+            if (t->b == t->imm) { t->op = O_JMP; t->imm = t->b; t->a = t->b = 0; }
+        } else if (t->op == O_SWITCH) {
+            t->b = FINAL(t->b);
+            i64 nc = f->pool[t->imm];
+            for (i64 c = 0; c < nc; c++) f->pool[t->imm + 2 + 2*c] = FINAL((i32)f->pool[t->imm + 2 + 2*c]);
+        }
+    }
+    #undef FINAL
+    // predecessor counts, and merging
+    i32 *npred = NEW(m, nb, i32);
+    for (i32 k = 0; k < nb; k++) {
+        av_ob *b = &o->b[k];
+        if (b->rpo < 0 && k) continue;
+        av_ins *t = &f->ins[b->ins[b->n - 1]];
+        if (t->op == O_JMP) npred[o->lblk[t->imm]]++;
+        else if (t->op == O_BR) { npred[o->lblk[t->b]]++; npred[o->lblk[t->imm]]++; }
+        else if (t->op == O_SWITCH) {
+            npred[o->lblk[t->b]] += 2;   // never merged
+            i64 nc = f->pool[t->imm];
+            for (i64 c = 0; c < nc; c++) npred[o->lblk[f->pool[t->imm + 2 + 2*c]]] += 2;
+        }
+    }
+    for (i32 k = 0; k < nb; k++) npred[k] += k == 0;
+    // address-taken labels (computed goto) keep their blocks
+    for (i32 k = 0; k < nb; k++) {
+        av_ob *b = &o->b[k];
+        if (b->rpo < 0 && k) continue;
+        for (;;) {
+            av_ins *t = &f->ins[b->ins[b->n - 1]];
+            if (t->op != O_JMP) break;
+            i32 s = o->lblk[t->imm];
+            if (s == k || s == 0 || npred[s] != 1 || (o->b[s].rpo < 0)) break;
+            av_ob *sb = &o->b[s];
+            b->n--;   // drop the jump
+            GROW(m, b->ins, b->n, b->c, b->n + sb->n);
+            for (i32 j = 0; j < sb->n; j++) b->ins[b->n++] = sb->ins[j];
+            sb->n = 0;
+            sb->rpo = -1;
+            npred[s] = 0;
+        }
+    }
+    // blocks that only jumped and now have no predecessors
+    for (i32 k = 1; k < nb; k++) {
+        if (fwd[k] >= 0 && npred[k] == 0) o->b[k].rpo = -1;
     }
 }
 
@@ -8047,6 +8283,136 @@ static void av_olayout_(av_opt *o)
     f->cins = total + 1;
 }
 
+
+// After layout: fold copies into the instructions that compute their
+// source, and address arithmetic into loads and stores.
+static void av_ofold_(av_module *m, av_fn *f, b32 debug)
+{
+    i32 nv = f->nvals;
+    i32 *nuse = NEW(m, nv, i32), *ndef = NEW(m, nv, i32), *defat = NEW(m, nv, i32);
+    av_uslots u;
+    for (i32 p = 0; p < f->nparams; p++) ndef[f->params[p]]++;
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        av_uslots_(f, in, &u);
+        for (i32 q = 0; q < u.n; q++) nuse[*u.v[q]]++;
+        for (i32 q = 0; q < u.np; q++) nuse[u.pp[q]]++;
+        i32 d = av_odef_(f, in);
+        if (d) { ndef[d]++; defat[d] = i; }
+    }
+    // whether v is used or defined in ins (lo, hi)
+    #define TOUCHED(VV, lo, hi, res) do { \
+        res = 0; \
+        for (i32 z = (lo) + 1; z < (hi) && !res; z++) { \
+            av_ins *w = &f->ins[z]; \
+            if (w->op == O_LABEL || w->op == O_ASM) { res = 1; break; } \
+            if (av_odef_(f, w) == (VV)) res = 1; \
+            av_uslots_(f, w, &u); \
+            for (i32 q = 0; q < u.n && !res; q++) res = *u.v[q] == (VV); \
+            for (i32 q = 0; q < u.np && !res; q++) res = u.pp[q] == (VV); \
+        } } while (0)
+    for (i32 j = 0; j < f->nins; j++) {
+        av_ins *in = &f->ins[j];
+        if (in->op == O_COPY) {
+            i32 x = in->dst, t = in->a;
+            av_value *vx = &f->vals[x], *vt = &f->vals[t];
+            if (vx->kind != V_REG || vt->kind != V_REG || vx->type != vt->type) continue;
+            if (ndef[t] != 1 || nuse[t] != 1 || (vt->flags & VF_PARAM)) continue;
+            if (debug && ((vx->flags | vt->flags) & VF_NAMED)) continue;
+            i32 i = defat[t];
+            if (i >= j || j - i > 64) continue;
+            av_ins *di = &f->ins[i];
+            if (di->op == O_PHI || di->op == O_NOP || di->dst != t) continue;
+            b32 hit;
+            TOUCHED(x, i, j, hit);
+            if (hit) continue;
+            di->dst = x;
+            in->op = O_NOP;
+            defat[x] = i;
+            ndef[t] = 0;
+            continue;
+        }
+        if ((in->op != O_LOAD && in->op != O_STORE) || in->idx || in->imm) continue;
+        if (av_isagg_(in->type) || in->type == AV_F80) continue;
+        i32 ad = in->a;
+        if (f->vals[ad].kind != V_REG || ndef[ad] != 1 || nuse[ad] != 1) continue;
+        if (in->op == O_STORE && in->b == ad) continue;
+        i32 i = defat[ad];
+        if (i >= j || j - i > 64) continue;
+        av_ins *di = &f->ins[i];
+        if (di->op != O_BIN || di->sub != B_ADD || di->dst != ad) continue;
+        if (debug && (f->vals[ad].flags & VF_NAMED)) continue;
+        i32 base = di->a, off = di->b;
+        if (f->vals[base].kind == V_INT) { i32 tt = base; base = off; off = tt; }
+        av_value *vo = &f->vals[off];
+        i32 idx = 0, sc = 0;
+        i64 disp = 0;
+        if (vo->kind == V_INT) {
+            if (!av_fits32_(vo->imm)) continue;
+            disp = vo->imm;
+        } else if (vo->kind == V_REG && ndef[off] == 1 && nuse[off] == 1 && defat[off] < i) {
+            av_ins *mi = &f->ins[defat[off]];
+            i32 k = -1;
+            if (mi->op == O_BIN && mi->dst == off && f->vals[mi->b].kind == V_INT
+                    && av_is64_(mi->type) && av_is64_(f->vals[mi->a].type)) {
+                i64 c = f->vals[mi->b].imm;
+                if (mi->sub == B_MUL) k = c == 1 ? 0 : c == 2 ? 1 : c == 4 ? 2 : c == 8 ? 3 : -1;
+                if (mi->sub == B_SHL && c >= 0 && c <= 3) k = (i32)c;
+            }
+            if (k >= 0 && f->vals[mi->a].kind == V_REG) {
+                b32 hit;
+                TOUCHED(mi->a, defat[off], j, hit);
+                if (hit) k = -1;
+            }
+            if (k >= 0) {
+                idx = mi->a;
+                sc = k;
+                mi->op = O_NOP;
+            } else if (av_is64_(vo->type)) {
+                idx = off;   // plain base + index
+            } else {
+                continue;
+            }
+            if (idx == off) {
+                b32 hit;
+                TOUCHED(off, i, j, hit);
+                if (hit) continue;
+            }
+        } else {
+            continue;
+        }
+        if (f->vals[base].kind == V_REG) {
+            b32 hit;
+            TOUCHED(base, i, j, hit);
+            if (hit) {
+                if (idx && idx != off) {   // undo the index fold
+                    f->ins[defat[off]].op = O_BIN;
+                }
+                continue;
+            }
+        } else if (f->vals[base].kind != V_SLOT && f->vals[base].kind != V_SYM) {
+            continue;
+        }
+        if (idx && f->vals[base].kind != V_REG) {
+            if (idx != off) f->ins[defat[off]].op = O_BIN;
+            continue;   // slot or symbol plus index: keep the add
+        }
+        in->a = base;
+        in->idx = idx;
+        in->scale = (u8)sc;
+        in->imm = disp;
+        di->op = O_NOP;
+    }
+    #undef TOUCHED
+    i32 w = 0;
+    for (i32 i = 0; i < f->nins; i++) {
+        if (f->ins[i].op == O_NOP) continue;
+        if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = w;
+        f->ins[w++] = f->ins[i];
+    }
+    f->nins = w;
+}
+
 // Drop removed instructions from the blocks, so phis stay at the front.
 static void av_ocompact_(av_opt *o)
 {
@@ -8058,7 +8424,9 @@ static void av_ocompact_(av_opt *o)
     }
 }
 
-static int av_optstop_ = 99;
+// for bisecting the optimizer: stop after a pass, or optimize only the
+// functions numbered first..last
+static int av_optstop_ = 99, av_optfirst_ = 0, av_optlast_ = 0x7fffffff, av_optcount_;
 static void av_optimize_(av_module *m, av_fn *f, b32 debug)
 {
     av_opt o = {0};
@@ -8068,14 +8436,17 @@ static void av_optimize_(av_module *m, av_fn *f, b32 debug)
     if (!av_oblocks_(&o)) return;
     av_oedges_(&o);
     av_odom_(&o);
-    av_ossa_(&o);
+    if (av_optstop_ > 0) av_ossa_(&o);
+    av_ofindmulti_(&o);
     if (av_optstop_ > 1) { av_osccp_(&o); av_ocompact_(&o); av_orecfg_(&o); }
     if (av_optstop_ > 2) { av_ocopies_(&o); av_ocompact_(&o); }
     if (av_optstop_ > 3) { av_ognn_(&o); av_ocopies_(&o); av_ocompact_(&o); }
     if (av_optstop_ > 4) av_olicm_(&o);
     if (av_optstop_ > 5) av_odce_(&o);
     av_ophicopies_(&o);
+    if (av_optstop_ != 50) av_osimplify_(&o);
     av_olayout_(&o);
+    if (av_optstop_ > 6) av_ofold_(m, f, debug);
 }
 
 static void av_genfn_(av_out *out, av_fn *f)
@@ -8092,8 +8463,8 @@ static void av_genfn_(av_out *out, av_fn *f)
     g->a.sec = text;
     if (!av_blocks_(g)) return;
     av_liveness_(g);
-    av_regalloc_(g);
     av_paramabi_(g);
+    av_regalloc_(g);
 
     av_dfn *df = PUSH(m, out->fns, out->nfns, out->cfns);
     g->dfn = df;
@@ -8678,7 +9049,8 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         }
         if (m->opt && !f->optimized) {
             f->optimized = 1;
-            av_optimize_(m, f, out->debug);
+            av_optcount_++;
+            if (av_optcount_ >= av_optfirst_ && av_optcount_ <= av_optlast_) av_optimize_(m, f, out->debug);
         }
     }
     if (m->errors) return 0;

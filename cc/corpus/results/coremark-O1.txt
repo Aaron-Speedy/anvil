@@ -1,0 +1,14 @@
+build_avcc=ok
+ctime_avcc=99
+build_gcc0=ok
+ctime_gcc0=297
+build_gcc2=ok
+ctime_gcc2=901
+build_clang2=ok
+ctime_clang2=700
+tests=0/1
+agree=yes
+rtime_avcc=2894
+rtime_gcc0=4719
+rtime_gcc2=1167
+rtime_clang2=950
