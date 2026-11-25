@@ -492,6 +492,32 @@ static Map vlasz;        // VLA semantic type -> I64 variable with its size
 static Map gnames;       // cp_sym -> link name
 static Map addrlabels;   // label statement -> index for computed goto
 static av_label brklbl, contlbl;
+
+// GNU C nested functions. A function whose variables nested functions
+// use keeps those variables in one stack block, its environment; a
+// nested function gets its parent's environment as the static chain
+// (anvil's av_chain, r10 as with gcc). Slot 0 of an environment holds
+// the function's own chain, so deeper functions can walk up. Taking a
+// nested function's address makes a trampoline (__avcc_tramp, emitted
+// into every module that needs it) when the parent starts.
+typedef struct Env Env;
+struct Env {
+    cp_sym *fn;
+    Env    *parent;
+    Map     off;       // variable or nested function (trampoline) -> offset + 1
+    Map     live;      // variables the parent really keeps there
+    int64_t size;
+    int     ntramp;
+    cp_sym *tramps[64];
+};
+static Map envs;               // function -> its Env
+static Env *curenv;            // of the function being compiled, or 0
+static av_val envp, chainv;    // its environment block; its static chain
+static cp_sym *curfnsym;
+static cp_node **nestq;        // nested definitions met in the body
+static int nnest, cnest;
+static int usetramp;           // the module needs __avcc_tramp
+static av_val trampkeep;       // where the first trampoline's address is kept
 static av_val gotovar;     // computed goto: the target's number
 static av_label gotolbl;   // and the one block that dispatches on it
 static av_val vlasp[256];          // stack saves of blocks holding VLAs
@@ -575,6 +601,11 @@ static char const *linkname(cp_sym *s)
 // ---------------------------------------------------------------- lvalues
 
 static int isatomicq(cp_type *t);
+static av_val upaddr(cp_sym *v);
+static cp_sym *ownerof(cp_sym *v);
+static av_val nestaddr(cp_sym *fn);
+static av_val envof(cp_sym *fn);
+static void envexit(void);
 
 enum { LV_VAR, LV_MEM, LV_BIT };
 typedef struct { int k; av_val p; cp_type *t; int64_t boff; int bw; } LV;
@@ -691,6 +722,17 @@ static LV lval(cp_node *e)
             lv.p = av_var(F, vty(e->ty, e));
             return lv;
         }
+        if (s->func && s->kind == CP_SYM_FUNC) {   // a nested function
+            lv.p = nestaddr(s);
+            return lv;
+        }
+        if (ownerof(s) && !mapget(&gnames, s)) {   // a variable of an enclosing function
+            av_val a = upaddr(s);
+            if (a.id) {
+                lv.p = a;
+                return lv;
+            }
+        }
         lv.p = av_sym(F, avs(linkname(s)));
         return lv;
     }
@@ -775,7 +817,7 @@ static av_val addr(cp_node *e)
     }
     case CP_E_IDENT: {
         cp_sym *s = e->ref ? e->ref->sym : 0;
-        if (s && s->kind == CP_SYM_FUNC) return av_sym(F, avs(linkname(s)));
+        if (s && s->kind == CP_SYM_FUNC) return s->func ? nestaddr(s) : av_sym(F, avs(linkname(s)));
         if (!s && (startswith(e->text, "__func__") || startswith(e->text, "__FUNCTION__")
                    || startswith(e->text, "__PRETTY_FUNCTION__"))) {
             cp_sym *fs = curfn->list->sym;
@@ -1155,7 +1197,11 @@ static av_val call(cp_node *e)
     cp_type *ft = isptr(ct) ? ptarget(ct) : ct;
     av_val callee;
     cp_sym *cs = c->kind == CP_E_IDENT && c->ref ? c->ref->sym : 0;
-    if (cs && cs->kind == CP_SYM_FUNC) callee = av_sym(F, avs(linkname(cs)));
+    av_val chain = AV_NONE;
+    if (cs && cs->kind == CP_SYM_FUNC && cs->func) {   // a nested function: pass the chain
+        callee = av_sym(F, avs(linkname(cs)));
+        chain = envof(cs->func);
+    } else if (cs && cs->kind == CP_SYM_FUNC) callee = av_sym(F, avs(linkname(cs)));
     else if (c->kind == CP_E_IDENT && !c->ref) {
         callee = av_sym(F, avs(xstrdup(c->text.data, (size_t)c->text.len)));   // implicit
     } else callee = rval(c);
@@ -1178,7 +1224,7 @@ static av_val call(cp_node *e)
     }
     cp_type *rt = ft && ft->kind == CP_T_FUNC ? ST(ft->base) : 0;
     av_type art = isvoid(rt) ? AV_VOID : isrec(rt) ? rect(rt, e) : sty(rt, e);
-    r = av_call(F, callee, art, n, args);
+    r = chain.id ? av_callc(F, callee, chain, art, n, args) : av_call(F, callee, art, n, args);
     free(args);
     if (isrec(rt)) return av_addrof(F, r);
     if (isvoid(rt)) return av_int(F, AV_I32, 0);
@@ -2465,6 +2511,11 @@ static void localdecl(cp_node *d)
             evalvla(m->type);
             l->mem = 1;
             l->v = av_alloca(F, sizeval(t, m), 16);
+        } else if (curenv && mapget(&curenv->off, s)) {   // used by nested functions
+            evalvla(m->type);
+            l->mem = 1;
+            l->v = av_add(F, envp, I64((intptr_t)mapget(&curenv->off, s) - 1));
+            mapput(&curenv->live, s, (void *)1);
         } else if (!isagg(t) && !(s->flags & CP_YF_ADDRTAKEN) && !returns_twice
                    && !isvolatile(m->ty)) {
             evalvla(m->type);
@@ -2560,14 +2611,20 @@ static void retstmt(cp_node *s)
 {
     if (isvoid(fnret)) {
         if (s->a) discard(s->a);
+        envexit();
         av_ret(F, AV_NONE);
     } else if (!s->a) {
+        envexit();
         if (isrec(fnret)) av_ret(F, av_load(F, rect(fnret, s), av_local(F, rect(fnret, s))));
         else av_ret(F, zero(sty(fnret, s)));
     } else if (isrec(fnret)) {
-        av_ret(F, av_load(F, rect(fnret, s), rval(s->a)));
+        av_val v = av_load(F, rect(fnret, s), rval(s->a));
+        envexit();
+        av_ret(F, v);
     } else {
-        av_ret(F, cvt(rval(s->a), s->a->ty, fnret, s));
+        av_val v = cvt(rval(s->a), s->a->ty, fnret, s);
+        envexit();
+        av_ret(F, v);
     }
     deadend();
 }
@@ -2793,6 +2850,10 @@ static void stmt(cp_node *s)
         av_place(F, lbl(s));
         stmt(s->a);
         return;
+    case CP_D_FUNC:   // a nested function: compiled after this one
+        if (nnest == cnest) nestq = realloc(nestq, sizeof(*nestq) * (size_t)(cnest = cnest*2 + 8));
+        nestq[nnest++] = s;
+        return;
     case CP_S_GOTO:
         if (s->ref) av_jmp(F, lbl(s->ref));
         else error(s, "goto to an unknown label");
@@ -2868,6 +2929,199 @@ static int32_t prescan(void *ctx, cp_node *n, cp_node *parent)
     return 1;
 }
 
+// ---------------------------------------------------------------- nested functions
+
+static cp_sym *scanfn;
+static Env *scanenv;
+static Map paramfn;   // parameter -> its function (cparse's func is the enclosing one)
+
+static cp_type *functype(cp_type *syn);
+
+static void regparams(cp_node *d)
+{
+    cp_node *decl = d->list;
+    if (!decl || !decl->sym) return;
+    cp_type *syn = functype(decl->type);
+    for (cp_node *p = syn ? syn->params : 0; p; p = p->next) {
+        if (p->kind != CP_D_DECL) continue;
+        for (cp_node *m = p->list; m; m = m->next) {
+            if (m->kind == CP_D_DECLARATOR && m->sym) mapput(&paramfn, m->sym, decl->sym);
+        }
+    }
+    for (cp_node *k = d->b; k; k = k->next) {   // K&R declarations
+        for (cp_node *m = k->list; m; m = m->next) {
+            if (m->kind == CP_D_DECLARATOR && m->sym) mapput(&paramfn, m->sym, decl->sym);
+        }
+    }
+}
+
+static cp_sym *ownerof(cp_sym *v)
+{
+    cp_sym *f = v->kind == CP_SYM_PARAM ? mapget(&paramfn, v) : 0;
+    return f ? f : v->func;
+}
+
+static void envadd(Env *e, cp_sym *v, int64_t size, int64_t align)
+{
+    if (mapget(&e->off, v)) return;
+    if (e->size < 8) e->size = 8;   // slot 0: the function's own chain
+    if (align < 1) align = 1;
+    e->size = (e->size + align - 1) & -align;
+    mapput(&e->off, v, (void *)(intptr_t)(e->size + 1));
+    e->size += size > 0 ? size : 1;
+}
+
+// inside a nested function: what it uses of scanfn
+static int32_t capwalk(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)ctx;
+    if (n->kind != CP_E_IDENT || !n->ref || !n->ref->sym) return 1;
+    cp_sym *v = n->ref->sym;
+    if (ownerof(v) != scanfn) return 1;
+    if (v->kind == CP_SYM_VAR || v->kind == CP_SYM_PARAM) {
+        cp_type *t = ST(v->ty);
+        if (t && !isvla(t)) envadd(scanenv, v, t->size, t->align);
+    } else if (v->kind == CP_SYM_FUNC && !(parent && parent->kind == CP_E_CALL && parent->a == n)) {
+        envadd(scanenv, v, 8, 8);   // its trampoline
+    }
+    return 1;
+}
+
+// the body of scanfn: nested definitions, and nested functions whose
+// address it takes itself
+static int32_t nestwalk(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)ctx;
+    if (n->kind == CP_D_FUNC) {
+        cp_sym *f = n->list ? n->list->sym : 0;
+        if (f && !mapget(&gnames, f)) {
+            static int seq;
+            mapput(&gnames, f, fmt("%.*s.%.*s.%d", (int)scanfn->name.len, scanfn->name.data,
+                                    (int)f->name.len, f->name.data, ++seq));
+        }
+        scanenv->size = scanenv->size < 8 ? 8 : scanenv->size;   // has nested functions
+        regparams(n);
+        cp_walk(n->a, capwalk, 0);
+        return 0;
+    }
+    if (n->kind == CP_E_IDENT && n->ref && n->ref->sym && n->ref->sym->kind == CP_SYM_FUNC
+            && n->ref->sym->func == scanfn && !(parent && parent->kind == CP_E_CALL && parent->a == n)) {
+        envadd(scanenv, n->ref->sym, 8, 8);
+    }
+    return 1;
+}
+
+// the environment of function fn, which must enclose the current one
+static av_val envof(cp_sym *fn)
+{
+    if (curenv && curenv->fn == fn) return envp;
+    Env *e = curenv ? curenv->parent : (Env *)mapget(&envs, curfnsym ? curfnsym->func : 0);
+    av_val p = chainv;
+    while (e && e->fn != fn) {
+        p = av_load(F, AV_PTR, p);   // slot 0: that function's own chain
+        e = e->parent;
+    }
+    return p;
+}
+
+// a variable or trampoline of an enclosing function: its address, or none
+static av_val upaddr(cp_sym *v)
+{
+    cp_sym *own = ownerof(v);
+    if (!own || own == curfnsym || !chainv.id) return AV_NONE;
+    Env *e = mapget(&envs, own);
+    if (!e) return AV_NONE;
+    intptr_t off = (intptr_t)mapget(&e->off, v);
+    if (!off || (v->kind != CP_SYM_FUNC && !mapget(&e->live, v))) return AV_NONE;
+    return av_add(F, envof(own), I64(off - 1));
+}
+
+// a nested function's address: its trampoline
+static av_val nestaddr(cp_sym *fn)
+{
+    if (fn->func == curfnsym && curenv) {
+        intptr_t off = (intptr_t)mapget(&curenv->off, fn);
+        if (off) return av_load(F, AV_PTR, av_add(F, envp, I64(off - 1)));
+    }
+    av_val a = upaddr(fn);
+    return a.id ? av_load(F, AV_PTR, a) : av_sym(F, avs(linkname(fn)));
+}
+
+// __avcc_tramp(fn, chain): 32 bytes of code, mov r10, chain; mov r11, fn;
+// jmp r11, from a per-thread pool of executable pages. __avcc_trampfree
+// gives back everything from a trampoline on (they are made and freed in
+// call order).
+static void emittramp(void)
+{
+    av_data *d;
+    char const *vars[2] = {"__avcc_trampnext", "__avcc_trampend"};
+    for (int i = 0; i < 2; i++) {
+        d = av_global(M, avs(vars[i]), AV_STATIC | AV_TLS);
+        av_dzero(d, 8);
+    }
+    av_fn *f = av_func(M, AV_S("__avcc_tramp"), AV_PTR);
+    av_symflags(M, AV_S("__avcc_tramp"), AV_STATIC);
+    av_val fn = av_param(f, AV_PTR), ch = av_param(f, AV_PTR);
+    av_val nx = av_sym(f, AV_S("__avcc_trampnext")), en = av_sym(f, AV_S("__avcc_trampend"));
+    av_val p = av_load(f, AV_PTR, nx);
+    av_if(f, av_ugt(f, av_add(f, p, av_int(f, AV_I64, 32)), av_load(f, AV_PTR, en)));
+        av_val args[6] = {av_int(f, AV_PTR, 0), av_int(f, AV_I64, 65536), av_int(f, AV_I32, 7),
+                          av_int(f, AV_I32, 0x22), av_int(f, AV_I32, -1), av_int(f, AV_I64, 0)};
+        av_val q = av_call(f, av_sym(f, AV_S("mmap")), AV_PTR, 6, args);
+        av_store(f, en, av_add(f, q, av_int(f, AV_I64, 65536)));
+        av_set(f, p, q);
+    av_end(f);
+    av_store(f, nx, av_add(f, p, av_int(f, AV_I64, 32)));
+    av_store(f, p, av_int(f, AV_U16, 0xba49));                       // mov r10, imm64
+    av_store(f, av_add(f, p, av_int(f, AV_I64, 2)), ch);
+    av_store(f, av_add(f, p, av_int(f, AV_I64, 10)), av_int(f, AV_U16, 0xbb49));   // mov r11, imm64
+    av_store(f, av_add(f, p, av_int(f, AV_I64, 12)), fn);
+    av_store(f, av_add(f, p, av_int(f, AV_I64, 20)), av_int(f, AV_I32, 0xe3ff41));  // jmp r11
+    av_ret(f, p);
+    f = av_func(M, AV_S("__avcc_trampfree"), AV_VOID);
+    av_symflags(M, AV_S("__avcc_trampfree"), AV_STATIC);
+    p = av_param(f, AV_PTR);
+    nx = av_sym(f, AV_S("__avcc_trampnext"));
+    av_if(f, av_ne(f, p, av_int(f, AV_PTR, 0)));
+        av_store(f, nx, p);
+    av_end(f);
+    av_ret(f, AV_NONE);
+}
+
+// at entry: the environment, and the trampolines of nested functions
+static void enventer(void)
+{
+    if (!curenv) return;
+    envp = av_local(F, av_opaque(M, curenv->size > 8 ? curenv->size : 8, 16));
+    if (chainv.id) av_store(F, envp, chainv);
+    curenv->ntramp = 0;
+    for (size_t i = 0; i < curenv->off.cap; i++) {
+        cp_sym *v = (cp_sym *)curenv->off.e[i].k;
+        if (!v || v->kind != CP_SYM_FUNC || curenv->ntramp == 64) continue;
+        curenv->tramps[curenv->ntramp++] = v;
+    }
+    for (int i = 0; i < curenv->ntramp; i++) {
+        cp_sym *v = curenv->tramps[i];
+        intptr_t off = (intptr_t)mapget(&curenv->off, v);
+        av_val args[2] = {av_sym(F, avs(linkname(v))), envp};
+        av_val t = av_call(F, av_sym(F, AV_S("__avcc_tramp")), AV_PTR, 2, args);
+        if (!i) {   // where to free from at exit
+            trampkeep = av_local(F, AV_PTR);
+            av_store(F, trampkeep, t);
+        }
+        av_store(F, av_add(F, envp, I64(off - 1)), t);
+        usetramp = 1;
+    }
+}
+
+// before every return: free the trampolines
+static void envexit(void)
+{
+    if (!curenv || !curenv->ntramp) return;
+    av_val a = av_load(F, AV_PTR, trampkeep);
+    av_call(F, av_sym(F, AV_S("__avcc_trampfree")), AV_VOID, 1, &a);
+}
+
 static cp_type *functype(cp_type *syn)
 {
     while (syn && syn->kind != CP_T_FUNC) syn = syn->base;
@@ -2888,8 +3142,22 @@ static void funcdef(cp_node *d)
         av_dtype d = dtype(fnret);
         if (d > 0) av_dt_return(F, d);
     }
-    if (s->linkage == CP_LINK_INTERNAL) av_symflags(M, avs(name), AV_STATIC);
+    if (s->linkage == CP_LINK_INTERNAL || s->func) av_symflags(M, avs(name), AV_STATIC);
     else if (d->flags & CP_SC_INLINE) av_symflags(M, avs(name), AV_WEAK);
+    // nested functions: the environment, and the chain from the parent
+    curfnsym = s;
+    chainv = s->func ? av_chain(F) : AV_NONE;
+    Env *env = xalloc(sizeof(*env));
+    memset(env, 0, sizeof(*env));
+    env->fn = s;
+    env->parent = s->func ? mapget(&envs, s->func) : 0;
+    scanfn = s;
+    scanenv = env;
+    regparams(d);
+    cp_walk(d->a, nestwalk, 0);
+    curenv = env->size ? env : 0;
+    if (curenv) mapput(&envs, s, env);
+    nnest = 0;
     mapclear(&locals);
     mapclear(&labels);
     mapclear(&vlasz);
@@ -2932,6 +3200,7 @@ static void funcdef(cp_node *d)
         pv[i] = av_param(F, at);
     }
     if (ft->flags & CP_TF_VARIADIC) av_variadic(F);
+    enventer();
     for (int i = 0; i < np; i++) {
         cp_node *m = ps[i];
         cp_sym *ps_ = m->sym;
@@ -2940,7 +3209,17 @@ static void funcdef(cp_node *d)
         Local *l = xalloc(sizeof(*l));
         av_str nm = {(char *)ps_->name.data, ps_->name.len};
         av_val v = pv[i];
-        if (t && isrec(t)) {
+        intptr_t eo = curenv ? (intptr_t)mapget(&curenv->off, ps_) : 0;
+        if (eo) {   // used by nested functions: kept in the environment
+            l->mem = 1;
+            l->v = av_add(F, envp, I64(eo - 1));
+            if (t && isrec(t)) av_copy(F, l->v, av_addrof(F, v), rect(t, m));
+            else {
+                if (kr && t && !isarr(t)) v = mcvt(v, defpromote(t, m), mt(t, m));
+                av_store(F, l->v, v);
+            }
+            mapput(&curenv->live, ps_, (void *)1);
+        } else if (t && isrec(t)) {
             l->mem = 1;
             l->v = av_addrof(F, v);
         } else {
@@ -2969,6 +3248,7 @@ static void funcdef(cp_node *d)
     gotovar = AV_NONE;
     stmt(d->a);
     // falling off the end
+    envexit();
     if (isvoid(fnret)) av_ret(F, AV_NONE);
     else if (isrec(fnret)) av_ret(F, av_load(F, rt, av_local(F, rt)));
     else av_ret(F, zero(rt));
@@ -2991,7 +3271,14 @@ static void funcdef(cp_node *d)
         free(ls);
     }
     F = 0;
+    // then the nested functions met in the body
+    int nq = nnest;
+    cp_node **q = xalloc(sizeof(*q) * (size_t)(nq + 1));
+    memcpy(q, nestq, sizeof(*q) * (size_t)nq);
+    for (int i = 0; i < nq; i++) funcdef(q[i]);
+    free(q);
 }
+
 
 // ---------------------------------------------------------------- translation units
 
@@ -3081,9 +3368,12 @@ static int compileunit(void)
         }
     }
     for (int i = 0; i < nwork; i++) cp_walk(work[i]->a, needwalk, 0);
+    usetramp = 0;
+    mapclear(&envs);
     for (cp_node *d = U->decls; d; d = d->next) {
         if (d->kind == CP_D_FUNC && d->list && mapget(&needed, d->list->sym)) funcdef(d);
     }
+    if (usetramp) emittramp();
     return !nerrors;
 }
 

@@ -203,6 +203,9 @@ av_fn  *av_func(av_module *, av_str name, av_type ret);
 av_val  av_param(av_fn *, av_type);
 // The function takes "..." after its parameters.
 void    av_variadic(av_fn *);
+// The function's static chain (GNU C nested functions): a PTR that
+// callers pass with av_callc, in r10 as gcc does.
+av_val  av_chain(av_fn *);
 
 av_val  av_int(av_fn *, av_type, int64_t);    // integer constant
 av_val  av_float(av_fn *, av_type, double);   // F32, F64 or F80 constant
@@ -314,6 +317,8 @@ av_val av_addrof(av_fn *, av_val agg);
 // argument types are the types of the values passed; aggregates are
 // passed by value as C does. AV_ARGS(a, b, ...) expands to "n, array".
 av_val av_call(av_fn *, av_val callee, av_type ret, int32_t n, av_val const *args);
+// A call that also passes a static chain (see av_chain).
+av_val av_callc(av_fn *, av_val callee, av_val chain, av_type ret, int32_t n, av_val const *args);
 #define AV_ARGS(...) \
     (int32_t)(sizeof((av_val[]){__VA_ARGS__})/sizeof(av_val)), (av_val[]){__VA_ARGS__}
 
@@ -683,7 +688,7 @@ typedef struct {
 } av_value;
 
 enum { V_NONE, V_REG, V_INT, V_FLT, V_SYM, V_SLOT };
-enum { VF_PARAM = 1, VF_NAMED = 2 };
+enum { VF_PARAM = 1, VF_NAMED = 2, VF_CHAIN = 4 };
 
 typedef struct {
     u8      op;
@@ -774,6 +779,8 @@ struct av_module {
     i32         nanon;
     i32         nfntags;
     i32         opt;         // optimization level
+    void     *(*jittlsfn)(void *);   // JIT: this thread's TLS block (hosted layer)
+    void       *jittlsctx;
     struct av_dt *dts;  i32 ndts, cdts;      // debug types
     struct av_dglobal *dglobals; i32 ndglobals, cdglobals;
 };
@@ -1774,6 +1781,18 @@ av_val av_param(av_fn *f, av_type t)
     return av_mkh_(f, v);
 }
 
+av_val av_chain(av_fn *f)
+{
+    FGUARD(f, AV_NONE);
+    for (i32 p = 0; p < f->nparams; p++) {
+        if (f->vals[f->params[p]].flags & VF_CHAIN) return av_mkh_(f, f->params[p]);
+    }
+    i32 v = av_newval_(f, AV_PTR, V_REG);
+    f->vals[v].flags |= VF_PARAM | VF_CHAIN;
+    *PUSH(f->m, f->params, f->nparams, f->cparams) = v;
+    return av_mkh_(f, v);
+}
+
 void av_variadic(av_fn *f)
 {
     if (f) f->variadic = 1;
@@ -2448,6 +2467,17 @@ av_val av_addrof(av_fn *f, av_val agg)
 }
 
 // Calls
+
+av_val av_callc(av_fn *f, av_val callee, av_val chain, av_type ret, int32_t n, av_val const *args)
+{
+    FGUARD(f, AV_NONE);
+    i32 c = av_use_(f, chain, "av_callc");
+    if (!c) return AV_NONE;
+    i32 nins = f->nins;
+    av_val r = av_call(f, callee, ret, n, args);
+    if (f->nins > nins && f->ins[f->nins - 1].op == O_CALL) f->ins[f->nins - 1].idx = c;
+    return r;
+}
 
 av_val av_call(av_fn *f, av_val callee, av_type ret, int32_t n, av_val const *args)
 {
@@ -3793,6 +3823,7 @@ typedef struct {
     av_dfn    *fns;   i32 nfns, cfns;
     b32        debug;
     b32        jit;
+    i32        tlsstub[16];   // JIT: thread-local address stubs (object symbol + 1)
 } av_out;
 
 typedef struct {
@@ -3882,8 +3913,9 @@ static i32 av_uses_(av_cg *g, av_ins *in)
         return g->ntmp;
     }
     case O_CALL:
-        GROW(m, g->tmp, g->ntmp, g->ctmp, (i32)in->imm + 1);
+        GROW(m, g->tmp, g->ntmp, g->ctmp, (i32)in->imm + 2);
         g->tmp[g->ntmp++] = in->a;
+        if (in->idx) g->tmp[g->ntmp++] = in->idx;
         for (i64 k = 0; k < in->imm; k++) g->tmp[g->ntmp++] = (i32)g->f->pool[in->b + k];
         return g->ntmp;
     case O_LABEL: case O_JMP: case O_UNREACH:
@@ -4323,6 +4355,10 @@ static void av_paramabi_(av_cg *g)
         av_type t = f->vals[v].type;
         av_pabi *pa = &g->pabi[p];
         pa->reg[0] = pa->reg[1] = -1;
+        if (f->vals[v].flags & VF_CHAIN) {   // the static chain
+            pa->reg[0] = R10;
+            continue;
+        }
         av_abi ab = av_classify_(g->m, t);
         i32 ni = 0, ns = 0;
         for (i32 k = 0; k < ab.n; k++) ab.cls[k] == CL_INT ? ni++ : ns++;
@@ -4382,6 +4418,27 @@ static void av_symaddr_(av_cg *g, i32 r, i32 s, i64 add)
     av_module *m = g->m;
     av_asm *a = &g->a;
     i32 os = g->out->symmap[s];
+    if ((m->syms[s].flags & AV_TLS) && g->out->jit && m->jittlsfn) {
+        // a stub puts this thread's TLS block in r; the offset comes from
+        // the image's TLS template
+        av_out *out = g->out;
+        if (!out->tlsstub[r]) {
+            char nm[24] = ".Ltlsstub";
+            nm[9] = (char)('a' + r);
+            nm[10] = 0;
+            out->tlsstub[r] = av_addsym_(m, &out->o, av_strdup_(m, av_cstr_(nm)), STB_LOCAL,
+                                         STT_FUNC, out->stext, 0, 0) + 1;
+        }
+        av_e1_(a, 0xe8);
+        av_addrel_(m, a->sec, a->b->len, R_X86_64_PC32, out->tlsstub[r] - 1, -4);
+        av_e4_(a, 0);
+        av_rm x = av_M_(r, 0);
+        x.sym = os;
+        x.disp = (i32)add;
+        x.rtype = R_X86_64_DTPOFF32;
+        av_lea_(a, r, x);
+        return;
+    }
     if (m->syms[s].flags & AV_TLS) {
         if (g->out->jit) av_cgerr_(g, -1, "thread-local %S is not supported by the JIT",
                                    m->syms[s].name);
@@ -5398,6 +5455,17 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
     // register to register moves first, as one parallel move (a cycle is
     // broken through rax or xmm15); then the rest, which read no registers
     i32 md[24], ms[24], nm = 0;
+    b32 chainreg = 0;
+    if (in->idx) {   // the static chain goes in r10
+        if (f->vals[in->idx].kind == V_REG && g->reg[in->idx] >= 0) {
+            if (g->reg[in->idx] != R10) {
+                md[nm] = R10;
+                ms[nm++] = g->reg[in->idx];
+            }
+        } else {
+            chainreg = 1;
+        }
+    }
     for (i32 i = 0; i < np; i++) {
         av_piece *p = &pc[i];
         p->staged = 0;
@@ -5430,6 +5498,7 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
         ms[pick] = ms[--nm];
     }
     if (retmem) av_lea_(a, RDI, av_slotrm_(g, in->dst, 0));
+    if (chainreg) av_ldi_(g, R10, in->idx);
     for (i32 i = 0; i < np; i++) {
         av_piece *p = &pc[i];
         if (p->reg < 0 || p->staged) continue;
@@ -6902,6 +6971,7 @@ static void av_uslots_(av_fn *f, av_ins *in, av_uslots *u)
     case O_LABEL: case O_JMP: case O_UNREACH: case O_NOP: case O_SPSAVE: return;
     case O_CALL:
         u->v[u->n++] = &in->a;
+        if (in->idx) u->v[u->n++] = &in->idx;
         u->pp = &f->pool[in->b];
         u->np = (i32)in->imm;
         return;
@@ -9027,6 +9097,52 @@ static i32 av_secsym_(av_out *out, i32 sec)
 }
 
 // Compile the module into out.o. Returns 0 on error.
+
+// JIT thread-local stubs: r = the calling thread's TLS block, every other
+// register (and xmm) kept.
+static void av_tlsstubs_(av_out *out)
+{
+    av_module *m = out->m;
+    av_osec *text = &out->o.secs[out->stext];
+    av_asm a = {m, &text->b, text};
+    static const u8 save[] = {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11};
+    for (i32 r = 0; r < 16; r++) {
+        if (!out->tlsstub[r]) continue;
+        while (text->b.len & 15) av_e1_(&a, 0x90);
+        out->o.syms[out->tlsstub[r] - 1].value = text->b.len;
+        av_e1_(&a, 0x55);                                  // push rbp
+        av_mov_rr_(&a, 8, RBP, RSP);
+        av_alui_(&a, 4, 8, av_R_(RSP), -16);               // and rsp, -16
+        i32 n = 0;
+        for (i32 k = 0; k < 9; k++) {
+            if (save[k] == r) continue;
+            if (save[k] & 8) av_e1_(&a, 0x41);
+            av_e1_(&a, (u8)(0x50 + (save[k] & 7)));       // push
+            n++;
+        }
+        if (n & 1) av_alui_(&a, 5, 8, av_R_(RSP), 8);
+        av_alui_(&a, 5, 8, av_R_(RSP), 256);
+        for (i32 k = 0; k < 16; k++) av_sse_(&a, 0xf3, 0, 0x0f7f, XMM0 + k, av_M_(RSP, 16*k));
+        av_movi_(&a, 8, RDI, (i64)(uintptr_t)m->jittlsctx);
+        void *(*fn)(void *) = m->jittlsfn;
+        i64 fa;
+        av_cpy_(&fa, &fn, 8);
+        av_movi_(&a, 8, RAX, fa);
+        av_enc_(&a, 0, 0, 0, 0xff, 2, av_R_(RAX), 0);     // call rax
+        if (r != RAX) av_mov_rr_(&a, 8, r, RAX);
+        for (i32 k = 0; k < 16; k++) av_sse_(&a, 0xf3, 0, 0x0f6f, XMM0 + k, av_M_(RSP, 16*k));
+        av_alui_(&a, 0, 8, av_R_(RSP), 256 + (n & 1) * 8);
+        for (i32 k = 8; k >= 0; k--) {
+            if (save[k] == r) continue;
+            if (save[k] & 8) av_e1_(&a, 0x41);
+            av_e1_(&a, (u8)(0x58 + (save[k] & 7)));       // pop
+        }
+        av_mov_rr_(&a, 8, RSP, RBP);
+        av_e1_(&a, 0x5d);                                  // pop rbp
+        av_e1_(&a, 0xc3);
+    }
+}
+
 static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 {
     out->m = m;
@@ -9108,6 +9224,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 
     for (av_fn *f = m->fns; f; f = f->next) av_genfn_(out, f);
     if (m->errors) return 0;
+    av_tlsstubs_(out);
     av_ehframe_(out);
     if (out->debug) {
         i32 si = av_addsec_(m, o, ".debug_info", SHT_PROGBITS, 0, 1);
@@ -9466,7 +9583,7 @@ static b32 av_readobj_(av_module *m, av_str in, av_obj *o, av_str name)
 enum {
     LS_TEXT, LS_PLT, LS_INTERP, LS_HASH, LS_DYNSYM, LS_DYNSTR, LS_RELADYN,
     LS_RODATA, LS_EHFRAME, LS_TDATA, LS_TBSS, LS_INITARRAY, LS_FINIARRAY,
-    LS_DYNAMIC, LS_GOT, LS_DATA, LS_BSS, LS_NALLOC,
+    LS_DYNAMIC, LS_GOT, LS_DATA, LS_BSS, LS_EHHDR, LS_NALLOC,
 };
 
 typedef struct {
@@ -9805,6 +9922,7 @@ static b32 av_linkprep_(av_image *L)
         {".got", SHT_PROGBITS, SHF_ALLOC|SHF_WRITE},
         {".data", SHT_PROGBITS, SHF_ALLOC|SHF_WRITE},
         {".bss", SHT_NOBITS, SHF_ALLOC|SHF_WRITE},
+        {".eh_frame_hdr", SHT_PROGBITS, SHF_ALLOC},
     };
     for (i32 k = 0; k < L->nsecs; k++) {
         ls[k].align = 1;
@@ -9866,17 +9984,32 @@ static b32 av_linkprep_(av_image *L)
         av_putz_(m, eh, 8);
         ls[LS_EHFRAME].align = ls[LS_EHFRAME].align < 8 ? 8 : ls[LS_EHFRAME].align;
     }
-    if (ls[LS_EHFRAME].b.len) av_putz_(m, &ls[LS_EHFRAME].b, 4);   // terminator
+    if (ls[LS_EHFRAME].b.len) {
+        av_putz_(m, &ls[LS_EHFRAME].b, 4);   // terminator
+        // .eh_frame_hdr: a sorted table of the FDEs, filled after relocation
+        i32 nfde = 0;
+        av_buf *eh = &ls[LS_EHFRAME].b;
+        for (iz at = 0; at + 8 <= eh->len;) {
+            u32 len = (u32)av_rd_(eh->data + at, 4);
+            if (!len || len == 0xffffffffu) break;
+            if (av_rd_(eh->data + at + 4, 4)) nfde++;
+            at += 4 + (iz)len;
+        }
+        if (!L->jit) {
+            av_putz_(m, &ls[LS_EHHDR].b, 12 + 8*(iz)nfde);
+            ls[LS_EHHDR].align = 4;
+        }
+    }
     // PLT and GOT contents are filled when relocating
     av_putz_(m, &ls[LS_PLT].b, 8*(iz)L->nplt);
     av_putz_(m, &ls[LS_GOT].b, 8*(iz)L->ngot);
     ls[LS_PLT].align = ls[LS_GOT].align = 8;
     if (ls[LS_TDATA].b.len || ls[LS_TBSS].size) {
-        if (L->jit) {
-            av_lerr_(L, "thread-local storage is not supported by the JIT");
+        if (L->jit && !m->jittlsfn) {
+            av_lerr_(L, "thread-local storage is not supported by this JIT");
             return 0;
         }
-        if (!L->dynamic) {
+        if (!L->dynamic && !L->jit) {
             av_lerr_(L, "thread-local storage needs a dynamically linked executable");
             return 0;
         }
@@ -9976,7 +10109,7 @@ static b32 av_linkprep_(av_image *L)
     // addresses (relative to the base)
     u64 page = 0x1000, a = 0;
     static const i32 rorder[] = {LS_INTERP, LS_HASH, LS_DYNSYM, LS_DYNSTR, LS_RELADYN,
-                                 LS_RODATA, LS_EHFRAME};
+                                 LS_RODATA, LS_EHFRAME, LS_EHHDR};
     static const i32 xorder[] = {LS_TEXT, LS_PLT};
     static const i32 worder[] = {LS_TDATA, LS_TBSS, LS_INITARRAY, LS_FINIARRAY, LS_DYNAMIC,
                                  LS_GOT, LS_DATA, LS_BSS};
@@ -9984,7 +10117,7 @@ static b32 av_linkprep_(av_image *L)
     for (i32 pass = 0; pass < 3; pass++) {
         i32 const *ord = L->jit ? (pass == 0 ? xorder : pass == 1 ? rorder : worder)
                                 : (pass == 0 ? rorder : pass == 1 ? xorder : worder);
-        i32 n = L->jit ? (pass == 0 ? 2 : pass == 1 ? 7 : 8) : (pass == 0 ? 7 : pass == 1 ? 2 : 8);
+        i32 n = L->jit ? (pass == 0 ? 2 : pass == 1 ? 8 : 8) : (pass == 0 ? 8 : pass == 1 ? 2 : 8);
         if (pass) a = av_align_(a, page);
         for (i32 i = 0; i < n; i++) {
             av_lsec *s = &ls[ord[i]];
@@ -10145,6 +10278,10 @@ static b32 av_linkapply_(av_image *L, u64 base)
                 case R_X86_64_PC16: v = S + (u64)A - P; n = 2; break;
                 case R_X86_64_PC8:  v = S + (u64)A - P; n = 1; break;
                 case R_X86_64_TPOFF32:
+                    if (L->jit) {   // JIT code reaches TLS only through its stubs
+                        av_lerr_(L, "%S: thread-local access the JIT cannot do", o->name);
+                        continue;
+                    }
                     v = S - base - L->tlsaddr - L->tlsend + (u64)A; n = 4; sgn = 1; break;
                 case R_X86_64_TPOFF64:
                     v = S - base - L->tlsaddr - L->tlsend + (u64)A; n = 8; break;
@@ -10495,6 +10632,10 @@ static av_str av_writeexe_(av_image *L, u64 entry)
         PH(7, 4, ls[LS_TDATA].addr, ls[LS_TDATA].addr, ls[LS_TDATA].b.len,
            L->tlsend, L->tlsalign);
     }
+    if (ls[LS_EHHDR].b.len) {
+        PH(0x6474e550, 4, ls[LS_EHHDR].addr, ls[LS_EHHDR].addr, ls[LS_EHHDR].b.len,
+           ls[LS_EHHDR].b.len, 4);
+    }
     PH(0x6474e551, 6, 0, 0, 0, 0, 16);
     #undef PH
     (void)wend;
@@ -10606,6 +10747,97 @@ static av_str av_writeexe_(av_image *L, u64 entry)
     return r;
 }
 
+// The encoded pointer at p (in an .eh_frame at address base + off)
+static u64 av_ehptr_(u8 const *p, u8 enc, u64 at, i32 *size)
+{
+    u64 v = 0;
+    switch (enc & 15) {
+    case 0: case 4: case 12: v = av_rd_(p, 8); *size = 8; break;   // absptr, udata8, sdata8
+    case 2: v = av_rd_(p, 2); *size = 2; break;
+    case 10: v = (u64)(i64)(i16)av_rd_(p, 2); *size = 2; break;
+    case 3: v = av_rd_(p, 4); *size = 4; break;
+    case 11: v = (u64)(i64)(i32)av_rd_(p, 4); *size = 4; break;
+    default: *size = 0; return 0;
+    }
+    if ((enc & 0x70) == 0x10) v += at;   // pcrel
+    return v;
+}
+
+static iz av_skipleb_(u8 const *c, iz k)
+{
+    while (c[k] & 0x80) k++;
+    return k + 1;
+}
+
+// Fill .eh_frame_hdr from the relocated .eh_frame.
+static void av_ehhdr_(av_image *L, u64 base)
+{
+    av_lsec *ls = L->secs;
+    av_buf *eh = &ls[LS_EHFRAME].b, *h = &ls[LS_EHHDR].b;
+    if (!h->len) return;
+    u64 ehaddr = base + ls[LS_EHFRAME].addr, haddr = base + ls[LS_EHHDR].addr;
+    u8 *t = h->data;
+    i32 n = 0, cap = (i32)((h->len - 12) / 8);
+    u8 *tab = t + 12;
+    for (iz at = 0; at + 8 <= eh->len;) {
+        u32 len = (u32)av_rd_(eh->data + at, 4);
+        if (!len || len == 0xffffffffu) break;
+        u32 id = (u32)av_rd_(eh->data + at + 4, 4);
+        if (id && n < cap) {
+            // the CIE's pointer encoding ('R' in its augmentation)
+            iz cie = at + 4 - (iz)id;
+            u8 enc = 0;
+            if (cie >= 0 && cie + 9 < eh->len) {
+                u8 const *c = eh->data + cie + 8;   // version, then augmentation
+                char const *aug = (char const *)c + 1;
+                iz k = 1;
+                while (c[k]) k++;
+                k++;
+                k = av_skipleb_(c, k);        // code alignment
+                k = av_skipleb_(c, k);        // data alignment
+                k = c[0] == 1 ? k + 1 : av_skipleb_(c, k);   // return register
+                if (aug[0] == 'z') {
+                    k = av_skipleb_(c, k);    // augmentation length
+                    for (i32 q = 1; aug[q]; q++) {
+                        if (aug[q] == 'R') { enc = c[k++]; break; }
+                        if (aug[q] == 'L') k++;
+                        else if (aug[q] == 'P') {
+                            u8 pe = c[k++];
+                            i32 psz;
+                            av_ehptr_(c + k, pe, 0, &psz);
+                            k += psz;
+                        }
+                    }
+                }
+            }
+            i32 sz;
+            u64 pc = av_ehptr_(eh->data + at + 8, enc, ehaddr + (u64)at + 8, &sz);
+            av_wr_(tab + 8*n, pc - haddr, 4);
+            av_wr_(tab + 8*n + 4, ehaddr + (u64)at - haddr, 4);
+            n++;
+        }
+        at += 4 + (iz)len;
+    }
+    // sort by pc (insertion sort on the pairs)
+    for (i32 i = 1; i < n; i++) {
+        u8 e[8];
+        av_cpy_(e, tab + 8*i, 8);
+        i32 pc = (i32)av_rd_(e, 4), j = i;
+        while (j > 0 && (i32)av_rd_(tab + 8*(j - 1), 4) > pc) {
+            av_cpy_(tab + 8*j, tab + 8*(j - 1), 8);
+            j--;
+        }
+        av_cpy_(tab + 8*j, e, 8);
+    }
+    t[0] = 1;       // version
+    t[1] = 0x1b;    // eh_frame_ptr: pcrel sdata4
+    t[2] = 0x03;    // fde_count: udata4
+    t[3] = 0x3b;    // table: datarel sdata4
+    av_wr_(t + 4, ehaddr - (haddr + 4), 4);
+    av_wr_(t + 8, (u64)n, 4);
+    h->len = 12 + 8*(iz)n;
+}
+
 static av_str av_link_(av_module *m, av_linkopts const *opt)
 {
     av_str none = {0, 0};
@@ -10661,6 +10893,7 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
             } else if (gi < 0 || L->g[gi].obj < 0) {
                 av_lerr_(L, "entry symbol %S is not defined", ename);
             } else if (av_linkapply_(L, 0x400000)) {
+                av_ehhdr_(L, 0x400000);
                 r = av_writeexe_(L, 0x400000 + L->g[gi].addr);
             }
         }
@@ -10697,6 +10930,7 @@ static av_image *av_image_new_(av_module *m, av_str const *objs, i32 nobjs,
     }
     return m->errors ? 0 : L;
 }
+
 
 av_image *av_image_new(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs,
                        av_resolver resolve, void *ctx)
@@ -10751,7 +10985,10 @@ void *av_image_sym(av_image *L, void *mem, av_str name)
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <pthread.h>
+
 // POSIX functions, declared here so that strict C99 builds see them.
+int posix_memalign(void **, size_t, size_t);
 void *mmap(void *, size_t, int, int, int, long);
 int   munmap(void *, size_t);
 int   mprotect(void *, size_t, int);
@@ -10822,7 +11059,23 @@ struct av_jit {
     av_image *img;
     void     *mem;
     size_t    size;
+    void     *ehframe;   // registered with the unwinder
 };
+
+// The unwinder (libgcc_s) learns about JIT code through __register_frame,
+// so exceptions, backtrace() and debuggers can walk through it.
+static void (*av_unwindfn_(char const *name))(void *)
+{
+    static void *lib;
+    void *p = dlsym((void *)0, name);   // RTLD_DEFAULT
+    if (!p) {
+        if (!lib) lib = dlopen("libgcc_s.so.1", 0x102);
+        if (lib) p = dlsym(lib, name);
+    }
+    void (*fn)(void *) = 0;
+    if (p) av_cpy_(&fn, &p, (iz)sizeof(fn));
+    return fn;
+}
 
 static void *av_dlresolve_(void *ctx, av_str name)
 {
@@ -10836,11 +11089,39 @@ static void *av_dlresolve_(void *ctx, av_str name)
     return self ? dlsym(self, buf) : 0;
 }
 
+// thread-local storage for JIT code: a block per thread, made from the
+// image's TLS template on first use
+typedef struct {
+    pthread_key_t key;
+    u8   *tmpl;
+    iz    tdata, size;
+} av_jittls;
+
+static void *av_jittls_(void *ctx)
+{
+    av_jittls *t = (av_jittls *)ctx;
+    void *b = pthread_getspecific(t->key);
+    if (b) return b;
+    if (posix_memalign(&b, 64, (size_t)(t->size ? t->size : 1))) abort();
+    av_zero_(b, t->size);
+    if (t->tdata) av_cpy_(b, t->tmpl, t->tdata);
+    pthread_setspecific(t->key, b);   // freed at thread exit
+    return b;
+}
+
+static void av_jittlsfree_(void *b) { free(b); }
+
 av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs,
                     av_resolver resolve, void *ctx)
 {
     if (!m) return 0;
+    av_jittls *tls = (av_jittls *)av_alloc(a, (iz)sizeof(av_jittls), (iz)av_alignof_(av_jittls));
+    if (!tls) return 0;
+    av_zero_(tls, (iz)sizeof(*tls));
+    m->jittlsfn = av_jittls_;
+    m->jittlsctx = tls;
     av_image *img = av_image_new(a, m, objs, nobjs, resolve ? resolve : av_dlresolve_, ctx);
+    m->jittlsfn = 0;
     if (!img) return 0;
     size_t size = (size_t)av_image_size(img);
     if (!size) size = 4096;
@@ -10852,6 +11133,16 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
     if (!av_image_place(img, mem)) {
         munmap(mem, size);
         return 0;
+    }
+    if (img->tlsend) {
+        tls->tmpl = (u8 *)mem + img->tlsaddr;
+        tls->tdata = img->secs[LS_TDATA].b.len;
+        tls->size = (iz)img->tlsend;
+        if (pthread_key_create(&tls->key, av_jittlsfree_)) {
+            munmap(mem, size);
+            av_merr_(m, "pthread_key_create failed");
+            return 0;
+        }
     }
     size_t text = (size_t)av_image_textsize(img);
     if (text && mprotect(mem, text, 5)) {   // R|X
@@ -10867,6 +11158,14 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
     j->img  = img;
     j->mem  = mem;
     j->size = size;
+    j->ehframe = 0;
+    if (img->secs[LS_EHFRAME].b.len > 4) {
+        void (*reg)(void *) = av_unwindfn_("__register_frame");
+        if (reg) {
+            j->ehframe = (u8 *)mem + img->secs[LS_EHFRAME].addr;
+            reg(j->ehframe);
+        }
+    }
     return j;
 }
 
@@ -10890,6 +11189,11 @@ void (*av_jit_fn(av_jit *j, av_str name))(void)
 
 void av_jit_free(av_jit *j)
 {
+    if (j && j->ehframe) {
+        void (*dereg)(void *) = av_unwindfn_("__deregister_frame");
+        if (dereg) dereg(j->ehframe);
+        j->ehframe = 0;
+    }
     if (j && j->mem) munmap(j->mem, j->size);
     if (j) j->mem = 0;
 }
