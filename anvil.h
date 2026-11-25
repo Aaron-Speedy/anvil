@@ -132,6 +132,10 @@ av_type av_aligned(av_module *, av_type, int32_t align);
 // C's _Complex: a struct of two elem (real, imaginary). It differs from
 // the plain struct only for AV_F80, which returns in st(0) and st(1).
 av_type av_complex(av_module *, av_type elem);
+// A vector of count elem (GNU vector_size, the SSE types): like an array
+// in memory, passed and returned in one xmm register when 16 bytes or
+// less, else in memory.
+av_type av_vector(av_module *, av_type elem, int32_t count);
 
 int64_t av_sizeof(av_module *, av_type);
 int32_t av_alignof(av_module *, av_type);
@@ -160,6 +164,13 @@ enum {
     AV_TLS    = 1<<3,  // data: thread-local
 };
 void av_symflags(av_module *, av_str name, int32_t flags);
+// Put data in a named section (".init_array" and ".fini_array" entries,
+// or any name; the linker defines __start_X and __stop_X for a section
+// named X). Functions stay in .text.
+void av_symsection(av_module *, av_str name, av_str section);
+// Define name as another name for target (a function or data defined in
+// this module), as GNU C's alias attribute.
+void av_alias(av_module *, av_str name, av_str target);
 
 typedef struct av_error av_error;
 struct av_error {
@@ -468,6 +479,9 @@ av_jit *av_jit_objs(av_arena *, av_module *, av_str const *objs,
 void   *av_jit_sym(av_jit *, av_str name);           // data or code
 void  (*av_jit_fn(av_jit *, av_str name))(void);     // code
 void    av_jit_free(av_jit *);
+// Run the image's constructors (.init_array), or with fini its
+// destructors (.fini_array, in reverse); the JIT runs neither by itself.
+void    av_jit_ctors(av_jit *, int32_t fini);
 // Print every error to stderr; returns how many there were.
 int32_t av_printerrors(av_module *);
 #endif
@@ -645,11 +659,12 @@ typedef struct {
     i64     count;
     i32     dwarf;    // DIE offset during debug info output
     b32     cx87;     // complex long double: returned in st(0), st(1)
+    b32     vec;      // a vector: one SSE register (16 bytes and less)
 } av_tinfo;
 
 enum { TK_SCALAR, TK_STRUCT, TK_UNION, TK_ARRAY, TK_OPAQUE };
 
-enum { SK_UNDEF, SK_FUNC, SK_DATA };
+enum { SK_UNDEF, SK_FUNC, SK_DATA, SK_ALIAS };
 
 typedef struct av_symtrie av_symtrie;
 struct av_symtrie {
@@ -666,6 +681,8 @@ typedef struct {
     av_data *data;
     i32      osym;    // symbol index in the object being produced
     b32      used;
+    av_str   section; // data: a section of its own name
+    i32      alias;   // SK_ALIAS: the symbol it names
 } av_symbol;
 
 typedef struct { i64 off; i32 sym; i64 add; } av_dreloc;
@@ -1243,6 +1260,19 @@ av_type av_complex(av_module *m, av_type elem)
     return t;
 }
 
+av_type av_vector(av_module *m, av_type elem, int32_t count)
+{
+    GUARD(m, AV_I8);
+    av_type t = av_array(m, elem, count);
+    if (t < 16) return t;
+    i64 size = m->types[t].size;
+    i32 al = size >= 16 ? 16 : size >= 8 ? 8 : (i32)(size ? size : 1);
+    if (size > 16 && size <= 64) al = (i32)size;   // like gcc: aligned to its size
+    t = av_aligned(m, t, al);
+    m->types[t].vec = 1;
+    return t;
+}
+
 av_type av_aligned(av_module *m, av_type t, int32_t align)
 {
     GUARD(m, AV_I8);
@@ -1318,6 +1348,34 @@ void av_symflags(av_module *m, av_str name, int32_t flags)
     }
     i32 s = av_intern_(m, name);
     m->syms[s].flags = flags;
+}
+
+void av_symsection(av_module *m, av_str name, av_str section)
+{
+    GUARD(m, );
+    if (!av_goodname_(name) || !section.len) {
+        av_merr_(m, "av_symsection: bad name");
+        return;
+    }
+    i32 s = av_intern_(m, name);
+    m->syms[s].section = av_strdup_(m, section);
+}
+
+void av_alias(av_module *m, av_str name, av_str target)
+{
+    GUARD(m, );
+    if (!av_goodname_(name) || !av_goodname_(target)) {
+        av_merr_(m, "av_alias: bad symbol name");
+        return;
+    }
+    i32 t = av_intern_(m, target), s = av_intern_(m, name);
+    if (m->syms[s].kind != SK_UNDEF) {
+        av_merr_(m, "av_alias: %S is already defined", name);
+        return;
+    }
+    m->syms[s].kind = SK_ALIAS;
+    m->syms[s].alias = t;
+    m->syms[t].used = 1;
 }
 
 av_module *av_new(av_arena *a)
@@ -3676,6 +3734,7 @@ typedef struct {
     i32 n;        // eightbytes passed in registers (0 if mem)
     u8  cls[2];
     b32 mem;      // passed in memory
+    b32 wide;     // a 16-byte vector: one piece in one xmm register
 } av_abi;
 
 static void av_clswalk_(av_module *m, av_type t, i64 off, u8 *cls, b32 *mem);
@@ -3763,7 +3822,7 @@ static b32 av_x87rec_(av_module *m, av_type t)
 
 static av_abi av_classify_(av_module *m, av_type t)
 {
-    av_abi r = {0, {0, 0}, 0};
+    av_abi r = {0, {0, 0}, 0, 0};
     if (t == AV_F80) {
         r.mem = 1;
         return r;
@@ -3777,6 +3836,18 @@ static av_abi av_classify_(av_module *m, av_type t)
     if (ti->size == 0) return r;
     if (ti->size > 16 || t == AV_VALIST) {
         r.mem = 1;
+        return r;
+    }
+    // a vector, or records that only wrap one: SSE (and SSEUP), one xmm
+    av_tinfo *vi = ti;
+    while ((vi->kind == TK_STRUCT || vi->kind == TK_UNION) && vi->nfields == 1 && !vi->foff[0]
+           && av_ti_(m, vi->ftype[0])->size == ti->size) {
+        vi = av_ti_(m, vi->ftype[0]);
+    }
+    if (vi->vec) {
+        r.n = 1;
+        r.cls[0] = CL_SSE;
+        r.wide = ti->size > 8;
         return r;
     }
     b32 mem = 0;
@@ -4359,7 +4430,7 @@ static void av_paramabi_(av_cg *g)
 {
     av_fn *f = g->f;
     g->pabi = NEW(g->m, f->nparams, av_pabi);
-    av_abi ra = f->ret != AV_VOID ? av_classify_(g->m, f->ret) : (av_abi){0, {0, 0}, 0};
+    av_abi ra = f->ret != AV_VOID ? av_classify_(g->m, f->ret) : (av_abi){0, {0, 0}, 0, 0};
     g->retmem = f->ret != AV_VOID && av_isagg_(f->ret) && ra.mem && !av_x87rec_(g->m, f->ret)
              && !av_ti_(g->m, f->ret)->cx87;
     i32 ngp = g->retmem, nsse = 0;
@@ -5389,6 +5460,7 @@ typedef struct {
     i32 reg;      // destination register, -1 for stack
     i64 off;      // stack offset, or staging offset
     b32 staged;
+    b32 wide;     // 16 bytes in one xmm
 } av_piece;
 
 static void av_gencall_(av_cg *g, av_ins *in, i32 at)
@@ -5400,7 +5472,7 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
     av_piece *pc = NEW(m, 2*n + 1, av_piece);
     i32 np = 0, ngp = 0, nsse = 0;
     i64 stk = 0;
-    av_abi ra = in->type != AV_VOID ? av_classify_(m, in->type) : (av_abi){0, {0, 0}, 0};
+    av_abi ra = in->type != AV_VOID ? av_classify_(m, in->type) : (av_abi){0, {0, 0}, 0, 0};
     b32 x87ret = in->type != AV_VOID && av_x87rec_(m, in->type);
     b32 cx87 = in->type != AV_VOID && av_ti_(m, in->type)->cx87;
     b32 retmem = in->type != AV_VOID && av_isagg_(in->type) && ra.mem && !x87ret && !cx87;
@@ -5428,6 +5500,7 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
             p->val  = v;
             p->part = av_isagg_(t) ? k : -1;
             p->reg  = ab.cls[k] == CL_INT ? av_gpargs_[ngp++] : XMM0 + nsse++;
+            p->wide = ab.wide;
         }
     }
     i64 total = (stk + 15) & -16;
@@ -5520,7 +5593,8 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
         b32 x = p->reg >= XMM0;
         if (p->part >= 0) {
             av_rm s = av_addr_(g, p->val, RAX, 8*p->part);
-            if (x) av_movf_(a, 1, p->reg, s);
+            if (p->wide) av_sse_(a, 0, 0, 0x0f10, p->reg, s);   // movups
+            else if (x) av_movf_(a, 1, p->reg, s);
             else av_load_(a, 8, p->reg, s);
         } else if (x) {
             av_ldf_(g, p->reg, p->val);
@@ -5561,7 +5635,8 @@ static void av_gencall_(av_cg *g, av_ins *in, i32 at)
         i32 ni = 0, ns = 0;
         for (i32 k = 0; k < ra.n; k++) {
             av_rm d = av_slotrm_(g, in->dst, 8*k);
-            if (ra.cls[k] == CL_INT) av_store_(a, 8, d, ni++ ? RDX : RAX);
+            if (ra.wide) av_sse_(a, 0, 0, 0x0f11, XMM0, d);   // movups
+            else if (ra.cls[k] == CL_INT) av_store_(a, 8, d, ni++ ? RDX : RAX);
             else av_stf_(a, 1, d, ns++ ? XMM1 : XMM0);
         }
     } else if (av_isflt_(rt)) {
@@ -5595,7 +5670,8 @@ static void av_genret_(av_cg *g, av_ins *in)
                 i32 ni = 0, ns = 0;
                 for (i32 k = 0; k < ab.n; k++) {
                     av_rm s = av_addr_(g, in->a, RCX, 8*k);
-                    if (ab.cls[k] == CL_INT) av_load_(a, 8, ni++ ? RDX : RAX, s);
+                    if (ab.wide) av_sse_(a, 0, 0, 0x0f10, XMM0, s);
+                    else if (ab.cls[k] == CL_INT) av_load_(a, 8, ni++ ? RDX : RAX, s);
                     else av_movf_(a, 1, ns++ ? XMM1 : XMM0, s);
                 }
             }
@@ -6318,7 +6394,9 @@ static void av_genins_(av_cg *g, i32 i)
             break;
         }
         av_value *c = &f->vals[in->a];
-        if (c->kind == V_INT || c->kind == V_SYM || c->kind == V_SLOT) {
+        b32 weak = c->kind == V_SYM && ((g->m->syms[c->ref].flags & AV_WEAK)
+                                         && g->m->syms[c->ref].kind == SK_UNDEF);
+        if (c->kind == V_INT || (c->kind == V_SYM && !weak) || c->kind == V_SLOT) {
             av_jumpto_(g, c->kind != V_INT || c->imm ? tb : fb);
             break;
         }
@@ -6361,9 +6439,11 @@ static void av_genparams_(av_cg *g)
         av_type t = f->vals[v].type;
         if (av_isagg_(t)) {
             if (pa->mem) continue;
+            b32 wide = av_classify_(g->m, t).wide;
             for (i32 k = 0; k < 2 && pa->reg[k] >= 0; k++) {
                 av_rm d = av_slotrm_(g, v, 8*k);
-                if (pa->reg[k] >= XMM0) av_stf_(a, 1, d, pa->reg[k]);
+                if (wide) av_sse_(a, 0, 0, 0x0f11, pa->reg[k], d);
+                else if (pa->reg[k] >= XMM0) av_stf_(a, 1, d, pa->reg[k]);
                 else av_store_(a, 8, d, pa->reg[k]);
             }
             continue;
@@ -9168,6 +9248,32 @@ static void av_tlsstubs_(av_out *out)
     }
 }
 
+
+// A section for data that names its own (av_symsection).
+static i32 av_namedsec_(av_out *out, av_str name, i32 flags, b32 nonzero)
+{
+    av_obj *o = &out->o;
+    for (i32 i = 1; i < o->nsecs; i++) if (av_eq_(o->secs[i].name, name)) return i;
+    u32 type = SHT_PROGBITS;
+    u64 fl = SHF_ALLOC | (flags & AV_RDONLY ? 0 : SHF_WRITE);
+    b32 pre = 0;
+    static char const *arr[] = {".init_array", ".fini_array", ".preinit_array"};
+    static const u32 types[] = {SHT_INIT_ARRAY, SHT_FINI_ARRAY, SHT_PREINIT_ARRAY};
+    for (i32 k = 0; k < 3; k++) {
+        av_str a = av_cstr_(arr[k]);
+        if (name.len >= a.len && av_eq_((av_str){name.data, a.len}, a)) {
+            type = types[k];
+            fl = SHF_ALLOC | SHF_WRITE;
+            pre = 1;
+        }
+    }
+    if (!pre && !nonzero && name.len >= 4 && av_eq_((av_str){name.data, 4}, S(".bss"))) type = SHT_NOBITS;
+    i32 sec = av_addsec_(out->m, o, "", type, fl, 8);
+    o->secs[sec].name = av_strdup_(out->m, name);
+    av_secsym_(out, sec);
+    return sec;
+}
+
 static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 {
     out->m = m;
@@ -9219,6 +9325,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
             av_merr_(m, "static symbol %S is used but never defined", s->name);
             bind = STB_GLOBAL;
         }
+        if (s->kind == SK_ALIAS) type = m->syms[s->alias].kind == SK_FUNC ? STT_FUNC : STT_OBJECT;
         out->symmap[i] = av_addsym_(m, o, s->name, bind, type,
                                     s->kind == SK_FUNC ? out->stext : SEC_UNDEF, 0, 0);
     }
@@ -9229,6 +9336,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         i32 sec = s->flags & AV_TLS ? (d->nonzero ? out->stdata : out->stbss)
                 : s->flags & AV_RDONLY ? out->srodata
                 : d->nonzero ? out->sdata : out->sbss;
+        if (s->section.len && !(s->flags & AV_TLS)) sec = av_namedsec_(out, s->section, s->flags, d->nonzero);
         av_osec *os = &o->secs[sec];
         av_secalign_(m, os, d->align);
         av_osym *sym = &o->syms[out->symmap[d->sym]];
@@ -9250,6 +9358,21 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
     for (av_fn *f = m->fns; f; f = f->next) av_genfn_(out, f);
     if (m->errors) return 0;
     av_tlsstubs_(out);
+    // aliases take their target's place
+    for (i32 i = 0; i < m->nsyms; i++) {
+        av_symbol *s = &m->syms[i];
+        if (s->kind != SK_ALIAS) continue;
+        av_symbol *t = &m->syms[s->alias];
+        if (t->kind != SK_FUNC && t->kind != SK_DATA) {
+            av_merr_(m, "alias %S: %S is not defined in this module", s->name, t->name);
+            continue;
+        }
+        av_osym *ts = &o->syms[out->symmap[s->alias]], *as = &o->syms[out->symmap[i]];
+        as->sec = ts->sec;
+        as->value = ts->value;
+        as->size = ts->size;
+    }
+    if (m->errors) return 0;
     av_ehframe_(out);
     if (out->debug) {
         i32 si = av_addsec_(m, o, ".debug_info", SHT_PROGBITS, 0, 1);
@@ -9628,6 +9751,8 @@ typedef struct {
     b32    strong;    // some reference or definition is not weak
     b32    import;
     b32    synth;     // defined by the linker
+    i32    synsec;    // __start_X, __stop_X: output section + 1
+    iz     synoff;    // and the offset in it
     i32    got, plt, dyn;
     u64    addr;
     u8     type;
@@ -9788,6 +9913,45 @@ static b32 av_istls_(av_image *L, i32 oi, i32 si)
     return 0;
 }
 
+// Placement class of an input section (see av_linkprep_ placement); for
+// class 1 the priority of .init_array.N or .fini_array.N.
+static i32 av_secclass_(av_str n, i64 *prio)
+{
+    static char const *arr[] = {".init_array", ".fini_array", ".preinit_array"};
+    for (i32 k = 0; k < 3; k++) {
+        av_str a = av_cstr_(arr[k]);
+        if (n.len < a.len || !av_eq_((av_str){n.data, a.len}, a)) continue;
+        if (n.len == a.len) return 2;
+        if (n.data[a.len] != '.') continue;
+        i64 p = 0;
+        for (iz i = a.len + 1; i < n.len && n.data[i] >= '0' && n.data[i] <= '9'; i++) p = 10*p + n.data[i] - '0';
+        if (prio) *prio = p;
+        return 1;
+    }
+    if (!n.len || n.data[0] == '.') return 0;
+    for (iz i = 0; i < n.len; i++) {
+        char c = n.data[i];
+        if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i && c >= '0' && c <= '9'))) return 0;
+    }
+    return 3;
+}
+
+static i32 av_cmpstr_(av_str a, av_str b)
+{
+    for (iz i = 0; i < a.len && i < b.len; i++) {
+        if (a.data[i] != b.data[i]) return (u8)a.data[i] < (u8)b.data[i] ? -1 : 1;
+    }
+    return a.len < b.len ? -1 : a.len > b.len;
+}
+
+static av_str av_concat_(av_module *m, av_str a, av_str b)
+{
+    char *p = NEW(m, a.len + b.len + 1, char);
+    av_cpy_(p, a.data, a.len);
+    av_cpy_(p + a.len, b.data, b.len);
+    return (av_str){p, a.len + b.len};
+}
+
 // Resolve symbols, assign sections, lay everything out.
 static void av_pullarchives_(av_image *L);
 
@@ -9858,6 +10022,21 @@ static b32 av_linkprep_(av_image *L)
     if (m->errors) return 0;
     i32 gotsym = av_findgsym_(L, S("_GLOBAL_OFFSET_TABLE_"));
     if (gotsym >= 0 && L->g[gotsym].obj < 0) L->g[gotsym].synth = 1;
+    // __start_X and __stop_X for sections named X
+    for (i32 gi = 0; gi < L->ng; gi++) {
+        av_gsym *g = &L->g[gi];
+        if (g->obj >= 0) continue;
+        av_str n = g->name, x;
+        if (n.len > 8 && av_eq_((av_str){n.data, 8}, S("__start_"))) x = (av_str){n.data + 8, n.len - 8};
+        else if (n.len > 7 && av_eq_((av_str){n.data, 7}, S("__stop_"))) x = (av_str){n.data + 7, n.len - 7};
+        else continue;
+        for (i32 oi = 0; oi < L->nobjs && !g->synth; oi++) {
+            av_obj *o = &L->objs[oi];
+            for (i32 i = 1; i < o->nsecs; i++) {
+                if (av_eq_(o->secs[i].name, x) && av_secclass_(x, 0) == 3) { g->synth = 1; break; }
+            }
+        }
+    }
     // imports
     for (i32 gi = 0; gi < L->ng; gi++) {
         av_gsym *g = &L->g[gi];
@@ -9960,11 +10139,43 @@ static b32 av_linkprep_(av_image *L)
         }
     }
     L->secs = ls;
-    for (i32 oi = 0; oi < L->nobjs; oi++) {
-        av_obj *o = &L->objs[oi];
-        for (i32 i = 1; i < o->nsecs; i++) {
-            av_osec *s = &o->secs[i];
-            if (s->out < 0) continue;
+    // input sections in order: the rest; .init_array.N and .fini_array.N by
+    // priority, then the plain ones; then sections named like C
+    // identifiers, grouped by name (for __start_ and __stop_ symbols)
+    for (i32 pass = 0; pass < 4; pass++) {
+        i32 *ord = 0, nord = 0, cord = 0;
+        for (i32 oi = 0; oi < L->nobjs; oi++) {
+            av_obj *o = &L->objs[oi];
+            for (i32 i = 1; i < o->nsecs; i++) {
+                av_osec *s = &o->secs[i];
+                if (s->out < 0) continue;
+                i32 k = av_secclass_(s->name, 0);
+                if (k != pass) continue;
+                *PUSH(m, ord, nord, cord) = oi;
+                *PUSH(m, ord, nord, cord) = i;
+            }
+        }
+        // sort pairs (stable insertion): by priority, or by name
+        for (i32 a = 2; a < nord; a += 2) {
+            i32 oi = ord[a], si = ord[a + 1], b = a;
+            av_str nm = L->objs[oi].secs[si].name;
+            i64 pr = 0;
+            av_secclass_(nm, &pr);
+            while (b > 0) {
+                av_str pn = L->objs[ord[b - 2]].secs[ord[b - 1]].name;
+                i64 pp = 0;
+                av_secclass_(pn, &pp);
+                b32 after = pass == 1 ? pp > pr : pass == 3 ? av_cmpstr_(pn, nm) > 0 : 0;
+                if (!after) break;
+                ord[b] = ord[b - 2];
+                ord[b + 1] = ord[b - 1];
+                b -= 2;
+            }
+            ord[b] = oi;
+            ord[b + 1] = si;
+        }
+        for (i32 a = 0; a < nord; a += 2) {
+            av_osec *s = &L->objs[ord[a]].secs[ord[a + 1]];
             av_lsec *d = &ls[s->out];
             if (s->out >= LS_NALLOC && !d->name.len) d->name = s->name;
             if (s->align > d->align) d->align = s->align;
@@ -9977,6 +10188,19 @@ static b32 av_linkprep_(av_image *L)
                 s->outoff = d->b.len;
                 if (s->type == SHT_NOBITS) av_putz_(m, &d->b, s->size);
                 else av_put_(m, &d->b, s->b.data, s->b.len);
+            }
+            if (pass == 3) {   // the extent of each named section
+                i32 gs = av_findgsym_(L, av_concat_(m, S("__start_"), s->name));
+                i32 ge = av_findgsym_(L, av_concat_(m, S("__stop_"), s->name));
+                iz end = s->outoff + (d->type == SHT_NOBITS || s->type == SHT_NOBITS ? s->size : s->b.len);
+                if (gs >= 0 && L->g[gs].obj < 0 && !L->g[gs].synsec) {
+                    L->g[gs].synsec = s->out + 1;
+                    L->g[gs].synoff = s->outoff;
+                }
+                if (ge >= 0 && L->g[ge].obj < 0) {
+                    L->g[ge].synsec = s->out + 1;
+                    L->g[ge].synoff = end;
+                }
             }
         }
     }
@@ -10121,7 +10345,7 @@ static b32 av_linkprep_(av_image *L)
         av_putz_(m, &ls[LS_RELADYN].b, 24*(iz)L->ndrel);
         ls[LS_RELADYN].align = 8;
         // .dynamic: filled in after layout, sized now
-        i32 ndyn = (L->nlibs ? L->nlibs : 1) + 15;
+        i32 ndyn = (L->nlibs ? L->nlibs : 1) + 17;
         av_putz_(m, &ls[LS_DYNAMIC].b, 16*(iz)ndyn);
         ls[LS_DYNAMIC].align = 8;
         for (i32 i = 0; i < (L->nlibs ? L->nlibs : 1); i++) {
@@ -10177,6 +10401,8 @@ static b32 av_linkprep_(av_image *L)
             av_osym *s = &L->objs[g->obj].syms[g->sym];
             if (s->sec == SEC_ABS) g->addr = (u64)s->value;   // absolute: fixed later
             else g->addr = av_symaddr2_(L, g->obj, g->sym);
+        } else if (g->synth && g->synsec) {
+            g->addr = ls[g->synsec - 1].addr + (u64)g->synoff;
         } else if (g->synth) {
             g->addr = ls[LS_GOT].addr;
         } else if (g->obj < 0 && g->plt >= 0) {
@@ -10354,12 +10580,15 @@ static b32 av_linkapply_(av_image *L, u64 base)
             {7, base + ls[LS_RELADYN].addr}, {8, (u64)ls[LS_RELADYN].b.len}, {9, 24},
             {21, 0}, {24, 0}, {30, 8}, {0x6ffffffb, 1},
             {25, base + ls[LS_INITARRAY].addr}, {27, (u64)ls[LS_INITARRAY].b.len},
+            {26, base + ls[LS_FINIARRAY].addr}, {28, (u64)ls[LS_FINIARRAY].b.len},
         };
-        i32 nt = countof(tags);
-        if (!ls[LS_INITARRAY].b.len) nt -= 2;
-        for (i32 i = 0; i < nt; i++) {
-            av_wr_(e + 16*i, tags[i][0], 8);
-            av_wr_(e + 16*i + 8, tags[i][1], 8);
+        i32 nt = 0;
+        for (i32 i = 0; i < countof(tags); i++) {
+            if ((tags[i][0] == 25 || tags[i][0] == 27) && !ls[LS_INITARRAY].b.len) continue;
+            if ((tags[i][0] == 26 || tags[i][0] == 28) && !ls[LS_FINIARRAY].b.len) continue;
+            av_wr_(e + 16*nt, tags[i][0], 8);
+            av_wr_(e + 16*nt + 8, tags[i][1], 8);
+            nt++;
         }
     }
     #undef AV_ABSADDR
@@ -11211,6 +11440,20 @@ void (*av_jit_fn(av_jit *j, av_str name))(void)
     void (*fp)(void) = 0;
     if (p) av_cpy_(&fp, &p, (iz)sizeof(fp));
     return fp;
+}
+
+void av_jit_ctors(av_jit *j, int32_t fini)
+{
+    if (!j || !j->mem) return;
+    av_lsec *s = &j->img->secs[fini ? LS_FINIARRAY : LS_INITARRAY];
+    iz n = s->b.len / 8;
+    for (iz i = 0; i < n; i++) {
+        void *p;
+        av_cpy_(&p, (u8 *)j->mem + s->addr + 8*(fini ? n - 1 - i : i), 8);
+        void (*fn)(void) = 0;
+        av_cpy_(&fn, &p, (iz)sizeof(fn));
+        if (fn) fn();
+    }
 }
 
 void av_jit_free(av_jit *j)

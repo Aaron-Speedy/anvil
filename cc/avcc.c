@@ -156,8 +156,9 @@ static int iscplx(cp_type *t)
     t = ST(t);
     return t && t->kind == CP_T_BUILTIN && (t->flags & CP_TF_COMPLEX);
 }
-// _Complex values are handled like records: by address
-static int isrec(cp_type *t)  { return cp_typeis(t, CP_IS_RECORD) || iscplx(t); }
+static int isvec(cp_type *t) { t = ST(t); return t && t->kind == CP_T_VECTOR; }
+// _Complex and vector values are handled like records: by address
+static int isrec(cp_type *t)  { return cp_typeis(t, CP_IS_RECORD) || iscplx(t) || isvec(t); }
 static int isarr(cp_type *t)  { return cp_typeis(t, CP_IS_ARRAY); }
 static int isfunc(cp_type *t) { return cp_typeis(t, CP_IS_FUNC); }
 static int isvoid(cp_type *t) { return !t || cp_typeis(t, CP_IS_VOID); }
@@ -181,6 +182,7 @@ static av_type sty(cp_type *t, cp_node *where)
     if (!t) return AV_I32;
     switch (t->kind) {
     case CP_T_POINTER: case CP_T_ARRAY: case CP_T_FUNC: case CP_T_BLOCKPTR: return AV_PTR;
+    case CP_T_VECTOR: return AV_PTR;   // by address, like records
     case CP_T_ENUM: return t->base ? sty(t->base, where) : AV_I32;
     case CP_T_BITINT:
         if (t->len <= 8) return isuns(t) ? AV_U8 : AV_I8;
@@ -321,6 +323,13 @@ static av_type rect(cp_type *t, cp_node *where)
     av_type r;
     if (iscplx(t)) {
         r = av_complex(M, celem(t));
+        mapput(&typemap, t, (void *)(intptr_t)(r + 1));
+        return r;
+    }
+    if (isvec(t)) {
+        av_type et = sty(t->base, where);
+        int64_t es = av_sizeof(M, et);
+        r = av_vector(M, et, (int32_t)(es ? t->size / es : 0));
         mapput(&typemap, t, (void *)(intptr_t)(r + 1));
         return r;
     }
@@ -605,6 +614,15 @@ static av_val gotovar;     // computed goto: the target's number
 static av_label gotolbl;   // and the one block that dispatches on it
 static av_val vlasp[256];          // stack saves of blocks holding VLAs
 static int nvlasp, brkh, conth;   // and the depth a break/continue returns to
+// cleanup attributes: calls owed when their block is left
+typedef struct { av_val fn, addr; int depth; } Cleanup;
+static Cleanup cln[512];
+static int ncln, bdepth, brkc, contc;
+
+static void runcleanups(int downto)
+{
+    for (int i = ncln - 1; i >= downto; i--) av_call(F, cln[i].fn, AV_VOID, 1, &cln[i].addr);
+}
 static int returns_twice, nanon;
 static cp_type *fnret;
 static cp_node *curfn;
@@ -615,6 +633,7 @@ static av_val addr(cp_node *e);
 static void discard(cp_node *e);
 static void initlocal(av_val base, cp_type *t, cp_node *init);
 static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *name);
+static int64_t forcealign;   // an aligned attribute on the variable
 
 static av_label lbl(cp_node *n)
 {
@@ -680,6 +699,81 @@ static char const *linkname(cp_sym *s)
     if (startswith(s->name, "__builtin_")) return xstrdup(s->name.data + 10, (size_t)s->name.len - 10);
     return xstrdup(s->name.data, (size_t)s->name.len);
 }
+
+
+// ---------------------------------------------------------------- attributes
+
+// an attribute of entity s from any of its declarations (on a declarator
+// or on its declaration's specifiers)
+static cp_attr *symattr(cp_sym *s, char const *name)
+{
+    for (cp_symref *r = s ? s->decls : 0; r; r = r->next) {
+        cp_node *n = r->node;
+        cp_attr *a = n ? cp_findattr(U, n->attrs, name) : 0;
+        if (a) return a;
+        cp_node *d = n ? cp_ancestor(n, CP_D_DECL) : 0;
+        if (!d && n) d = cp_ancestor(n, CP_D_FUNC);
+        a = d ? cp_findattr(U, d->attrs, name) : 0;
+        if (a) return a;
+    }
+    return 0;
+}
+
+// the first string, number or identifier in an attribute's arguments
+static char *attrstr(cp_attr *a)
+{
+    for (int32_t i = a->beg; i < a->end && i < U->ntoks; i++) {
+        cp_str t = U->toks[i].text;
+        if (t.len >= 2 && t.data[0] == '"') return xstrdup(t.data + 1, (size_t)t.len - 2);
+    }
+    return 0;
+}
+
+static int64_t attrint(cp_attr *a, int64_t dflt)
+{
+    for (int32_t i = a->beg; i < a->end && i < U->ntoks; i++) {
+        cp_str t = U->toks[i].text;
+        if (t.len && t.data[0] >= '0' && t.data[0] <= '9') return strtoll(xstrdup(t.data, (size_t)t.len), 0, 0);
+    }
+    return dflt;
+}
+
+static cp_str attrident(cp_attr *a)
+{
+    // the identifier after the first "(" that follows a name token
+    int32_t i = a->beg;
+    while (i < a->end && i < U->ntoks) {
+        cp_str t = U->toks[i].text;
+        int isname = t.len && (t.data[0] == '_' || ((t.data[0] | 32) >= 'a' && (t.data[0] | 32) <= 'z'));
+        if (isname && i + 2 < U->ntoks && U->toks[i + 1].text.len == 1 && U->toks[i + 1].text.data[0] == '('
+                && !(t.len == 13 && !memcmp(t.data, "__attribute__", 13))) {
+            cp_str r = U->toks[i + 2].text;
+            if (r.len && (r.data[0] == '_' || ((r.data[0] | 32) >= 'a' && (r.data[0] | 32) <= 'z'))) return r;
+        }
+        i++;
+    }
+    cp_str none = {0, 0};
+    return none;
+}
+
+// a file-scope function by name
+static cp_sym *findfunc(cp_str name)
+{
+    for (cp_sym *s = U->syms; s && name.len; s = s->next) {
+        if (s->kind == CP_SYM_FUNC && s->name.len == name.len && !memcmp(s->name.data, name.data, (size_t)name.len)) {
+            return s;
+        }
+    }
+    return 0;
+}
+
+// flags and placement from a global's or function's attributes
+static int symattrflags(cp_sym *s, int fl)
+{
+    if (symattr(s, "weak") || symattr(s, "weakref")) fl |= AV_WEAK;
+    return fl;
+}
+
 
 // ---------------------------------------------------------------- lvalues
 
@@ -826,6 +920,13 @@ static LV lval(cp_node *e)
     }
     case CP_E_INDEX: {
         cp_node *a = e->a, *b = e->b;
+        if (isvec(a->ty) || isvec(b->ty)) {   // a vector's lane
+            if (!isvec(a->ty)) { cp_node *t = a; a = b; b = t; }
+            av_val base = addr(a);
+            av_val i = isuns(b->ty) ? av_ucast(F, AV_I64, rval(b)) : av_cast(F, AV_I64, rval(b));
+            lv.p = av_add(F, base, av_mul(F, i, I64(ST(ST(a->ty)->base)->size)));
+            return lv;
+        }
         if (!isptr(a->ty) && !isarr(a->ty)) { cp_node *t = a; a = b; b = t; }
         av_val base = rval(a);
         av_val i = rval(b);
@@ -967,9 +1068,20 @@ static av_val boolval(cp_node *e)
     return r;
 }
 
+// whether e uses the address of a weak symbol (cparse folds it as nonzero)
+static int hasweak(cp_node *e, int depth)
+{
+    if (!e || depth > 8) return 0;
+    if (e->kind == CP_E_IDENT && e->ref && e->ref->sym) {
+        cp_sym *s = e->ref->sym;
+        return !(s->flags & CP_YF_DEFINED) && symattr(s, "weak") != 0;
+    }
+    return hasweak(e->a, depth + 1) || hasweak(e->b, depth + 1) || hasweak(e->c, depth + 1);
+}
+
 static void cond(cp_node *e, av_label t, av_label f)
 {
-    if (e->isconst == 1) {
+    if (e->isconst == 1 && !hasweak(e, 0)) {
         av_jmp(F, e->cval ? t : f);
         deadend();
         return;
@@ -1088,11 +1200,74 @@ static av_val cbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_ty
     return av_addrof(F, r);
 }
 
+
+// GNU vectors: lane by lane through memory
+static int vlanes(cp_type *t, int64_t *es)
+{
+    t = ST(t);
+    *es = ST(t->base)->size > 0 ? ST(t->base)->size : 1;
+    return (int)(t->size / *es);
+}
+
+// lane i of x (a vector of type xt), or x itself if a scalar
+static av_val vlane(av_val x, cp_type *xt, int i, cp_type *et)
+{
+    if (!isvec(xt)) return cvt(x, xt, et, 0);
+    int64_t es;
+    vlanes(xt, &es);
+    cp_type *xe = ST(ST(xt)->base);
+    return cvt(av_load(F, sty(xe, 0), av_add(F, x, I64(i*es))), xe, et, 0);
+}
+
+static av_val vbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_type *rt, cp_node *e)
+{
+    rt = ST(rt);
+    int64_t es;
+    int n = vlanes(rt, &es);
+    cp_type *re = ST(rt->base);
+    // the lanes compute in the operands' element type (comparisons
+    // produce -1 or 0 lanes of the result's integer type)
+    cp_type *ot = isvec(xt) ? ST(ST(xt)->base) : isvec(yt) ? ST(ST(yt)->base) : re;
+    av_val r = av_local(F, rect(rt, e));
+    MT om = mt(ot, e), pm = promote(om);
+    for (int i = 0; i < n; i++) {
+        av_val a = mcvt(vlane(x, xt, i, ot), om, pm), b = mcvt(vlane(y, yt, i, ot), om, pm);
+        av_val v;
+        if (op == CP_EQ || op == CP_NE || op == CP_LT || op == CP_LE || op == CP_GT || op == CP_GE) {
+            av_val c = av_cmp(F, cmpop(op, pm.uns && !aflt(pm.t)), a, b);
+            v = av_neg(F, av_cast(F, sty(re, e), c));
+        } else {
+            v = mcvt(arith(op, a, b, pm, e), pm, mt(re, e));
+        }
+        av_store(F, av_add(F, r, I64(i*es)), v);
+    }
+    return r;
+}
+
+static av_val vunop(int op, av_val x, cp_type *t, cp_node *e)
+{
+    int64_t es;
+    int n = vlanes(t, &es);
+    cp_type *et = ST(ST(t)->base);
+    av_val r = av_local(F, rect(t, e));
+    MT m = mt(et, e), pm = promote(m);
+    for (int i = 0; i < n; i++) {
+        av_val a = mcvt(vlane(x, t, i, et), m, pm);
+        av_val v = op == CP_MINUS ? av_neg(F, a) : op == CP_TILDE ? av_not(F, a) : a;
+        av_store(F, av_add(F, r, I64(i*es)), mcvt(v, pm, m));
+    }
+    return r;
+}
+
 static av_val binary(cp_node *e)
 {
     int op = e->op;
     cp_node *a = e->a, *b = e->b;
     if (op == CP_ANDAND || op == CP_OROR) return boolval(e);
+    if (isvec(a->ty) || isvec(b->ty)) {
+        av_val x = rval(a), y = rval(b);
+        return vbinop(op, x, a->ty, y, b->ty, e->ty, e);
+    }
     if (iscplx(a->ty) || iscplx(b->ty)) {
         cp_type *ct = iscplx(e->ty) ? ST(e->ty) : 0;   // none for comparisons
         av_val x = rval(a), y = rval(b);
@@ -1141,6 +1316,17 @@ static av_val binary(cp_node *e)
 static av_val updval(av_val old, cp_node *e, cp_node *lhs, int op, cp_node *rhs, av_val rv)
 {
     cp_type *lt = ST(lhs->ty);
+    if (isvec(lt)) {
+        static const int binop[][2] = {
+            {CP_ADDEQ, CP_PLUS}, {CP_SUBEQ, CP_MINUS}, {CP_MULEQ, CP_STAR}, {CP_DIVEQ, CP_SLASH},
+            {CP_MODEQ, CP_PERCENT}, {CP_ANDEQ, CP_AMP}, {CP_OREQ, CP_OR}, {CP_XOREQ, CP_XOR},
+            {CP_SHLEQ, CP_SHL}, {CP_SHREQ, CP_SHR}, {CP_INC, CP_PLUS}, {CP_DEC, CP_MINUS},
+        };
+        int bop = CP_PLUS;
+        for (size_t k = 0; k < sizeof binop / sizeof *binop; k++) if (binop[k][0] == op) bop = binop[k][1];
+        if (!rhs) return vbinop(bop, old, lt, I32(1), 0, lt, e);
+        return vbinop(bop, old, lt, rv, rhs->ty, lt, e);
+    }
     if (iscplx(lt) || (rhs && iscplx(rhs->ty))) {
         cp_type *ct = iscplx(lt) ? lt : ST(rhs->ty);
         av_val r;
@@ -1622,7 +1808,7 @@ static av_val builtin(cp_node *e, int *done)
     cp_node *c = e->a;
     if (!c || c->kind != CP_E_IDENT) return AV_NONE;
     cp_str name = c->text;
-    cp_node *a0 = argn(e, 0), *a1 = argn(e, 1);
+    cp_node *a0 = argn(e, 0), *a1 = argn(e, 1), *a2 = argn(e, 2);
     *done = 1;
     if (namedis(c, "__builtin_va_start") || namedis(c, "__builtin_c23_va_start")) {
         av_vastart(F, rval(a0));
@@ -1733,10 +1919,47 @@ static av_val builtin(cp_node *e, int *done)
             av_val re, im;
             cget(rval(a0), celem(a0->ty), &re, &im);
             *done = 1;
-            if (part == 1) return re;
-            if (part == 2) return im;
-            return cnew(a0->ty, re, av_neg(F, im));
+            MT pm = {celem(a0->ty), 0};
+            if (part == 1) return mcvt(re, pm, mt(e->ty, e));
+            if (part == 2) return mcvt(im, pm, mt(e->ty, e));
+            return cvt(cnew(a0->ty, re, av_neg(F, im)), a0->ty, e->ty, e);
         }
+    }
+    if (namedis(c, "__builtin_shuffle") && a0 && a1 && isvec(e->ty)) {
+        cp_node *mk = a2 ? a2 : a1;   // (a, mask) or (a, b, mask)
+        av_val x = rval(a0), y = a2 ? rval(a1) : AV_NONE, mv = rval(mk);
+        cp_type *rt = ST(e->ty), *et = ST(rt->base), *mt_ = ST(ST(mk->ty)->base);
+        int64_t es, ms;
+        int n = vlanes(rt, &es), na = vlanes(a0->ty, &es);
+        vlanes(mk->ty, &ms);
+        av_val r = av_local(F, rect(rt, e));
+        av_type vt = sty(et, e);
+        for (int i = 0; i < n; i++) {
+            av_val k = toi64(av_load(F, sty(mt_, e), av_add(F, mv, I64(i*ms))), mt_);
+            k = av_and(F, k, I64(a2 ? 2*na - 1 : na - 1));
+            av_val src = a2 ? av_var(F, AV_PTR) : x;
+            if (a2) {   // lanes of the second vector follow the first
+                av_set(F, src, x);
+                av_if(F, av_ge(F, k, I64(na)));
+                    av_set(F, src, y);
+                    av_set(F, k, av_sub(F, k, I64(na)));
+                av_end(F);
+            }
+            av_val v = av_load(F, vt, av_add(F, src, av_mul(F, k, I64(es))));
+            av_store(F, av_add(F, r, I64(i*es)), v);
+        }
+        *done = 1;
+        return r;
+    }
+    if (namedis(c, "__builtin_convertvector") && a0 && isvec(e->ty)) {
+        cp_type *rt = ST(e->ty), *et = ST(rt->base);
+        av_val x = rval(a0);
+        int64_t es;
+        int n = vlanes(rt, &es);
+        av_val r = av_local(F, rect(rt, e));
+        for (int i = 0; i < n; i++) av_store(F, av_add(F, r, I64(i*es)), vlane(x, a0->ty, i, et));
+        *done = 1;
+        return r;
     }
     if (namedis(c, "__builtin_complex") && a0 && a1) {
         cp_type *ct = ST(e->ty);
@@ -2065,7 +2288,7 @@ static av_val rval(cp_node *e)
     if (t && isint(t) && sty(t, e) == AV_I128) {
         u128 x;
         if (i128eval(e, &x)) return const128(x);
-    } else if (e->isconst == 1 && t && (isint(t) || isptr(t))) {
+    } else if (e->isconst == 1 && t && (isint(t) || isptr(t)) && !hasweak(e, 0)) {
         return av_int(F, vty(t, e), e->cval);
     }
     if (e->isconst == 2 && t && isflt(t)) {
@@ -2106,6 +2329,7 @@ static av_val rval(cp_node *e)
             return e->op == CP_K_REAL ? re : im;
         }
         case CP_PLUS: case CP_MINUS: case CP_TILDE:
+            if (isvec(e->ty)) return vunop(e->op, rval(e->a), e->a->ty, e);
             if (iscplx(e->ty)) {   // -z negates both parts; ~z is the conjugate
                 av_val re, im;
                 cget(rval(e->a), celem(e->a->ty), &re, &im);
@@ -2327,6 +2551,18 @@ static void designated(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw
 static void initval(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v)
 {
     t = ST(t);
+    if (isvec(t)) {   // a vector: its elements, in order
+        if (v->kind != CP_E_INITLIST) {
+            c->fn(c, t, off, boff, bw, v);
+            return;
+        }
+        int64_t es;
+        int n = vlanes(t, &es), i = 0;
+        for (cp_node *it = v->list; it && i < n; it = it->next, i++) {
+            initval(c, t->base, off + i*es, -1, 0, it->a);
+        }
+        return;
+    }
     if (iscplx(t)) {   // a scalar, though handled by address
         if (v->kind == CP_E_INITLIST) {
             if (v->list) initval(c, t, off, boff, bw, v->list->a);
@@ -2704,7 +2940,9 @@ static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *n
     if (init) initval(&c, t, 0, -1, 0, init);
     if (c.nr) flags &= ~AV_RDONLY;
     av_data *d = av_global(M, avs(name), flags);
-    av_dalign(d, (int32_t)(t->align > 0 ? t->align : 1));
+    int64_t al = t->align > 0 ? t->align : 1;
+    if (forcealign > al) al = forcealign;
+    av_dalign(d, (int32_t)al);
     // relocations in offset order
     for (int i = 1; i < c.nr; i++) {
         for (int j = i; j > 0 && c.r[j].off < c.r[j-1].off; j--) {
@@ -2816,6 +3054,7 @@ static void localdecl(cp_node *d)
             l->v = av_add(F, envp, I64((intptr_t)mapget(&curenv->off, s) - 1));
             mapput(&curenv->live, s, (void *)1);
         } else if (!isagg(t) && !iscplx(t) && !(s->flags & CP_YF_ADDRTAKEN) && !returns_twice
+                   && !symattr(s, "cleanup")
                    && !isvolatile(m->ty)) {
             evalvla(m->type);
             l->v = av_var(F, sty(t, m));
@@ -2829,14 +3068,22 @@ static void localdecl(cp_node *d)
             if (!isvla(t)) dtvalue(l->v, t);
         }
         mapput(&locals, s, l);
-        if (!m->a) continue;
-        if (l->mem) {
-            initlocal(l->v, t, m->a);
-        } else {
-            cp_node *v = m->a;
-            if (v->kind == CP_E_INITLIST) v = v->list ? v->list->a : 0;
-            if (v) av_set(F, l->v, cvt(rval(v), v->ty, t, v));
-            else av_set(F, l->v, zero(sty(t, m)));
+        if (m->a) {
+            if (l->mem) {
+                initlocal(l->v, t, m->a);
+            } else {
+                cp_node *v = m->a;
+                if (v->kind == CP_E_INITLIST) v = v->list ? v->list->a : 0;
+                if (v) av_set(F, l->v, cvt(rval(v), v->ty, t, v));
+                else av_set(F, l->v, zero(sty(t, m)));
+            }
+        }
+        cp_attr *ca = symattr(s, "cleanup");
+        cp_sym *cf = ca ? findfunc(attrident(ca)) : 0;
+        if (cf && ncln < 512) {   // called with the variable's address when its block ends
+            cln[ncln].fn = av_sym(F, avs(linkname(cf)));
+            cln[ncln].addr = l->v;
+            cln[ncln++].depth = bdepth;
         }
     }
 }
@@ -2897,12 +3144,14 @@ static void switchstmt(cp_node *s)
     free(cs.c);
     deadend();
     av_label saved = brklbl;
-    int hb = brkh;
+    int hb = brkh, cb = brkc;
     brklbl = brk;
     brkh = nvlasp;
+    brkc = ncln;
     stmt(s->b);
     brklbl = saved;
     brkh = hb;
+    brkc = cb;
     av_place(F, brk);
 }
 
@@ -2910,9 +3159,11 @@ static void retstmt(cp_node *s)
 {
     if (isvoid(fnret)) {
         if (s->a) discard(s->a);
+        runcleanups(0);
         envexit();
         av_ret(F, AV_NONE);
     } else if (!s->a) {
+        runcleanups(0);
         envexit();
         if (isrec(fnret)) av_ret(F, av_load(F, rect(fnret, s), av_local(F, rect(fnret, s))));
         else av_ret(F, zero(sty(fnret, s)));
@@ -2920,10 +3171,12 @@ static void retstmt(cp_node *s)
         av_val x = rval(s->a);
         if (iscplx(fnret)) x = cvt(x, s->a->ty, fnret, s);
         av_val v = av_load(F, rect(fnret, s), x);
+        runcleanups(0);
         envexit();
         av_ret(F, v);
     } else {
         av_val v = cvt(rval(s->a), s->a->ty, fnret, s);
+        runcleanups(0);
         envexit();
         av_ret(F, v);
     }
@@ -2934,14 +3187,18 @@ static void loopbody(cp_node *body, av_label brk, av_label cont)
 {
     av_label sb = brklbl, sc = contlbl;
     int hb = brkh, hc = conth;
+    int cb = brkc, cc = contc;
     brklbl = brk;
     contlbl = cont;
     brkh = conth = nvlasp;
+    brkc = contc = ncln;
     stmt(body);
     brklbl = sb;
     contlbl = sc;
     brkh = hb;
     conth = hc;
+    brkc = cb;
+    contc = cc;
 }
 
 static int hasvla(cp_node *block)
@@ -3082,7 +3339,12 @@ static void stmt(cp_node *s)
     case CP_S_COMPOUND: {
         int vla = hasvla(s) && nvlasp < 256;
         if (vla) vlasp[nvlasp++] = av_stacksave(F);
+        int mark = ncln;
+        bdepth++;
         for (cp_node *x = s->list; x; x = x->next) stmt(x);
+        runcleanups(mark);
+        ncln = mark;
+        bdepth--;
         if (vla) av_stackrestore(F, vlasp[--nvlasp]);
         return;
     }
@@ -3156,8 +3418,14 @@ static void stmt(cp_node *s)
         nestq[nnest++] = s;
         return;
     case CP_S_GOTO:
-        if (s->ref) av_jmp(F, lbl(s->ref));
-        else error(s, "goto to an unknown label");
+        if (s->ref) {
+            int ld = 0;   // the label's block depth: cleanups deeper than it run
+            for (cp_node *k = cp_ancestor(s->ref, CP_S_COMPOUND); k; k = cp_ancestor(k, CP_S_COMPOUND)) ld++;
+            int i = ncln;
+            while (i > 0 && cln[i - 1].depth > ld) i--;
+            runcleanups(i);
+            av_jmp(F, lbl(s->ref));
+        } else error(s, "goto to an unknown label");
         deadend();
         return;
     case CP_S_GOTOPTR: {
@@ -3173,11 +3441,13 @@ static void stmt(cp_node *s)
         return;
     }
     case CP_S_BREAK:
+        runcleanups(brkc);
         if (nvlasp > brkh) av_stackrestore(F, vlasp[brkh]);
         av_jmp(F, brklbl);
         deadend();
         return;
     case CP_S_CONTINUE:
+        runcleanups(contc);
         if (nvlasp > conth) av_stackrestore(F, vlasp[conth]);
         av_jmp(F, contlbl);
         deadend();
@@ -3444,7 +3714,18 @@ static void funcdef(cp_node *d)
         if (d > 0) av_dt_return(F, d);
     }
     if (s->linkage == CP_LINK_INTERNAL || s->func) av_symflags(M, avs(name), AV_STATIC);
-    else if (d->flags & CP_SC_INLINE) av_symflags(M, avs(name), AV_WEAK);
+    else if ((d->flags & CP_SC_INLINE) || symattr(s, "weak")) av_symflags(M, avs(name), AV_WEAK);
+    for (int k = 0; k < 2; k++) {   // constructors and destructors: .init_array / .fini_array
+        cp_attr *a = symattr(s, k ? "destructor" : "constructor");
+        if (!a) continue;
+        int64_t prio = attrint(a, -1);
+        char const *sec = prio >= 0 ? fmt(k ? ".fini_array.%05d" : ".init_array.%05d", (int)prio)
+                                    : (k ? ".fini_array" : ".init_array");
+        char const *ent = fmt(".Lctor%d", nanon++);
+        av_data *dd = av_global(M, avs(ent), AV_STATIC);
+        av_daddr(dd, avs(name), 0);
+        av_symsection(M, avs(ent), avs(sec));
+    }
     // nested functions: the environment, and the chain from the parent
     curfnsym = s;
     chainv = s->func ? av_chain(F) : AV_NONE;
@@ -3465,6 +3746,7 @@ static void funcdef(cp_node *d)
     mapclear(&addrlabels);
     returns_twice = 0;
     nvlasp = brkh = conth = 0;
+    ncln = bdepth = brkc = contc = 0;
     cp_walk(d->a, prescan, 0);
     loc(d);
     // parameters
@@ -3618,7 +3900,14 @@ static void globals(void)
         if (s->linkage == CP_LINK_INTERNAL) fl |= AV_STATIC;
         if (s->flags & CP_YF_THREADDUR) fl |= AV_TLS;
         if (cp_typeis(s->ty, CP_IS_CONST)) fl |= AV_RDONLY;
+        fl = symattrflags(s, fl);
+        cp_attr *al = symattr(s, "aligned");
+        forcealign = al ? attrint(al, 16) : 0;
         staticobj(t, def ? def->a : 0, fl, linkname(s));
+        forcealign = 0;
+        cp_attr *sa = symattr(s, "section");
+        char *sec = sa ? attrstr(sa) : 0;
+        if (sec) av_symsection(M, avs(linkname(s)), avs(sec));
         if (gdebug) {
             av_dtype d = dtype(t);
             if (d > 0) av_dt_global(M, avs(linkname(s)), d);
@@ -3647,6 +3936,10 @@ static int32_t needwalk(void *ctx, cp_node *n, cp_node *parent)
     (void)ctx;
     (void)parent;
     if (n->kind == CP_E_IDENT && n->ref && n->ref->sym) need(n->ref->sym);
+    if (n->kind == CP_D_DECLARATOR && n->sym) {   // cleanup functions
+        cp_attr *a = symattr(n->sym, "cleanup");
+        if (a) need(findfunc(attrident(a)));
+    }
     return 1;
 }
 
@@ -3662,11 +3955,19 @@ static int compileunit(void)
             cp_sym *s = d->list->sym;
             int inl = (d->flags & CP_SC_INLINE) && !(d->flags & CP_SC_EXTERN);
             if (s->linkage != CP_LINK_INTERNAL && !inl) need(s);
+            if (symattr(s, "constructor") || symattr(s, "destructor") || symattr(s, "used")) need(s);
         } else if (d->kind == CP_D_DECL) {
             for (cp_node *m = d->list; m; m = m->next) {
                 if (m->kind == CP_D_DECLARATOR && m->a) cp_walk(m->a, needwalk, 0);
             }
         }
+    }
+    // aliases: their targets are needed
+    for (cp_sym *s = U->syms; s; s = s->next) {
+        if (s->depth || (s->kind != CP_SYM_FUNC && s->kind != CP_SYM_VAR)) continue;
+        cp_attr *a = symattr(s, "alias");
+        char *t = a ? attrstr(a) : 0;
+        if (t) need(findfunc((cp_str){t, (ptrdiff_t)strlen(t)}));
     }
     for (int i = 0; i < nwork; i++) cp_walk(work[i]->a, needwalk, 0);
     usetramp = 0;
@@ -3675,6 +3976,19 @@ static int compileunit(void)
         if (d->kind == CP_D_FUNC && d->list && mapget(&needed, d->list->sym)) funcdef(d);
     }
     if (usetramp) emittramp();
+    // weak references, and aliases
+    for (cp_sym *s = U->syms; s; s = s->next) {
+        if (s->depth || (s->kind != CP_SYM_FUNC && s->kind != CP_SYM_VAR)) continue;
+        if ((s->kind == CP_SYM_FUNC && !mapget(&needed, s)) || (s->kind == CP_SYM_VAR && !(s->flags & CP_YF_DEFINED))) {
+            cp_attr *a = symattr(s, "alias");
+            char *t = a ? attrstr(a) : 0;
+            if (t) {
+                av_alias(M, avs(linkname(s)), avs(t));
+                av_symflags(M, avs(linkname(s)), symattrflags(s, s->linkage == CP_LINK_INTERNAL ? AV_STATIC : 0));
+            }
+        }
+        if (!(s->flags & CP_YF_DEFINED) && symattr(s, "weak")) av_symflags(M, avs(linkname(s)), AV_WEAK);
+    }
     return !nerrors;
 }
 
@@ -3704,6 +4018,9 @@ static char *objname(char const *src)
 }
 
 static void *dlopen_(char const *, int);
+
+static av_jit *jitimage;   // -run: its destructors run at exit
+static void jitfini(void) { av_jit_ctors(jitimage, 1); }
 
 int main(int argc, char **argv)
 {
@@ -3882,6 +4199,9 @@ int main(int argc, char **argv)
         }
         av_jit *j = av_jit_objs(&aa, last, objbytes, nob, 0, 0);
         if (!j) return av_printerrors(last) ? 1 : 1;
+        jitimage = j;
+        atexit(jitfini);
+        av_jit_ctors(j, 0);
         int (*mainfn)(int, char **, char **) =
             (int (*)(int, char **, char **))av_jit_fn(j, AV_S("main"));
         if (!mainfn) {
