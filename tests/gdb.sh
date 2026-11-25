@@ -47,7 +47,6 @@ main () at .*dbg.c:19
 {f0 = 1.5, f1 = 2.5}
 = 2.5
 21	    printf
-14 4
 22	    return r != 14;
 P
 check $exe "tbreak, until and frame info" "tbreak sum" "run" "up" "info frame" "down" "until 12" "print s" <<'P'

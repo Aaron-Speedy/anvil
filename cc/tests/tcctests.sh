@@ -15,7 +15,8 @@ for c in $D/*.c; do
     31_args) args="arg1 arg2 arg3 arg4 arg5";;
     46_grep) args="[^* ]*[:a:d: ]+\:\*-/: \$ 46_grep.c";;
     esac
-    (cd $D && timeout 30 $AVCC -w -o $T/x $c $flags -lm > $T/out 2>&1 && timeout 10 $T/x $args >> $T/out 2>&1)
+    if [ $n = 46_grep ]; then set -- '[^* ]*[:a:d: ]+\:\*-/: $' 46_grep.c; else set -- $args; fi
+    (cd $D && timeout 30 $AVCC -w -o $T/x $c $flags -lm > $T/out 2>&1 && timeout 10 $T/x "$@" >> $T/out 2>&1)
     if diff -b $T/out $D/$n.expect > /dev/null; then pass=$((pass+1))
     else fail=$((fail+1)); echo "FAIL $n"; diff $T/out $D/$n.expect | head -4 | cut -c1-200; fi
 done

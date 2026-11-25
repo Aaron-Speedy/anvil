@@ -346,6 +346,62 @@ static cp_type *ptarget(cp_type *t)
     return t ? ST(cp_target(t)) : 0;
 }
 
+// ---------------------------------------------------------------- debug types
+
+static Map dtmap;
+
+static av_dtype dtype(cp_type *t)
+{
+    t = ST(t);
+    if (!t || isvoid(t)) return 0;
+    void *c = mapget(&dtmap, t);
+    if (c) return (av_dtype)(intptr_t)c;
+    av_dtype d = 0;
+    cp_str name = cp_typename(&CA, U, t);
+    av_str nm = {name.data, name.len};
+    switch (t->kind) {
+    case CP_T_BUILTIN: case CP_T_ENUM: case CP_T_BITINT:
+        if (t->kind == CP_T_BUILTIN && (t->basic == CP_BT_LDOUBLE || (t->flags & CP_TF_COMPLEX)
+                                       || t->basic == CP_BT_INT128 || t->basic == CP_BT_UINT128)) break;
+        d = av_dt_scalar(M, nm, sty(t, 0));
+        break;
+    case CP_T_POINTER:
+        mapput(&dtmap, t, (void *)(intptr_t)-1);   // a cycle through this pointer: void *
+        d = av_dt_pointer(M, isfunc(t->base) ? 0 : dtype(t->base));
+        break;
+    case CP_T_ARRAY: {
+        av_dtype e = dtype(t->base);
+        if (e) d = av_dt_array(M, e, t->len);
+    } break;
+    case CP_T_STRUCT: case CP_T_UNION: {
+        d = av_dt_record(M, nm, t->kind == CP_T_UNION, t->size);
+        mapput(&dtmap, t, (void *)(intptr_t)d);
+        cp_field *f;
+        int32_t n = cp_fields(&CA, t, &f);
+        for (int32_t i = 0; i < n; i++) {
+            av_dtype ft = dtype(f[i].type);
+            if (!ft) continue;
+            if (f[i].bitwidth >= 0) {
+                av_dt_field(M, d, (av_str){f[i].name.data, f[i].name.len}, ft,
+                            f[i].bitoffset / 8, (int32_t)(f[i].bitoffset % 8), f[i].bitwidth);
+            } else {
+                av_dt_field(M, d, (av_str){f[i].name.data, f[i].name.len}, ft, f[i].offset, 0, 0);
+            }
+        }
+    } break;
+    }
+    if (mapget(&dtmap, t) == (void *)(intptr_t)-1 && d) mapput(&dtmap, t, (void *)(intptr_t)d);
+    else if (!mapget(&dtmap, t)) mapput(&dtmap, t, (void *)(intptr_t)d);
+    return d == -1 ? 0 : d;
+}
+
+static void dtvalue(av_val v, cp_type *t)
+{
+    if (!gdebug) return;
+    av_dtype d = dtype(t);
+    if (d > 0) av_dt_value(F, v, d);
+}
+
 // ---------------------------------------------------------------- values
 
 static int aflt(av_type t) { return t == AV_F32 || t == AV_F64; }
@@ -1959,7 +2015,10 @@ static void localdecl(cp_node *d)
             l->mem = 1;
             l->v = av_local(F, isagg(t) ? rect(t, m) : sty(t, m));
         }
-        if (nm.len) av_name(F, l->v, nm);
+        if (nm.len) {
+            av_name(F, l->v, nm);
+            if (!isvla(t)) dtvalue(l->v, t);
+        }
         mapput(&locals, s, l);
         if (!m->a) continue;
         if (l->mem) {
@@ -2255,6 +2314,10 @@ static void funcdef(cp_node *d)
     char const *name = linkname(s);
     av_type rt = isvoid(fnret) ? AV_VOID : isrec(fnret) ? rect(fnret, d) : sty(fnret, d);
     F = av_func(M, avs(name), rt);
+    if (gdebug && !isvoid(fnret)) {
+        av_dtype d = dtype(fnret);
+        if (d > 0) av_dt_return(F, d);
+    }
     if (s->linkage == CP_LINK_INTERNAL) av_symflags(M, avs(name), AV_STATIC);
     else if (d->flags & CP_SC_INLINE) av_symflags(M, avs(name), AV_WEAK);
     mapclear(&locals);
@@ -2326,7 +2389,10 @@ static void funcdef(cp_node *d)
                 l->v = v;
             }
         }
-        if (nm.len) av_name(F, l->v, nm);
+        if (nm.len) {
+            av_name(F, l->v, nm);
+            dtvalue(l->v, t);
+        }
         mapput(&locals, ps_, l);
     }
     for (int i = 0; i < np; i++) evalvla(ps[i]->type);
@@ -2376,6 +2442,10 @@ static void globals(void)
         if (s->flags & CP_YF_THREADDUR) fl |= AV_TLS;
         if (cp_typeis(s->ty, CP_IS_CONST)) fl |= AV_RDONLY;
         staticobj(t, def ? def->a : 0, fl, linkname(s));
+        if (gdebug) {
+            av_dtype d = dtype(t);
+            if (d > 0) av_dt_global(M, avs(linkname(s)), d);
+        }
     }
 }
 
@@ -2488,6 +2558,7 @@ int main(int argc, char **argv)
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
+        mapclear(&dtmap);
         if (!compileunit() || av_printerrors(M)) return 1;
         if (compileonly) {
             av_str o = av_object(&aa, M);

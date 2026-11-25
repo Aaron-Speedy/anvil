@@ -334,6 +334,26 @@ void av_srcfile(av_module *, av_str path);
 void av_loc(av_fn *, int32_t line, int32_t col);
 
 // ----------------------------------------------------------------------
+// Debug types (optional)
+// ----------------------------------------------------------------------
+
+// How the debugger shows values: named scalar types, typed pointers,
+// arrays, records with named fields, typedefs. Values without one show as
+// their anvil type. A record is created empty and its fields added after,
+// so records can point to themselves.
+typedef int32_t av_dtype;   // 0 is none
+av_dtype av_dt_scalar(av_module *, av_str name, av_type);
+av_dtype av_dt_pointer(av_module *, av_dtype target);   // target 0: void *
+av_dtype av_dt_array(av_module *, av_dtype elem, int64_t count);  // count -1: unknown
+av_dtype av_dt_record(av_module *, av_str name, int32_t isunion, int64_t size);
+void     av_dt_field(av_module *, av_dtype rec, av_str name, av_dtype,
+                     int64_t offset, int32_t bitoffset, int32_t bitwidth);
+av_dtype av_dt_typedef(av_module *, av_str name, av_dtype);
+void     av_dt_value(av_fn *, av_val, av_dtype);   // for a value given av_name
+void     av_dt_return(av_fn *, av_dtype);
+void     av_dt_global(av_module *, av_str sym, av_dtype);   // a global variable
+
+// ----------------------------------------------------------------------
 // Output
 // ----------------------------------------------------------------------
 
@@ -604,6 +624,7 @@ typedef struct {
     i32     ref;      // symbol (V_SYM) or slot (V_SLOT)
     i64     imm;      // V_INT value, V_FLT bits, V_SYM addend
     av_str  name;
+    av_dtype dt;      // debug type
 } av_value;
 
 enum { V_NONE, V_REG, V_INT, V_FLT, V_SYM, V_SLOT };
@@ -661,6 +682,7 @@ struct av_fn {
     av_ctl    *ctl;    i32 nctl, cctl;
     i64       *cases;  i32 ncases, ccases;   // open switches: value, label
     av_ins     scratch;                      // target for unreachable code
+    av_dtype   retdt;
 };
 
 struct av_module {
@@ -680,7 +702,23 @@ struct av_module {
     i32         curfile;     // 1 + index into files, 0 if none
     i32         nanon;
     i32         nfntags;
+    struct av_dt *dts;  i32 ndts, cdts;      // debug types
+    struct av_dglobal *dglobals; i32 ndglobals, cdglobals;
 };
+
+enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
+typedef struct { av_str name; av_dtype dt; i64 off; i32 boff, bits; } av_dtfield;
+struct av_dt {
+    u8         kind;
+    av_str     name;
+    av_type    type;      // DT_SCALAR
+    av_dtype   target;    // pointer, array element, typedef
+    i64        count;     // array length, record size
+    b32        isunion;
+    av_dtfield *fields; i32 nfields, cfields;
+    i32        die;
+};
+struct av_dglobal { i32 sym; av_dtype dt; };
 
 // Out of memory: unwind to the public entry point.
 static void av_oom_(av_module *m)
@@ -1220,6 +1258,109 @@ void av_srcfile(av_module *m, av_str path)
 // Data
 // ----------------------------------------------------------------------
 
+// Debug types
+
+static av_dtype av_newdt_(av_module *m, u8 kind, av_str name)
+{
+    if (!m->ndts) PUSH(m, m->dts, m->ndts, m->cdts)->kind = 0;   // 0: none
+    struct av_dt *d = PUSH(m, m->dts, m->ndts, m->cdts);
+    av_zero_(d, (iz)sizeof(*d));
+    d->kind = kind;
+    d->name = av_strdup_(m, name);
+    return m->ndts - 1;
+}
+
+static b32 av_gooddt_(av_module *m, av_dtype d) { return d > 0 && d < m->ndts; }
+
+static av_str av_nostr_(void)
+{
+    av_str s = {0, 0};
+    return s;
+}
+
+av_dtype av_dt_scalar(av_module *m, av_str name, av_type t)
+{
+    GUARD(m, 0);
+    if (!av_validtype_(m, t) || av_isagg_(t)) {
+        av_merr_(m, "av_dt_scalar: %T is not a scalar type", t);
+        return 0;
+    }
+    av_dtype d = av_newdt_(m, DT_SCALAR, name);
+    m->dts[d].type = t;
+    return d;
+}
+
+av_dtype av_dt_pointer(av_module *m, av_dtype target)
+{
+    GUARD(m, 0);
+    av_dtype d = av_newdt_(m, DT_PTR, av_nostr_());
+    m->dts[d].target = av_gooddt_(m, target) ? target : 0;
+    return d;
+}
+
+av_dtype av_dt_array(av_module *m, av_dtype elem, int64_t count)
+{
+    GUARD(m, 0);
+    if (!av_gooddt_(m, elem)) {
+        av_merr_(m, "av_dt_array: bad element type");
+        return 0;
+    }
+    av_dtype d = av_newdt_(m, DT_ARRAY, av_nostr_());
+    m->dts[d].target = elem;
+    m->dts[d].count = count;
+    return d;
+}
+
+av_dtype av_dt_record(av_module *m, av_str name, int32_t isunion, int64_t size)
+{
+    GUARD(m, 0);
+    av_dtype d = av_newdt_(m, DT_RECORD, name);
+    m->dts[d].isunion = isunion != 0;
+    m->dts[d].count = size < 0 ? 0 : size;
+    return d;
+}
+
+void av_dt_field(av_module *m, av_dtype rec, av_str name, av_dtype t, int64_t offset,
+                 int32_t bitoffset, int32_t bitwidth)
+{
+    GUARD(m, );
+    if (!av_gooddt_(m, rec) || m->dts[rec].kind != DT_RECORD || !av_gooddt_(m, t)) {
+        av_merr_(m, "av_dt_field: bad record or field type");
+        return;
+    }
+    struct av_dt *r = &m->dts[rec];
+    av_dtfield *fl = PUSH(m, r->fields, r->nfields, r->cfields);
+    fl->name = av_strdup_(m, name);
+    fl->dt   = t;
+    fl->off  = offset;
+    fl->boff = bitoffset;
+    fl->bits = bitwidth;
+}
+
+av_dtype av_dt_typedef(av_module *m, av_str name, av_dtype t)
+{
+    GUARD(m, 0);
+    if (!av_gooddt_(m, t)) {
+        av_merr_(m, "av_dt_typedef: bad type");
+        return 0;
+    }
+    av_dtype d = av_newdt_(m, DT_TYPEDEF, name);
+    m->dts[d].target = t;
+    return d;
+}
+
+void av_dt_global(av_module *m, av_str sym, av_dtype t)
+{
+    GUARD(m, );
+    if (!av_gooddt_(m, t) || !av_goodname_(sym)) {
+        av_merr_(m, "av_dt_global: bad symbol or type");
+        return;
+    }
+    struct av_dglobal *g = PUSH(m, m->dglobals, m->ndglobals, m->cdglobals);
+    g->sym = av_intern_(m, sym);
+    g->dt  = t;
+}
+
 static b32 av_define_(av_module *m, av_str name, u8 kind, i32 *sym)
 {
     if (!av_goodname_(name)) {
@@ -1706,6 +1847,18 @@ void av_name(av_fn *f, av_val v, av_str name)
     if (f->vals[i].kind == V_SLOT && !f->vals[i].imm) {
         f->slots[f->vals[i].ref].name = f->vals[i].name;
     }
+}
+
+void av_dt_value(av_fn *f, av_val v, av_dtype t)
+{
+    FGUARD(f, );
+    i32 i = av_use_(f, v, "av_dt_value");
+    if (i && av_gooddt_(f->m, t)) f->vals[i].dt = t;
+}
+
+void av_dt_return(av_fn *f, av_dtype t)
+{
+    if (f && av_gooddt_(f->m, t)) f->retdt = t;
 }
 
 av_type av_typeof(av_fn *f, av_val v)
@@ -3183,6 +3336,7 @@ typedef struct { iz off; i32 file, line, col; b32 pe; } av_row;
 typedef struct {
     av_str  name;
     av_type type;
+    av_dtype dt;
     i32     fboff;    // offset from the CFA
     b32     param;
 } av_dvar;
@@ -3193,6 +3347,7 @@ typedef struct {
     iz       start, end;
     i32      line, file;
     av_type  ret;
+    av_dtype retdt;
     b32      global;
     av_dvar *vars;  i32 nvars, cvars;
     iz       cfi_push, cfi_mov, cfi_saves, cfi_ret;
@@ -4780,6 +4935,7 @@ static void av_genfn_(av_out *out, av_fn *f)
     df->line  = f->declline;
     df->file  = f->declfile;
     df->ret   = f->ret;
+    df->retdt = f->retdt;
     df->global = !(m->syms[f->sym].flags & AV_STATIC);
     av_asm *a = &g->a;
     if (out->debug && f->declline) {
@@ -4856,6 +5012,7 @@ static void av_genfn_(av_out *out, av_fn *f)
             av_dvar dv;
             dv.name  = x->name;
             dv.type  = t;
+            dv.dt    = x->dt;
             dv.fboff = off - 16;
             dv.param = (x->flags & VF_PARAM) != 0;
             *PUSH(m, vars, nvars, cvars) = dv;
@@ -4948,7 +5105,8 @@ enum {
 
 enum {
     AB_CU = 1, AB_FN, AB_FNVOID, AB_PARAM, AB_VAR, AB_BASE, AB_PTR, AB_STRUCT,
-    AB_MEMBER, AB_UNION, AB_ARRAY, AB_RANGE, AB_OPAQUE,
+    AB_MEMBER, AB_UNION, AB_ARRAY, AB_RANGE, AB_OPAQUE, AB_PTRT, AB_DSTRUCT, AB_DUNION,
+    AB_DMEMBER, AB_BMEMBER, AB_TYPEDEF, AB_RANGE0, AB_GVAR,
 };
 
 static void av_abbrev_(av_module *m, av_buf *b, i32 code, i32 tag, b32 children, ...)
@@ -5068,6 +5226,21 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline)
     av_abbrev_(m, ab, AB_ARRAY, DW_TAG_array_type, 1, DW_AT_type, DW_FORM_ref4, 0);
     av_abbrev_(m, ab, AB_RANGE, DW_TAG_subrange_type, 0, DW_AT_count, DW_FORM_udata, 0);
     av_abbrev_(m, ab, AB_OPAQUE, DW_TAG_structure_type, 0, DW_AT_byte_size, DW_FORM_udata, 0);
+    av_abbrev_(m, ab, AB_PTRT, DW_TAG_pointer_type, 0, DW_AT_byte_size, DW_FORM_data1,
+               DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_DSTRUCT, DW_TAG_structure_type, 1, DW_AT_name, DW_FORM_string,
+               DW_AT_byte_size, DW_FORM_udata, 0);
+    av_abbrev_(m, ab, AB_DUNION, DW_TAG_union_type, 1, DW_AT_name, DW_FORM_string,
+               DW_AT_byte_size, DW_FORM_udata, 0);
+    av_abbrev_(m, ab, AB_DMEMBER, DW_TAG_member, 0, DW_AT_name, DW_FORM_string,
+               DW_AT_type, DW_FORM_ref4, DW_AT_data_member_location, DW_FORM_udata, 0);
+    av_abbrev_(m, ab, AB_BMEMBER, DW_TAG_member, 0, DW_AT_name, DW_FORM_string,
+               DW_AT_type, DW_FORM_ref4, 0x6b, DW_FORM_udata, 0x0d, DW_FORM_udata, 0);
+    av_abbrev_(m, ab, AB_TYPEDEF, 0x16, 0, DW_AT_name, DW_FORM_string, DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_RANGE0, DW_TAG_subrange_type, 0, 0);
+    av_abbrev_(m, ab, AB_GVAR, DW_TAG_variable, 0, DW_AT_name, DW_FORM_string,
+               DW_AT_type, DW_FORM_ref4, DW_AT_external, DW_FORM_flag,
+               DW_AT_location, DW_FORM_exprloc, 0);
     av_put1_(m, ab, 0);
 
     i32 textsym = o->secs[out->stext].sym;
@@ -5099,6 +5272,94 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline)
         av_dwtypes_(out, b, df->ret);
         for (i32 k = 0; k < df->nvars; k++) av_dwtypes_(out, b, df->vars[k].type);
     }
+    // debug types, with references patched once every one has its offset
+    i32 nfix = 0;
+    for (i32 d = 1; d < m->ndts; d++) nfix += m->dts[d].nfields;
+    iz *fix = NEW(m, nfix + 2*(iz)m->ndts + 1, iz);
+    av_dtype *fixdt = NEW(m, nfix + 2*(iz)m->ndts + 1, av_dtype);
+    nfix = 0;
+    #define DTREF(t) do { fix[nfix] = b->len; fixdt[nfix++] = (t); av_putle_(m, b, 0, 4); } while (0)
+    for (i32 d = 1; d < m->ndts; d++) {
+        struct av_dt *dt = &m->dts[d];
+        dt->die = (i32)b->len;
+        switch (dt->kind) {
+        case DT_SCALAR: {
+            av_putuleb_(m, b, AB_BASE);
+            av_putstr_(m, b, dt->name);
+            av_put1_(m, b, 0);
+            u8 enc = av_isflt_(dt->type) ? 4 : (dt->type == AV_U8 || dt->type == AV_U16) ? 8 : 5;
+            if (dt->type == AV_PTR) enc = 8;
+            av_put1_(m, b, enc);
+            av_put1_(m, b, m->types[dt->type].size);
+        } break;
+        case DT_PTR:
+            if (!dt->target) {
+                av_putuleb_(m, b, AB_PTR);
+                av_put1_(m, b, 8);
+            } else {
+                av_putuleb_(m, b, AB_PTRT);
+                av_put1_(m, b, 8);
+                DTREF(dt->target);
+            }
+            break;
+        case DT_ARRAY:
+            av_putuleb_(m, b, AB_ARRAY);
+            DTREF(dt->target);
+            if (dt->count >= 0) {
+                av_putuleb_(m, b, AB_RANGE);
+                av_putuleb_(m, b, (u64)dt->count);
+            } else {
+                av_putuleb_(m, b, AB_RANGE0);
+            }
+            av_put1_(m, b, 0);
+            break;
+        case DT_RECORD:
+            av_putuleb_(m, b, dt->isunion ? AB_DUNION : AB_DSTRUCT);
+            av_putstr_(m, b, dt->name);
+            av_put1_(m, b, 0);
+            av_putuleb_(m, b, (u64)dt->count);
+            for (i32 k = 0; k < dt->nfields; k++) {
+                av_dtfield *fl = &dt->fields[k];
+                av_putuleb_(m, b, fl->bits ? AB_BMEMBER : AB_DMEMBER);
+                av_putstr_(m, b, fl->name);
+                av_put1_(m, b, 0);
+                DTREF(fl->dt);
+                if (fl->bits) {
+                    av_putuleb_(m, b, (u64)(fl->off*8 + fl->boff));
+                    av_putuleb_(m, b, (u64)fl->bits);
+                } else {
+                    av_putuleb_(m, b, (u64)fl->off);
+                }
+            }
+            av_put1_(m, b, 0);
+            break;
+        case DT_TYPEDEF:
+            av_putuleb_(m, b, AB_TYPEDEF);
+            av_putstr_(m, b, dt->name);
+            av_put1_(m, b, 0);
+            DTREF(dt->target);
+            break;
+        }
+    }
+    #undef DTREF
+    for (i32 k = 0; k < nfix; k++) {
+        u64 v = (u64)m->dts[fixdt[k]].die;
+        for (i32 j = 0; j < 4; j++) b->data[fix[k] + j] = (u8)(v >> (8*j));
+    }
+    for (i32 g = 0; g < m->ndglobals; g++) {
+        struct av_dglobal *dg = &m->dglobals[g];
+        i32 os = out->symmap[dg->sym];
+        if (os < 0 || m->syms[dg->sym].kind != SK_DATA) continue;
+        av_putuleb_(m, b, AB_GVAR);
+        av_putstr_(m, b, m->syms[dg->sym].name);
+        av_put1_(m, b, 0);
+        av_putle_(m, b, (u64)m->dts[dg->dt].die, 4);
+        av_put1_(m, b, !(m->syms[dg->sym].flags & AV_STATIC));
+        av_putuleb_(m, b, 9);
+        av_put1_(m, b, 0x03);   // DW_OP_addr
+        av_addrel_(m, is, b->len, R_X86_64_64, os, 0);
+        av_putle_(m, b, 0, 8);
+    }
     for (i32 i = 0; i < out->nfns; i++) {
         av_dfn *df = &out->fns[i];
         b32 isvoid = df->ret == AV_VOID;
@@ -5107,7 +5368,8 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline)
         av_put1_(m, b, 0);
         av_putuleb_(m, b, (u64)(df->file ? df->file : 1));
         av_putuleb_(m, b, (u64)df->line);
-        if (!isvoid) av_putle_(m, b, (u64)m->types[df->ret].dwarf, 4);
+        if (!isvoid) av_putle_(m, b, (u64)(df->retdt ? m->dts[df->retdt].die
+                                                     : m->types[df->ret].dwarf), 4);
         av_put1_(m, b, df->global);
         av_addrel_(m, is, b->len, R_X86_64_64, textsym, df->start);
         av_putle_(m, b, 0, 8);
@@ -5116,11 +5378,11 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline)
         av_put1_(m, b, 0x9c);   // DW_OP_call_frame_cfa
         for (i32 k = 0; k < df->nvars; k++) {
             av_dvar *dv = &df->vars[k];
-            if (dv->type == AV_VOID) continue;
+            if (dv->type == AV_VOID && !dv->dt) continue;
             av_putuleb_(m, b, dv->param ? AB_PARAM : AB_VAR);
             av_putstr_(m, b, dv->name);
             av_put1_(m, b, 0);
-            av_putle_(m, b, (u64)m->types[dv->type].dwarf, 4);
+            av_putle_(m, b, (u64)(dv->dt ? m->dts[dv->dt].die : m->types[dv->type].dwarf), 4);
             av_buf loc = {0};
             av_put1_(m, &loc, 0x91);   // DW_OP_fbreg
             av_putsleb_(m, &loc, dv->fboff);
