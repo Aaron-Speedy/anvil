@@ -129,6 +129,9 @@ is covered broadly: nested functions with trampolines, `__int128`,
 sense on Linux. `cc/CORPUS.md` has the coverage table.
 
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
+    cc/corpus/run.sh [-O n] zlib lua ...   real projects; see cc/CORPUS.md
+    cc/tests/fnbisect.sh ./avcc prog.c     which function is miscompiled
+    cc/tests/creduce.py ./avcc prog.c out.c   shrink a miscompiled program
 
 ## Limits
 
