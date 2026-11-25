@@ -789,6 +789,7 @@ static av_str av_strdup_(av_module *m, av_str s)
 // Byte buffers, growing in the arena.
 static void av_need_(av_module *m, av_buf *b, iz n)
 {
+    if (n < 0) av_oom_(m);
     if (n <= b->cap - b->len) return;
     iz c = b->cap ? b->cap : 64;
     while (c - b->len < n) {
@@ -6470,7 +6471,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
         av_gsym *g = s->glob >= 0 ? &L->g[s->glob] : 0;
         u64 v;
         if (g && g->import) {
-            v = L->jit ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
+            v = L->jit && L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
             if (L->jit && !v && g->strong) {
                 av_lerr_(L, "undefined symbol %S", g->name);
             }
@@ -6510,7 +6511,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
                     S = (u64)(sym->sec == SEC_ABS ? sym->value
                               : L->objs[g->obj].syms[g->sym].value);
                 } else if (undef && L->jit && g->plt < 0) {
-                    S = (u64)(uintptr_t)L->resolve(L->ctx, g->name);   // absolute
+                    S = L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
                 } else if (undef && !L->jit && g->plt < 0) {
                     S = 0;
                 } else {
@@ -6693,20 +6694,20 @@ static av_str av_writeexe_(av_image *L, u64 entry)
     av_module *m = L->m;
     av_lsec *ls = L->secs;
     u64 base = L->base;
-    av_buf out = {0};
-    av_putz_(m, &out, (iz)L->size);
-    for (i32 k = 0; k < LS_NALLOC; k++) {
-        if (ls[k].type == SHT_NOBITS || !ls[k].b.len) continue;
-        av_cpy_(out.data + ls[k].addr, ls[k].b.data, ls[k].b.len);
-    }
     // end of file content: the end of the last non-bss section
-    u64 fend = 0;
+    u64 fend = 64 + 56*10;
     for (i32 k = 0; k < LS_NALLOC; k++) {
         if (ls[k].type == SHT_NOBITS || !ls[k].b.len) continue;
         u64 e = ls[k].addr + (u64)ls[k].b.len;
         if (e > fend) fend = e;
     }
-    out.len = (iz)fend;
+    if (fend > ((u64)1 << 40)) av_oom_(m);
+    av_buf out = {0};
+    av_putz_(m, &out, (iz)fend);
+    for (i32 k = 0; k < LS_NALLOC; k++) {
+        if (ls[k].type == SHT_NOBITS || !ls[k].b.len) continue;
+        av_cpy_(out.data + ls[k].addr, ls[k].b.data, ls[k].b.len);
+    }
     u64 wstart = av_align_(L->rxend, 0x1000);
     // program headers
     av_buf ph = {0};
