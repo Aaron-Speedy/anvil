@@ -598,6 +598,10 @@ static av_val cvt0(av_val v, cp_type *from, cp_type *to, cp_node *where)
 static MT mt(cp_type *t, cp_node *where)
 {
     MT r = {vty(t, where), isuns(t)};
+    // an unsigned int bit-field narrower than int promotes to int (every
+    // value fits), so it compares and divides signed
+    if (r.uns && r.t == AV_I32 && where && where->kind == CP_E_MEMBER && where->ref
+            && where->ref->bitwidth >= 0 && where->ref->bitwidth < 32) r.uns = 0;
     return r;
 }
 
