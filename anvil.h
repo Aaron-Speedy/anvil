@@ -8746,7 +8746,7 @@ static void av_opeep_(av_opt *o)
                     op = in->sub = B_ADD;
                     c = (i64)(0 - (u64)c);
                     if (!w64) c = (i32)c;
-                    in->b = av_intval_(f, f->vals[in->b].type, c);
+                    in->b = av_intval_(f, in->type == AV_PTR ? AV_I64 : in->type, c);   // the op's type: a u8 26 has no -26
                 }
                 // (u8) y & c, c within the small type: y & c (the cast only
                 // clears bits the mask clears too)
@@ -8769,7 +8769,7 @@ static void av_opeep_(av_opt *o)
                     i64 c2 = f->vals[xi->b].imm;
                     c = (i64)((u64)c + (xi->sub == B_ADD ? (u64)c2 : 0 - (u64)c2));
                     if (!w64) c = (i32)c;
-                    in->b = av_intval_(f, f->vals[in->b].type, c);
+                    in->b = av_intval_(f, in->type == AV_PTR ? AV_I64 : in->type, c);
                     in->a = xi->a;
                 }
                 if (((op == B_ADD || op == B_SUB || op == B_OR || op == B_XOR || op == B_SHL

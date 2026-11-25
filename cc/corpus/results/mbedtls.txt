@@ -26,3 +26,5 @@ rtime_avcc2=102109
 rtime_gcc0=106205
 rtime_gcc1=104499
 rtime_gcc2=106822
+rtime_clang1=105127
+rtime_clang2=104242
