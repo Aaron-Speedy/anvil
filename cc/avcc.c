@@ -2085,6 +2085,23 @@ static av_val builtin(cp_node *e, int *done)
         *done = 1;
         return cnew(ct, re, im);
     }
+    if (namedis(c, "__builtin_fpclassify") && argn(e, 5)) {   // (nan, inf, normal, subnormal, zero, x)
+        cp_node *xn = argn(e, 5);
+        av_val k[5];
+        for (int i = 0; i < 5; i++) k[i] = mcvt(rval(argn(e, i)), mt(argn(e, i)->ty, e), (MT){AV_I32, 0});
+        av_type xt = vty(xn->ty, xn);
+        av_val x = rval(xn), ax = av_var(F, xt), r = av_var(F, AV_I32);
+        double mn = xt == AV_F32 ? 1.17549435e-38 : 2.2250738585072014e-308;
+        av_set(F, ax, x);
+        av_if(F, av_lt(F, x, zero(xt))); av_set(F, ax, av_neg(F, x)); av_end(F);
+        av_set(F, r, k[2]);
+        av_if(F, av_lt(F, ax, xt == AV_F80 ? av_float80(F, 0x8000000000000000ull, 1) : av_float(F, xt, mn))); av_set(F, r, k[3]); av_end(F);
+        av_if(F, av_eq(F, x, zero(xt))); av_set(F, r, k[4]); av_end(F);
+        av_if(F, av_eq(F, ax, av_float(F, xt, 1e308 * 10))); av_set(F, r, k[1]); av_end(F);
+        av_if(F, av_ne(F, x, x)); av_set(F, r, k[0]); av_end(F);
+        *done = 1;
+        return r;
+    }
     if (namedis(c, "__builtin_frame_address")) return av_frameaddr(F, (int32_t)constof(a0));
     if (namedis(c, "__builtin_return_address")) return av_retaddr(F, (int32_t)constof(a0));
     int ovp = namedis(c, "__builtin_add_overflow_p") || namedis(c, "__builtin_sub_overflow_p")
