@@ -4,3 +4,4 @@ build() { $CC $CFLAGS -Iposix -I. -DPERFORMANCE_RUN=1 -DFLAGS_STR="\"$CFLAGS\"" 
 check() { ./coremark 0x0 0x0 0x66 2000 > c.out 2>&1; grep -q "crcfinal" c.out && ! grep -qi "errors detected\|ERROR! *[a-z]* *crc" c.out && echo 1/1 || echo 0/1; }
 work() { ./coremark 0x0 0x0 0x66 2000 | grep -i "crc\|validated"; }
 bench() { ./coremark 0x0 0x0 0x66 20000; }
+jitwork() { $CC $CFLAGS -Iposix -I. -DPERFORMANCE_RUN=1 -DFLAGS_STR="\"$CFLAGS\"" core_list_join.c core_matrix.c core_state.c core_util.c posix/core_portme.c -run core_main.c 0x0 0x0 0x66 2000 | grep -i "crc\|validated"; }

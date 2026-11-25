@@ -1,0 +1,5 @@
+url=https://www.kernel.org/pub/software/scm/git/git-2.47.0.tar.xz
+build() { make -j4 CC="$CC" CFLAGS="$CFLAGS" NO_OPENSSL=1 NO_CURL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 git > /dev/null 2>&1 && make -j4 CC="$CC" CFLAGS="$CFLAGS" NO_OPENSSL=1 NO_CURL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 all > /dev/null 2>&1; }
+check() { cd t && ok=0; n=0; for t in t0000-basic.sh t0001-init.sh t1000-read-tree-m-3way.sh t3200-branch.sh t4013-diff-various.sh t5300-pack-object.sh t7600-merge.sh t0021-conversion.sh; do n=$((n+1)); sh $t > /dev/null 2>&1 && ok=$((ok+1)); done; echo $ok/$n; }
+work() { rm -rf wr && ./git init -q wr && cd wr && for i in 1 2 3; do echo "line $i" >> f; ../git add f; ../git -c user.name=a -c user.email=b commit -qm "c$i" --date="2000-01-0$i"; done; GIT_EXEC_PATH=.. ../git log --format=%s | tr '\n' ' '; ../git cat-file -p HEAD^{tree}; }
+bench() { rm -rf br && ./git init -q br && cp -r Documentation br/ && cd br && ../git add . && ../git -c user.name=a -c user.email=b commit -qm x && for i in 1 2 3; do ../git -c core.compression=9 gc -q --aggressive; ../git log --stat > /dev/null; done; }

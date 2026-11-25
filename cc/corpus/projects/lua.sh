@@ -20,3 +20,4 @@ local s = 0 for k = 1, 30 do for i = 1, #t, 7 do s = s + #t[i] end end
 print(fib(30), s)
 L
 src/lua b.lua; }
+jitwork() { cd src && $CC $CFLAGS -DLUA_USE_LINUX $(ls *.c | grep -v -e luac.c -e lua.c) -run lua.c ../w.lua; }

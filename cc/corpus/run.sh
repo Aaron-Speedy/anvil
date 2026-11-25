@@ -16,7 +16,7 @@ OPT=-O0
 [ "$1" = -O ] && { OPT=-O$2; shift 2; }
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 for p in "$@"; do
-    unset url; . $HERE/projects/$p.sh
+    unset url; unset -f jitwork; . $HERE/projects/$p.sh
     mkdir -p $DL/$p
     [ -f $DL/$p/src.tar ] || curl -fsSL -o $DL/$p/src.tar "$url" || { echo "$p: download failed"; continue; }
     R=$HERE/results/$p$OPT.txt
@@ -42,6 +42,10 @@ for p in "$@"; do
         (cd $WORK/$p-avcc && work $WORK/$p-avcc) > $WORK/$p.a.out 2>&1
         (cd $WORK/$p-gcc0 && work $WORK/$p-gcc0) > $WORK/$p.g.out 2>&1
         cmp -s $WORK/$p.a.out $WORK/$p.g.out && rec agree yes || rec agree NO
+        if type jitwork > /dev/null 2>&1; then   # the same workload, compiled into memory
+            (cd $WORK/$p-avcc && CC=$AVCC CFLAGS=$OPT jitwork) > $WORK/$p.j.out 2>&1
+            cmp -s $WORK/$p.j.out $WORK/$p.g.out && rec jit yes || rec jit NO
+        fi
         for v in avcc gcc0 gcc2 clang2; do
             grep -q build_$v=ok $R || continue
             best=
