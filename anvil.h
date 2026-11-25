@@ -2983,6 +2983,12 @@ static void av_alui_(av_asm *a, i32 op, i32 sz, av_rm x, i64 v)
     } else if (av_fits8_(v)) {
         av_xop_(a, sz, 0x83, 0x83, op, x, 1);
         av_e1_(a, v);
+    } else if (x.isreg && x.reg == RAX) {   // the short accumulator form
+        if (sz == 2) av_e1_(a, 0x66);
+        if (sz == 8) av_e1_(a, 0x48);
+        av_e1_(a, op*8 + 5);
+        if (sz == 2) av_putle_(a->m, a->b, (u64)v, 2);
+        else av_e4_(a, v);
     } else {
         av_xop_(a, sz, 0x81, 0x81, op, x, sz == 2 ? 2 : 4);
         if (sz == 2) av_putle_(a->m, a->b, (u64)v, 2);
@@ -3004,6 +3010,10 @@ static void av_f7_(av_asm *a, i32 op, i32 sz, av_rm x)   { av_xop_(a, sz, 0xf6, 
 static void av_shcl_(av_asm *a, i32 op, i32 sz, av_rm x) { av_xop_(a, sz, 0xd2, 0xd3, op, x, 0); }
 static void av_shi_(av_asm *a, i32 op, i32 sz, av_rm x, i32 n)
 {
+    if (n == 1) {
+        av_xop_(a, sz, 0xd0, 0xd1, op, x, 0);
+        return;
+    }
     av_xop_(a, sz, 0xc0, 0xc1, op, x, 1);
     av_e1_(a, n);
 }
@@ -5485,7 +5495,12 @@ static b32 av_readobj_(av_module *m, av_str in, av_obj *o, av_str name)
         }
     }
     u8 const *ss = sh + 64*shstrndx;
-    av_str shstr = {(char *)p + av_rd_(ss + 24, 8), (iz)av_rd_(ss + 32, 8)};
+    av_str shstr = {0, 0};
+    u32 sstype = (u32)av_rd_(ss + 4, 4);
+    if (sstype != SHT_NOBITS && sstype != SHT_NULL) {
+        shstr.data = (char *)p + av_rd_(ss + 24, 8);
+        shstr.len = (iz)av_rd_(ss + 32, 8);
+    }
     o->secs = NEW(m, (iz)shnum, av_osec);
     o->nsecs = o->csecs = (i32)shnum;
     i32 symsec = -1;

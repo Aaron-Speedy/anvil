@@ -1,0 +1,113 @@
+// dbg: build a small program with source locations, for tests/gdb.sh
+//
+//   dbg DIR    writes DIR/dbg.c (the source it pretends to be compiled
+//              from) and DIR/dbg (the executable, linked by anvil)
+#define ANVIL_IMPLEMENTATION
+#define ANVIL_HOSTED
+#include "../anvil.h"
+#include <stdio.h>
+#include <string.h>
+
+static char const source[] =
+    "int square(int x)\n"                          // 1
+    "{\n"                                           // 2
+    "    int y = x * x;\n"                          // 3
+    "    return y;\n"                               // 4
+    "}\n"                                           // 5
+    "\n"                                            // 6
+    "int sum(int n)\n"                              // 7
+    "{\n"                                           // 8
+    "    int s = 0;\n"                              // 9
+    "    for (int i = 0; i < n; i++)\n"             // 10
+    "        s += square(i);\n"                     // 11
+    "    return s;\n"                               // 12
+    "}\n"                                           // 13
+    "\n"                                            // 14
+    "struct pt { double x, y; };\n"                 // 15
+    "\n"                                            // 16
+    "int main(void)\n"                              // 17
+    "{\n"                                           // 18
+    "    struct pt p = {1.5, 2.5};\n"               // 19
+    "    int r = sum(4);\n"                         // 20
+    "    printf(\"%d %g\\n\", r, p.x + p.y);\n"     // 21
+    "    return r != 14;\n"                         // 22
+    "}\n";                                          // 23
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    char path[4096];
+    av_arena a = av_newarena(1 << 20);
+    av_module *m = av_new(&a);
+    snprintf(path, sizeof(path), "%s/dbg.c", argv[1]);
+    av_srcfile(m, (av_str){path, (ptrdiff_t)strlen(path)});
+    FILE *f = fopen(path, "w");
+    if (!f) return 1;
+    fputs(source, f);
+    fclose(f);
+
+    av_fn *sq = av_func(m, AV_S("square"), AV_I32);
+    av_loc(sq, 1, 1);
+    av_val x = av_param(sq, AV_I32);
+    av_name(sq, x, AV_S("x"));
+    av_loc(sq, 3, 5);
+    av_val y = av_var(sq, AV_I32);
+    av_name(sq, y, AV_S("y"));
+    av_set(sq, y, av_mul(sq, x, x));
+    av_loc(sq, 4, 5);
+    av_ret(sq, y);
+
+    av_fn *sm = av_func(m, AV_S("sum"), AV_I32);
+    av_loc(sm, 7, 1);
+    av_val n = av_param(sm, AV_I32);
+    av_name(sm, n, AV_S("n"));
+    av_loc(sm, 9, 5);
+    av_val s = av_var(sm, AV_I32);
+    av_name(sm, s, AV_S("s"));
+    av_set(sm, s, av_int(sm, AV_I32, 0));
+    av_loc(sm, 10, 10);
+    av_val i = av_var(sm, AV_I32);
+    av_name(sm, i, AV_S("i"));
+    av_set(sm, i, av_int(sm, AV_I32, 0));
+    av_loop(sm);
+        av_loc(sm, 10, 21);
+        av_breakif(sm, av_ge(sm, i, n));
+        av_loc(sm, 11, 9);
+        av_val sqi = av_call(sm, av_sym(sm, AV_S("square")), AV_I32, AV_ARGS(i));
+        av_set(sm, s, av_add(sm, s, sqi));
+    av_next(sm);
+        av_loc(sm, 10, 28);
+        av_set(sm, i, av_add(sm, i, av_int(sm, AV_I32, 1)));
+    av_end(sm);
+    av_loc(sm, 12, 5);
+    av_ret(sm, s);
+
+    av_type pt = av_struct(m, 2, (av_type[]){AV_F64, AV_F64});
+    av_fn *mn = av_func(m, AV_S("main"), AV_I32);
+    av_loc(mn, 17, 1);
+    av_loc(mn, 19, 5);
+    av_val p = av_local(mn, pt);
+    av_name(mn, p, AV_S("p"));
+    av_store(mn, av_field(mn, p, pt, 0), av_float(mn, AV_F64, 1.5));
+    av_store(mn, av_field(mn, p, pt, 1), av_float(mn, AV_F64, 2.5));
+    av_loc(mn, 20, 5);
+    av_val r = av_var(mn, AV_I32);
+    av_name(mn, r, AV_S("r"));
+    av_set(mn, r, av_call(mn, av_sym(mn, AV_S("sum")), AV_I32, AV_ARGS(av_int(mn, AV_I32, 4))));
+    av_loc(mn, 21, 5);
+    av_val xy = av_add(mn, av_load(mn, AV_F64, av_field(mn, p, pt, 0)),
+                       av_load(mn, AV_F64, av_field(mn, p, pt, 1)));
+    av_call(mn, av_sym(mn, AV_S("printf")), AV_I32,
+            AV_ARGS(av_string(mn, AV_S("%d %g\n")), r, xy));
+    av_loc(mn, 22, 5);
+    av_ret(mn, av_ne(mn, r, av_int(mn, AV_I32, 14)));
+
+    av_str exe = av_link(&a, m, 0);
+    if (!exe.data) return av_printerrors(m);
+    snprintf(path, sizeof(path), "%s/dbg", argv[1]);
+    if (!av_writefile(path, exe, 1)) return 1;
+    av_str obj = av_object(&a, m);
+    if (!obj.data) return av_printerrors(m);
+    snprintf(path, sizeof(path), "%s/dbg.o", argv[1]);
+    return !av_writefile(path, obj, 0);
+}

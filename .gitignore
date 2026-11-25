@@ -1,3 +1,5 @@
 *.o
 a.out
 /build/
+fuzz/apifuzz
+fuzz/out/
