@@ -1706,42 +1706,6 @@ static av_val call(cp_node *e)
 
 // ---------------------------------------------------------------- builtins
 
-// loop helpers for the bit-counting builtins: x is I64, bits its width
-static av_val countbits(int kind, av_val x, int bits)
-{
-    // kind: 0 popcount, 1 ctz, 2 clz
-    av_val v = av_var(F, AV_I64), n = av_var(F, AV_I64);
-    av_set(F, v, x);
-    av_set(F, n, I64(0));
-    if (kind == 2 && bits < 64) av_set(F, v, av_shl(F, v, I64(64 - bits)));
-    av_loop(F);
-    if (kind == 0) {
-        av_breakif(F, av_eq(F, v, I64(0)));
-        av_set(F, v, av_and(F, v, av_sub(F, v, I64(1))));
-    } else if (kind == 1) {
-        av_breakif(F, av_ne(F, av_and(F, v, I64(1)), I64(0)));
-        av_breakif(F, av_ge(F, n, I64(bits)));
-        av_set(F, v, av_ushr(F, v, I64(1)));
-    } else {
-        av_breakif(F, av_lt(F, v, I64(0)));
-        av_breakif(F, av_ge(F, n, I64(bits)));
-        av_set(F, v, av_shl(F, v, I64(1)));
-    }
-    av_set(F, n, av_add(F, n, I64(1)));
-    av_end(F);
-    return av_cast(F, AV_I32, n);
-}
-
-static av_val bswap(av_val x, int bytes)
-{
-    av_val r = I64(0);
-    for (int i = 0; i < bytes; i++) {
-        av_val b = av_and(F, av_ushr(F, x, I64(8*i)), I64(0xff));
-        r = av_or(F, r, av_shl(F, b, I64(8*(bytes - 1 - i))));
-    }
-    return r;
-}
-
 static char const *libcbuiltins[] = {
     "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp",
     "strcpy", "strncpy", "strcat", "strncat", "strchr", "strrchr", "strstr", "strdup",
@@ -1971,8 +1935,10 @@ static av_val builtin(cp_node *e, int *done)
     }
     if (startswith(name, "__builtin_bswap")) {
         int bits = atoi(name.data + 15);
-        av_val x = av_ucast(F, AV_I64, rval(a0));
-        return av_cast(F, sty(e->ty, e), bswap(x, bits / 8));
+        av_val x = av_ucast(F, bits == 64 ? AV_I64 : AV_I32, rval(a0));
+        x = av_bswap(F, x);
+        if (bits == 16) x = av_ushr(F, x, I32(16));
+        return av_cast(F, sty(e->ty, e), x);
     }
     if (namedis(c, "__builtin_popcount") || namedis(c, "__builtin_popcountl")
             || namedis(c, "__builtin_popcountll") || namedis(c, "__builtin_ctz")
@@ -1982,19 +1948,17 @@ static av_val builtin(cp_node *e, int *done)
             || namedis(c, "__builtin_ffsl") || namedis(c, "__builtin_ffsll")
             || namedis(c, "__builtin_parity") || namedis(c, "__builtin_parityl")
             || namedis(c, "__builtin_parityll")) {
-        int bits = (int)ST(a0->ty)->size * 8;
-        av_val x = av_ucast(F, AV_I64, rval(a0));
+        av_type t = name.data[name.len - 1] == 'l' ? AV_I64 : AV_I32;   // ...l, ...ll
+        av_val x = av_ucast(F, t, rval(a0)), r;
         char k = name.data[10];
-        if (k == 'p' && name.data[11] == 'o') return countbits(0, x, bits);
-        if (k == 'p') return av_and(F, countbits(0, x, bits), I32(1));
-        if (k == 'c' && name.data[11] == 't') return countbits(1, x, bits);
-        if (k == 'c') return countbits(2, x, bits);
-        av_val r = av_var(F, AV_I32);
-        av_set(F, r, I32(0));
-        av_if(F, av_ne(F, x, I64(0)));
-            av_set(F, r, av_add(F, countbits(1, x, bits), I32(1)));
-        av_end(F);
-        return r;
+        if (k == 'p') r = av_popcount(F, x);
+        else if (k == 'c') r = name.data[11] == 't' ? av_ctz(F, x) : av_clz(F, x);
+        else {   // ffs: ctz + 1, and 0 for 0
+            r = av_and(F, av_add(F, av_ctz(F, x), t == AV_I64 ? I64(1) : I32(1)),
+                       av_neg(F, av_ucast(F, t, av_ne(F, x, t == AV_I64 ? I64(0) : I32(0)))));
+        }
+        if (k == 'p' && name.data[11] == 'a') r = av_and(F, r, t == AV_I64 ? I64(1) : I32(1));
+        return av_cast(F, AV_I32, r);
     }
     if (namedis(c, "__builtin_isnan")) {
         av_val x = rval(a0);
@@ -3234,6 +3198,7 @@ static void localdecl(cp_node *d)
             if (!isvla(t)) dtvalue(l->v, t);
         }
         mapput(&locals, s, l);
+        if (!m->a && !l->mem) av_undef(F, l->v);   // indeterminate each time it is reached
         if (m->a) {
             if (l->mem) {
                 initlocal(l->v, t, m->a);

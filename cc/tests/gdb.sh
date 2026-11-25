@@ -5,12 +5,16 @@ cd "$(dirname "$0")" || exit 1
 command -v gdb > /dev/null || { echo "avcc gdb tests: skipped (no gdb)"; exit 0; }
 T=${TMPDIR:-/tmp}/avcc-gdb.$$
 mkdir -p $T
-cp dbg.c $T/ && (cd $T && $AVCC -g -o dbg dbg.c) || { echo "build failed"; exit 1; }
+# variables are checked unoptimized; optimized code keeps them in registers
+# without locations, so there only breakpoints, backtraces and returns
+cp dbg.c $T/ && (cd $T && AVCC_OPT=0 $AVCC -g -o dbg dbg.c && AVCC_OPT=2 $AVCC -g -o dbg2 dbg.c) ||
+    { echo "build failed"; exit 1; }
 fail=0
 check() {
     what=$1; shift
+    exe=dbg; case $what in -O2*) exe=dbg2;; esac
     printf 'set debuginfod enabled off\n%s\n' "$@" > $T/cmd
-    gdb -batch -nx -x $T/cmd $T/dbg > $T/out 2>&1
+    gdb -batch -nx -x $T/cmd $T/$exe > $T/out 2>&1
     while read -r pat; do
         grep -q -- "$pat" $T/out || { echo "FAIL $what: missing '$pat'"; sed 's/^/    /' $T/out | tail -15; fail=1; return; }
     done
@@ -37,6 +41,11 @@ check "watch a local, until, up" "break total" "run" "watch sum" "continue" "con
 Old value = 0
 New value = 4
 = 2.5
+P
+check "-O2: line breakpoint, backtrace, next" "break dbg.c:27" "run" "bt" "next" <<'P'
+Breakpoint 1, main .* at .*dbg.c:27
+#0 .*main .* at .*dbg.c:27
+28	    return t != 88;
 P
 rm -rf $T
 [ $fail = 0 ] && echo "avcc gdb tests: ok"

@@ -151,7 +151,8 @@ av_module *av_new(av_arena *);
 
 // Optimization: 0 (the default) compiles fastest; 1 and 2 optimize (SSA
 // based constant propagation, value numbering, dead code, loop invariant
-// code motion; 2 also inlines). Applies to the next output call.
+// code motion, inlining of AV_INLINE and tiny functions; 2 inlines more).
+// Applies to the next output call.
 void av_optlevel(av_module *, int32_t level);
 
 // Symbols are named by string. A name used (av_sym, av_daddr) but not
@@ -235,6 +236,9 @@ av_val  av_string(av_fn *, av_str);           // address of a 0-terminated copy
 // Every value except constants can be assigned with av_set.
 av_val  av_var(av_fn *, av_type);
 void    av_set(av_fn *, av_val var, av_val);
+// From here on the variable's value is unspecified (as a C local is each
+// time its declaration is reached): the optimizer need not keep the old one.
+void    av_undef(av_fn *, av_val var);
 
 // A stack object for the duration of the call; returns its address. Use
 // it for aggregates and anything whose address is taken.
@@ -272,6 +276,12 @@ av_val av_shr(av_fn *, av_val, av_val);   // arithmetic
 av_val av_ushr(av_fn *, av_val, av_val);  // logical
 av_val av_neg(av_fn *, av_val);
 av_val av_not(av_fn *, av_val);           // bitwise
+// Bit counts on I32 and I64: trailing and leading zeros (the width for
+// 0), set bits; and the bytes reversed.
+av_val av_ctz(av_fn *, av_val);
+av_val av_clz(av_fn *, av_val);
+av_val av_popcount(av_fn *, av_val);
+av_val av_bswap(av_fn *, av_val);
 
 // Comparisons give I32 0 or 1. On floats the ordered ones (eq, lt, le,
 // gt, ge) are false when either side is NaN, and ne is true, as in C.
@@ -1713,6 +1723,7 @@ enum {
     O_LABEL, O_COPY, O_BIN, O_UN, O_CMP, O_CAST, O_LOAD, O_STORE,
     O_COPYMEM, O_ALLOCA, O_CALL, O_VASTART, O_VAARG, O_SPSAVE, O_SPRESTORE, O_ASM,
     O_ATOMIC,
+    O_SELECT,       // dst = idx ? a : b (integers; made by the optimizer)
     O_PHI, O_NOP,   // only inside the optimizer
     // terminators
     O_JMP, O_BR, O_SWITCH, O_RET, O_UNREACH,
@@ -1721,10 +1732,17 @@ enum {
     B_ADD, B_SUB, B_MUL, B_DIV, B_UDIV, B_REM, B_UREM, B_AND, B_OR,
     B_XOR, B_SHL, B_SHR, B_USHR, U_NEG, U_NOT,
     B_UMULH,   // high half of an unsigned 64-bit product (internal)
+    U_CTZ, U_CLZ, U_BSWAP,
 };
 enum { K_SIGNED, K_UNSIGNED, K_BITS };
 
 static b32 av_isterm_(u8 op) { return op >= O_JMP; }
+
+// whether an instruction's b is a value (else a label, or unused)
+static b32 av_bval_(u8 op)
+{
+    return op == O_BIN || op == O_CMP || op == O_STORE || op == O_COPYMEM || op == O_SELECT;
+}
 
 #define IDX(id) ((id) & 0xffffff)
 #define TAG(id) ((i32)((u32)(id) >> 24))
@@ -2033,6 +2051,18 @@ void av_set(av_fn *f, av_val var, av_val v)
     in->a    = s;
 }
 
+void av_undef(av_fn *f, av_val var)   // a copy of value 0: nothing
+{
+    FGUARD(f, );
+    i32 d = av_use_(f, var, "av_undef");
+    if (!d || f->vals[d].kind != V_REG) return;
+    av_type t = av_vtype_(f, d);
+    if (t == AV_F80 || t == AV_I128 || av_isagg_(t)) return;
+    av_ins *in = av_emit_(f, O_COPY);
+    in->type = av_vtype_(f, d);
+    in->dst  = d;
+}
+
 av_val av_local(av_fn *f, av_type t)
 {
     FGUARD(f, AV_NONE);
@@ -2144,7 +2174,7 @@ av_type av_typeof(av_fn *f, av_val v)
 
 static char const *av_binname_[] = {
     "add", "sub", "mul", "div", "udiv", "rem", "urem", "and", "or", "xor",
-    "shl", "shr", "ushr", "neg", "not", "umulh",
+    "shl", "shr", "ushr", "neg", "not", "umulh", "ctz", "clz", "bswap",
 };
 
 static i32 av_bin_(av_fn *f, u8 op, i32 a, i32 b)
@@ -2237,7 +2267,7 @@ static av_val av_unop_(av_fn *f, u8 op, av_val a)
     i32 x = av_use_(f, a, av_binname_[op]);
     if (!x) return av_mkh_(f, av_dummy_(f, AV_I32));
     av_type t = av_vtype_(f, x);
-    if (!(av_isint_(t) || (op == U_NEG && av_isfp_(t)))) {
+    if (op >= U_CTZ ? t != AV_I32 && t != AV_I64 : !(av_isint_(t) || (op == U_NEG && av_isfp_(t)))) {
         av_ferr_(f, "%s: not defined on %T", av_binname_[op], t);
         return av_mkh_(f, av_dummy_(f, t));
     }
@@ -2252,6 +2282,31 @@ static av_val av_unop_(av_fn *f, u8 op, av_val a)
 
 av_val av_neg(av_fn *f, av_val a) { return av_unop_(f, U_NEG, a); }
 av_val av_not(av_fn *f, av_val a) { return av_unop_(f, U_NOT, a); }
+av_val av_ctz(av_fn *f, av_val a) { return av_unop_(f, U_CTZ, a); }
+av_val av_clz(av_fn *f, av_val a) { return av_unop_(f, U_CLZ, a); }
+av_val av_bswap(av_fn *f, av_val a) { return av_unop_(f, U_BSWAP, a); }
+
+av_val av_popcount(av_fn *f, av_val a)   // in parallel: 2, 4, 8 bits, then a multiply
+{
+    FGUARD(f, AV_NONE);
+    i32 x = av_use_(f, a, "popcount");
+    if (!x) return av_mkh_(f, av_dummy_(f, AV_I32));
+    av_type t = av_vtype_(f, x);
+    if (t != AV_I32 && t != AV_I64) {
+        av_ferr_(f, "popcount: not defined on %T", t);
+        return av_mkh_(f, av_dummy_(f, t));
+    }
+    u64 m1 = 0x5555555555555555u, m2 = 0x3333333333333333u, m4 = 0x0f0f0f0f0f0f0f0fu, h = 0x0101010101010101u;
+    if (t == AV_I32) { m1 &= 0xffffffffu; m2 &= 0xffffffffu; m4 &= 0xffffffffu; h &= 0xffffffffu; }
+    #define K(c) av_mkh_(f, av_intval_(f, t, (i64)(c)))
+    av_val v = av_mkh_(f, x);
+    v = av_sub(f, v, av_and(f, av_ushr(f, v, K(1)), K(m1)));
+    v = av_add(f, av_and(f, v, K(m2)), av_and(f, av_ushr(f, v, K(2)), K(m2)));
+    v = av_and(f, av_add(f, v, av_ushr(f, v, K(4))), K(m4));
+    v = av_ushr(f, av_mul(f, v, K(h)), K(t == AV_I64 ? 56 : 24));
+    #undef K
+    return v;
+}
 
 static char const *av_cmpname_[] = {
     "eq", "ne", "lt", "le", "gt", "ge", "ult", "ule", "ugt", "uge", "ord", "uno",
@@ -3215,6 +3270,14 @@ static void av_dumpfn_(av_module *m, av_buf *b, av_fn *f)
             av_fmt_(m, b, "%s ", av_binname_[in->sub]);
             av_dumpval_(m, b, f, in->a);
             break;
+        case O_SELECT:
+            av_putstr_(m, b, S("select "));
+            av_dumpval_(m, b, f, in->idx);
+            av_putstr_(m, b, S(", "));
+            av_dumpval_(m, b, f, in->a);
+            av_putstr_(m, b, S(", "));
+            av_dumpval_(m, b, f, in->b);
+            break;
         case O_CMP:
             av_fmt_(m, b, "%s %T ", av_cmpname_[in->sub], in->type);
             av_dumpval_(m, b, f, in->a);
@@ -3673,6 +3736,10 @@ static void av_alu_(av_asm *a, i32 op, i32 sz, i32 d, av_rm x)
 
 static void av_alui_(av_asm *a, i32 op, i32 sz, av_rm x, i64 v)
 {
+    if (op == 7 && !v && x.isreg) {   // cmp r, 0: test r, r (the same flags)
+        av_xop_(a, sz, 0x84, 0x85, x.reg, x, 0);
+        return;
+    }
     if (sz == 1) {
         av_xop_(a, 1, 0x80, 0x80, op, x, 1);
         av_e1_(a, v);
@@ -3768,11 +3835,12 @@ static iz av_jcc32_(av_asm *a, i32 cc)
     return a->b->len - 4;
 }
 
-static void av_patch32_(av_asm *a, iz at, iz target)
+static void av_putat32_(av_asm *a, iz at, i64 v)
 {
-    i64 d = target - (at + 4);
-    for (i32 i = 0; i < 4; i++) a->b->data[at + i] = (u8)((u64)d >> (8*i));
+    for (i32 i = 0; i < 4; i++) a->b->data[at + i] = (u8)((u64)v >> (8*i));
 }
+
+static void av_patch32_(av_asm *a, iz at, iz target) { av_putat32_(a, at, target - (at + 4)); }
 
 // ----------------------------------------------------------------------
 // Calling convention (System V x86-64)
@@ -3954,6 +4022,7 @@ typedef struct {
     b32      global;
     av_dvar *vars;  i32 nvars, cvars;
     iz       cfi_push, cfi_mov, cfi_saves, cfi_ret;
+    b32      leaf;      // no frame: the CFA stays rsp + 8
     i32      ncs;
     u8       csreg[5];
     i32      csoff[5];
@@ -3984,6 +4053,8 @@ typedef struct {
 
 typedef struct { i8 reg[2]; i64 stk; b32 mem; } av_pabi;
 
+typedef struct { iz at; i32 blk; iz base; } av_cgfix;   // see av_fixto_
+
 typedef struct {
     av_module *m;
     av_fn     *f;
@@ -4005,7 +4076,7 @@ typedef struct {
     b32        retmem;
     i32        vgp, vfp;
     i64        vstk;
-    struct { iz at; i32 blk; } *fix; i32 nfix, cfix;
+    av_cgfix  *fix; i32 nfix, cfix;
     b32        fused;
     i32        fop;
     b32        ffloat;
@@ -4074,10 +4145,7 @@ static i32 av_uses_(av_cg *g, av_ins *in)
     default:
         GROW(m, g->tmp, g->ntmp, g->ctmp, 3);
         if (in->a) g->tmp[g->ntmp++] = in->a;
-        if (in->b && (in->op == O_BIN || in->op == O_CMP || in->op == O_STORE
-                      || in->op == O_COPYMEM)) {
-            g->tmp[g->ntmp++] = in->b;
-        }
+        if (in->b && av_bval_(in->op)) g->tmp[g->ntmp++] = in->b;
         if (in->idx) g->tmp[g->ntmp++] = in->idx;
         return g->ntmp;
     }
@@ -4263,23 +4331,31 @@ static void av_liveness_(av_cg *g)
     }
 }
 
-static void av_extend_(av_cg *g, i32 d, i32 pos)
+// move e's cursor past its ranges ended by position p
+static void av_rcursor_(i32 *cur, i32 *ro, i32 *re, i32 e, i32 p)
 {
-    if (pos < g->beg[d]) g->beg[d] = pos;
-    if (pos > g->end[d]) g->end[d] = pos;
+    while (cur[e] < ro[e + 1] && re[cur[e]] <= p) cur[e]++;
 }
 
-static b32 av_crosses_(av_cg *g, i32 d)
+// whether intervals e (from its cursor on) and d overlap anywhere
+static b32 av_rmeet_(i32 *cur, i32 *ro, i32 *rs, i32 *re, i32 e, i32 d)
 {
-    i32 lo = 0, hi = g->ncalls;   // first call > beg
-    while (lo < hi) {
-        i32 mid = (lo + hi) / 2;
-        if (g->calls[mid] <= g->beg[d]) lo = mid + 1;
-        else hi = mid;
+    i32 i = cur[e], j = ro[d];
+    while (i < ro[e + 1] && j < ro[d + 1]) {
+        if (rs[i] < re[j] && rs[j] < re[i]) return 1;
+        if (re[i] < re[j]) i++;
+        else j++;
     }
-    return lo < g->ncalls && g->calls[lo] < g->end[d];
+    return 0;
 }
 
+// Register allocation: linear scan over live ranges with holes. A value's
+// positions (2i+2 for instruction i, block edges odd) are a sorted list of
+// ranges, one per stretch of blocks in layout order where it is live; two
+// values conflict only where ranges overlap (touching ends do not: an
+// operand's last use and a result share an instruction). Values that do
+// not fit stay in memory whole; the one spilled is the lightest by uses,
+// weighted by loop depth.
 static void av_regalloc_(av_cg *g)
 {
     av_fn *f = g->f;
@@ -4291,24 +4367,41 @@ static void av_regalloc_(av_cg *g)
     g->spill = NEW(m, f->nvals, i32);
     g->calls = NEW(m, f->nins, i32);
     for (i32 v = 0; v < f->nvals; v++) g->reg[v] = -1;
-    for (i32 d = 0; d < n; d++) {
-        g->beg[d] = INT32_MAX;
-        g->end[d] = INT32_MIN;
-    }
-    for (i32 p = 0; p < f->nparams; p++) {
-        i32 d = g->dense[f->params[p]];
-        if (d >= 0) av_extend_(g, d, 0);
-    }
+    // loop depth of each instruction (a jump back to an earlier block
+    // closes a loop over the layout between)
+    i32 *depth = NEW(m, f->nins + 1, i32);
     for (i32 k = 0; k < g->nblk; k++) {
         av_blk *b = &g->blk[k];
         if (!b->reach) continue;
-        for (i32 d = 0; d < n; d++) {
-            if (!(b->in[d >> 6] | b->out[d >> 6])) {
-                d |= 63;
-                continue;
+        for (i32 j = 0; j < b->nsucc; j++) {
+            av_blk *t = &g->blk[b->succ[j]];
+            if (t->first > b->first) continue;
+            depth[t->first]++;
+            depth[b->last + 1]--;
+        }
+    }
+    for (i32 i = 1; i <= f->nins; i++) depth[i] += depth[i - 1];
+    // ranges, block by block: from the block's start (live in) or the
+    // first mention, to its end (live out) or the last; and weights: uses
+    // and definitions, 8 times more per loop level
+    struct { i32 s, e, next; } *rp = 0;
+    i32 nrp = 0, crp = 0;
+    i32 *head = NEW(m, n, i32), *tail = NEW(m, n, i32), *bf = NEW(m, n, i32), *bl = NEW(m, n, i32);
+    i32 *stamp = NEW(m, n, i32), *touched = NEW(m, n, i32);
+    i64 *wt = NEW(m, n, i64);
+    for (i32 d = 0; d < n; d++) head[d] = tail[d] = stamp[d] = -1;
+    #define MENTION(D, P) do { i32 d_ = (D); \
+        if (stamp[d_] != k) { stamp[d_] = k; bf[d_] = (P); touched[nt++] = d_; } \
+        bl[d_] = (P); } while (0)
+    for (i32 k = 0; k < g->nblk; k++) {
+        av_blk *b = &g->blk[k];
+        if (!b->reach) continue;
+        i32 nt = 0;
+        if (k == 0) {
+            for (i32 p = 0; p < f->nparams; p++) {
+                i32 d = g->dense[f->params[p]];
+                if (d >= 0) MENTION(d, 0);
             }
-            if (av_bitget_(b->in, d))  av_extend_(g, d, b->bstart);
-            if (av_bitget_(b->out, d)) av_extend_(g, d, b->bend);
         }
         for (i32 i = b->first; i <= b->last; i++) {
             av_ins *in = &f->ins[i];
@@ -4318,26 +4411,65 @@ static void av_regalloc_(av_cg *g)
                 if (!g->asmpos) g->asmpos = NEW(m, f->nins, i32);
                 g->asmpos[g->nasmpos++] = pos;
             }
+            i64 w = (i64)1 << 3*(depth[i] < 6 ? depth[i] : 6);
             i32 nu = av_uses_(g, in);
             for (i32 j = 0; j < nu; j++) {
                 i32 d = g->dense[g->tmp[j]];
-                if (d >= 0) av_extend_(g, d, pos);
+                if (d >= 0) { MENTION(d, pos); wt[d] += w; }
             }
             i32 dv = av_def_(g, in);
-            if (dv) av_extend_(g, g->dense[dv], pos);
+            if (dv) { MENTION(g->dense[dv], pos); wt[g->dense[dv]] += w; }
+        }
+        for (i32 d = 0; d < n; d++) {
+            if (!(b->in[d >> 6] | b->out[d >> 6])) {
+                d |= 63;
+                continue;
+            }
+            if ((av_bitget_(b->in, d) || av_bitget_(b->out, d)) && stamp[d] != k) {
+                stamp[d] = k;
+                bf[d] = bl[d] = b->bstart;
+                touched[nt++] = d;
+            }
+        }
+        for (i32 t = 0; t < nt; t++) {
+            i32 d = touched[t];
+            i32 s0 = av_bitget_(b->in, d) ? b->bstart : bf[d];
+            i32 e0 = av_bitget_(b->out, d) ? b->bend : bl[d];
+            if (tail[d] >= 0 && rp[tail[d]].e >= s0) {
+                if (e0 > rp[tail[d]].e) rp[tail[d]].e = e0;
+                continue;
+            }
+            PUSH(m, rp, nrp, crp);
+            rp[nrp - 1].s = s0;
+            rp[nrp - 1].e = e0;
+            rp[nrp - 1].next = -1;
+            if (tail[d] >= 0) rp[tail[d]].next = nrp - 1;
+            else head[d] = nrp - 1;
+            tail[d] = nrp - 1;
         }
     }
+    #undef MENTION
+    // flattened: interval d's ranges are rs/re[ro[d] .. ro[d+1])
+    i32 *ro = NEW(m, n + 1, i32), *rs = NEW(m, nrp + 1, i32), *re = NEW(m, nrp + 1, i32);
+    for (i32 d = 0, at = 0; d < n; d++) {
+        ro[d] = at;
+        for (i32 x = head[d]; x >= 0; x = rp[x].next) { rs[at] = rp[x].s; re[at] = rp[x].e; at++; }
+        ro[d + 1] = at;
+        g->beg[d] = ro[d] < at ? rs[ro[d]] : INT32_MAX;
+        g->end[d] = ro[d] < at ? re[at - 1] : INT32_MIN;
+    }
 
-    // linear scan
     i32 *order = NEW(m, n, i32), no = 0;
     for (i32 d = 0; d < n; d++) {
         i32 v = g->rv[d];
         if (g->beg[d] > g->end[d] || !g->nuse[v]) continue;   // never live
         b32 atasm = 0;   // live at an inline asm: in memory, so the asm has every register
         for (i32 k = 0; k < g->nasmpos && !atasm; k++) {
-            atasm = g->beg[d] <= g->asmpos[k] && g->asmpos[k] <= g->end[d];
+            for (i32 x = ro[d]; x < ro[d + 1] && !atasm; x++) {
+                atasm = rs[x] <= g->asmpos[k] && g->asmpos[k] <= re[x];
+            }
         }
-        if ((g->out->debug && (f->vals[v].flags & VF_NAMED)) || f->vals[v].type == AV_F80 || atasm) {
+        if ((g->out->debug && !g->m->opt && (f->vals[v].flags & VF_NAMED)) || f->vals[v].type == AV_F80 || atasm) {
             g->spill[v] = 1;   // forced into memory; offset set later
             continue;
         }
@@ -4372,59 +4504,93 @@ static void av_regalloc_(av_cg *g)
             }
         }
     }
-    i32 *active = NEW(m, n + 1, i32), na = 0;
-    i32 owner[32];
-    for (i32 r = 0; r < 32; r++) owner[r] = -1;
+    // the scan: active intervals cover the current position, inactive ones
+    // are in a hole there; cur[e] is e's first range not ended before it
+    i32 *cur = NEW(m, n, i32);
+    for (i32 d = 0; d < n; d++) cur[d] = ro[d];
+    #define COVERS(E, P) (av_rcursor_(cur, ro, re, E, P), cur[E] < ro[(E) + 1] && rs[cur[E]] <= (P))
+    i32 *act = NEW(m, n + 1, i32), *ina = NEW(m, n + 1, i32), *tmp = NEW(m, n + 1, i32), na = 0, ni = 0;
     for (i32 oi = 0; oi < no; oi++) {
-        i32 d = order[oi];
-        i32 v = g->rv[d];
-        // expire
-        i32 k = 0;
+        i32 d = order[oi], v = g->rv[d], p = g->beg[d], nt = 0, k = 0;
+        for (i32 j = 0; j < ni; j++) {
+            i32 e = ina[j];
+            if (g->end[e] <= p) continue;
+            if (COVERS(e, p)) tmp[nt++] = e;
+            else ina[k++] = e;
+        }
+        ni = k;
+        k = 0;
         for (i32 j = 0; j < na; j++) {
-            i32 e = active[j];
-            if (g->end[e] <= g->beg[d]) owner[g->reg[g->rv[e]]] = -1;
-            else active[k++] = e;
+            i32 e = act[j];
+            if (g->end[e] <= p) continue;
+            if (COVERS(e, p)) act[k++] = e;
+            else ina[ni++] = e;
         }
         na = k;
-        b32 flt   = av_isflt_(f->vals[v].type);
-        b32 cross = g->ncalls && av_crosses_(g, d);
+        for (i32 j = 0; j < nt; j++) act[na++] = tmp[j];
+        b32 flt = av_isflt_(f->vals[v].type), cross = 0;
+        for (i32 x = ro[d]; x < ro[d + 1] && !cross && g->ncalls; x++) {
+            i32 lo = 0, hi = g->ncalls;   // first call after the range's start
+            while (lo < hi) {
+                i32 mid = (lo + hi) / 2;
+                if (g->calls[mid] <= rs[x]) lo = mid + 1;
+                else hi = mid;
+            }
+            cross = lo < g->ncalls && g->calls[lo] < re[x];
+        }
+        // the registers it may have, and which are taken where it lives
+        u8 ok[32] = {0}, busy[32] = {0};
+        if (flt) {
+            for (i32 r = XMM0; r < XMM0 + AV_NFLTREGS && !cross; r++) ok[r] = 1;
+        } else {
+            for (i32 j = cross ? AV_NCALLER : 0; j < AV_NINTREGS; j++) ok[av_intregs_[j]] = 1;
+        }
+        for (i32 j = 0; j < na; j++) busy[g->reg[g->rv[act[j]]]] = 1;
+        for (i32 j = 0; j < ni; j++) {
+            i32 e = ina[j], r = g->reg[g->rv[e]];
+            if (ok[r] && !busy[r] && av_rmeet_(cur, ro, rs, re, e, d)) busy[r] = 1;
+        }
         i32 pick = -1;
         i32 want[2] = {hval[d] >= 0 ? g->reg[g->rv[hval[d]]] : -1, hreg[d]};
         for (i32 h = 0; h < 2 && pick < 0; h++) {
-            i32 r = want[h];
-            if (r < 0 || owner[r] >= 0 || (r >= XMM0) != flt) continue;
-            if (cross && (flt || !av_calleesaved_(r))) continue;
-            b32 ok = flt ? r < XMM0 + AV_NFLTREGS : 0;
-            for (i32 j = 0; j < AV_NINTREGS && !flt; j++) ok |= av_intregs_[j] == r;
-            if (ok) pick = r;
+            if (want[h] >= 0 && ok[want[h]] && !busy[want[h]]) pick = want[h];
         }
-        if (pick >= 0) {
-        } else if (flt) {
-            if (!cross) {
-                for (i32 r = XMM0; r < XMM0 + AV_NFLTREGS; r++) {
-                    if (owner[r] < 0) { pick = r; break; }
+        for (i32 r = 0; r < 32 && pick < 0; r++) {
+            i32 rr = flt ? r : (r < AV_NINTREGS ? av_intregs_[r] : -1);   // in preference order
+            if (rr >= 0 && ok[rr] && !busy[rr]) pick = rr;
+        }
+        if (pick < 0) {
+            // take the register whose conflicting intervals weigh least,
+            // if less than this one (or as much, but ending later)
+            i64 cost[32] = {0};
+            i32 last[32] = {0};
+            for (i32 j = 0; j < na + ni; j++) {
+                i32 e = j < na ? act[j] : ina[j - na], r = g->reg[g->rv[e]];
+                if (!ok[r] || (j >= na && !av_rmeet_(cur, ro, rs, re, e, d))) continue;
+                cost[r] += wt[e];
+                if (g->end[e] > last[r]) last[r] = g->end[e];
+            }
+            i32 best = -1;
+            for (i32 r = 0; r < 32; r++) {
+                if (!ok[r]) continue;
+                if (best < 0 || cost[r] < cost[best] || (cost[r] == cost[best] && last[r] > last[best])) best = r;
+            }
+            if (best >= 0 && (cost[best] < wt[d] || (cost[best] == wt[d] && last[best] > g->end[d]))) {
+                pick = best;
+                k = 0;
+                for (i32 j = 0; j < na; j++) {
+                    i32 e = act[j], ev = g->rv[e];
+                    if (g->reg[ev] == pick) { g->reg[ev] = -1; g->spill[ev] = 1; }
+                    else act[k++] = e;
                 }
-            }
-        } else {
-            for (i32 j = cross ? AV_NCALLER : 0; j < AV_NINTREGS; j++) {
-                if (owner[av_intregs_[j]] < 0) { pick = av_intregs_[j]; break; }
-            }
-        }
-        if (pick < 0 && !(flt && cross)) {
-            // steal from the active interval that ends last, if later than us
-            i32 victim = -1;
-            for (i32 j = 0; j < na; j++) {
-                i32 e = active[j], r = g->reg[g->rv[e]];
-                if (av_isflt_(f->vals[g->rv[e]].type) != flt) continue;
-                if (cross && !av_calleesaved_(r)) continue;
-                if (victim < 0 || g->end[e] > g->end[active[victim]]) victim = j;
-            }
-            if (victim >= 0 && g->end[active[victim]] > g->end[d]) {
-                i32 e = active[victim], ev = g->rv[e];
-                pick = g->reg[ev];
-                g->reg[ev] = -1;
-                g->spill[ev] = 1;
-                active[victim] = active[--na];
+                na = k;
+                k = 0;
+                for (i32 j = 0; j < ni; j++) {
+                    i32 e = ina[j], ev = g->rv[e];
+                    if (g->reg[ev] == pick && av_rmeet_(cur, ro, rs, re, e, d)) { g->reg[ev] = -1; g->spill[ev] = 1; }
+                    else ina[k++] = e;
+                }
+                ni = k;
             }
         }
         if (pick < 0) {
@@ -4432,10 +4598,10 @@ static void av_regalloc_(av_cg *g)
             continue;
         }
         g->reg[v] = pick;
-        owner[pick] = d;
-        active[na++] = d;
+        act[na++] = d;
         if (av_calleesaved_(pick)) g->usedcs |= 1u << pick;
     }
+    #undef COVERS
 }
 
 // Lay out the frame below rbp: saved registers, the register save area
@@ -4781,8 +4947,9 @@ static void av_memcpy_(av_cg *g, av_rm dst, av_rm src, i64 size)
     if (dst.base == RSP) dst.disp += 16;
     av_push_(a, RSI);
     av_push_(a, RDI);
-    av_lea_(a, RSI, src);
+    av_lea_(a, RAX, src);   // either address may be in RSI or RDI
     av_lea_(a, RDI, dst);
+    av_mov_rr_(a, 8, RSI, RAX);
     av_movi_(a, 8, RCX, size);
     av_e1_(a, 0xf3);   // rep movsb
     av_e1_(a, 0xa4);
@@ -4790,22 +4957,26 @@ static void av_memcpy_(av_cg *g, av_rm dst, av_rm src, i64 size)
     av_pop_(a, RSI);
 }
 
+// a 32-bit field at `at` to hold block blk's offset relative to base (0:
+// to the field's end, as in a jump)
+static void av_fixto_(av_cg *g, iz at, i32 blk, iz base)
+{
+    av_cgfix *fx = PUSH(g->m, g->fix, g->nfix, g->cfix);
+    fx->at   = at;
+    fx->blk  = blk;
+    fx->base = base;
+}
+
 static void av_jumpto_(av_cg *g, i32 blk)
 {
     if (g->blk[g->cur].next == blk && blk != g->nblk) return;
     if (blk == g->nblk && g->blk[g->cur].next < 0) return;   // epilogue follows
-    iz at = av_jmp32_(&g->a);
-    struct { iz at; i32 blk; } *fx = (void *)PUSH(g->m, g->fix, g->nfix, g->cfix);
-    fx->at  = at;
-    fx->blk = blk;
+    av_fixto_(g, av_jmp32_(&g->a), blk, 0);
 }
 
 static void av_jccto_(av_cg *g, i32 cc, i32 blk)
 {
-    iz at = av_jcc32_(&g->a, cc);
-    struct { iz at; i32 blk; } *fx = (void *)PUSH(g->m, g->fix, g->nfix, g->cfix);
-    fx->at  = at;
-    fx->blk = blk;
+    av_fixto_(g, av_jcc32_(&g->a, cc), blk, 0);
 }
 
 static i32 av_icc_(i32 op)
@@ -5215,9 +5386,43 @@ static void av_genun_(av_cg *g, av_ins *in)
     }
     i32 sz = av_is64_(t) ? 8 : 4;
     i32 r = av_dreg_(g, in->dst, 0, RAX);
+    if (in->sub == U_CTZ || in->sub == U_CLZ) {
+        // tzcnt (bsf where there is none), bsr: both keep r for a zero source
+        av_src s = av_isrc_(g, in->a, RCX, 0);
+        if (s.x.isreg && s.x.reg == r) r = RAX;
+        av_movi_(a, in->sub == U_CTZ ? 4 : sz, r, in->sub == U_CTZ ? sz * 8 : -1);
+        if (in->sub == U_CTZ) av_enc_(a, 0xf3, sz == 8, 0, 0x0fbc, r, s.x, 0);
+        else {
+            av_enc_(a, 0, sz == 8, 0, 0x0fbd, r, s.x, 0);
+            av_f7_(a, 3, sz, av_R_(r));   // neg: bits-1 - index
+            av_alui_(a, 0, sz, av_R_(r), sz * 8 - 1);
+        }
+        av_sti_(g, in->dst, r);
+        return;
+    }
     av_ldi_(g, r, in->a);
-    av_f7_(a, in->sub == U_NEG ? 3 : 2, sz, av_R_(r));
-    av_canonr_(g, r, t);
+    if (in->sub == U_BSWAP) {
+        av_e1_(a, (sz == 8 ? 0x48 : 0x40) | (r >= 8));
+        av_e1_(a, 0x0f);
+        av_e1_(a, 0xc8 + (r & 7));
+    } else {
+        av_f7_(a, in->sub == U_NEG ? 3 : 2, sz, av_R_(r));
+        av_canonr_(g, r, t);
+    }
+    av_sti_(g, in->dst, r);
+}
+
+// dst = idx ? a : b: b, then a 64-bit cmov (a 32-bit one would clear the
+// upper half of a sign-extended small value even when it does not move)
+static void av_genselect_(av_cg *g, av_ins *in)
+{
+    av_asm *a = &g->a;
+    av_src sa = av_isrc_(g, in->a, RCX, 0), sc = av_isrc_(g, in->idx, RDX, 0);
+    i32 r = av_dreg_(g, in->dst, in->a, RAX);
+    if (sc.x.isreg && sc.x.reg == r) r = RAX;
+    av_ldi_(g, r, in->b);
+    av_alui_(a, 7, av_is64_(g->f->vals[in->idx].type) ? 8 : 4, sc.x, 0);
+    av_enc_(a, 0, 1, 0, 0x0f45, r, sa.x, 0);   // cmovne
     av_sti_(g, in->dst, r);
 }
 
@@ -5764,29 +5969,86 @@ static void av_genret_(av_cg *g, av_ins *in)
     av_jumpto_(g, g->nblk);
 }
 
+// Switch: dense runs of cases go through a jump table, the rest through
+// a binary search ending in short compare chains. The value is in RAX.
+typedef struct { i64 v; i32 l; } av_swcase;
+
+static void av_swcmp_(av_cg *g, i32 sz, i64 v)
+{
+    if (av_fits32_(v)) av_alui_(&g->a, 7, sz, av_R_(RAX), v);
+    else {
+        av_movi_(&g->a, 8, RCX, v);
+        av_alu_(&g->a, 7, 8, RAX, av_R_(RCX));
+    }
+}
+
+static void av_swtree_(av_cg *g, i32 sz, av_swcase *c, i32 n, i32 dflt)
+{
+    av_asm *a = &g->a;
+    i64 range = n ? c[n-1].v - c[0].v : 0;
+    if (n >= 4 && range >= 0 && range < 3*(i64)n && av_fits32_(c[0].v)) {
+        // index = value - min, unsigned in range, else the default
+        if (c[0].v) av_alui_(a, 5, sz, av_R_(RAX), c[0].v);
+        av_alui_(a, 7, sz, av_R_(RAX), range);
+        av_jccto_(g, CC_A, dflt);
+        if (sz == 4) av_mov_rr_(a, 4, RAX, RAX);
+        av_lea_(a, RCX, av_M_(RIP, 0));
+        iz disp = a->b->len - 4;
+        av_rm e = av_M_(RCX, 0);
+        e.index = RAX;
+        e.scale = 4;
+        av_movsxd_(a, RAX, e);
+        av_alu_(a, 0, 8, RAX, av_R_(RCX));
+        av_enc_(a, 0, 0, 0, 0xff, 4, av_R_(RAX), 0);   // jmp rax
+        iz base = a->b->len;
+        av_patch32_(a, disp, base);
+        for (i64 k = 0, j = 0; k <= range; k++) {
+            i32 l = c[j].v == c[0].v + k ? c[j++].l : dflt;
+            av_fixto_(g, a->b->len, l, base);
+            av_e4_(a, 0);
+        }
+        return;
+    }
+    if (n <= 4) {
+        for (i32 k = 0; k < n; k++) {
+            av_swcmp_(g, sz, c[k].v);
+            av_jccto_(g, CC_E, c[k].l);
+        }
+        av_jumpto_(g, dflt);
+        return;
+    }
+    i32 h = n / 2;
+    av_swcmp_(g, sz, c[h].v);
+    av_jccto_(g, CC_E, c[h].l);
+    iz hi = av_jcc32_(a, CC_G);
+    av_swtree_(g, sz, c, h, dflt);
+    av_patch32_(a, hi, a->b->len);
+    av_swtree_(g, sz, c + h + 1, n - h - 1, dflt);
+}
+
 static void av_genswitch_(av_cg *g, av_ins *in)
 {
     av_fn *f = g->f;
-    av_asm *a = &g->a;
     if (in->sub == 1) {   // asm goto's edges: the asm did the jumping
         av_jumpto_(g, g->lblk[in->b]);
         return;
     }
     i32 sz = av_is64_(in->type) ? 8 : 4;
     av_ldi_(g, RAX, in->a);
-    i64 n = f->pool[in->imm];
-    for (i64 k = 0; k < n; k++) {
+    i32 n = (i32)f->pool[in->imm];
+    av_swcase *c = NEW(g->m, n + 1, av_swcase);
+    for (i32 k = 0; k < n; k++) {
         i64 v = f->pool[in->imm + 1 + 2*k];
-        i32 l = (i32)f->pool[in->imm + 2 + 2*k];
-        if (sz == 4) v = (i32)v;
-        if (av_fits32_(v)) av_alui_(a, 7, sz, av_R_(RAX), v);
-        else {
-            av_movi_(a, 8, RCX, v);
-            av_alu_(a, 7, 8, RAX, av_R_(RCX));
-        }
-        av_jccto_(g, CC_E, g->lblk[l]);
+        c[k].v = sz == 4 ? (i32)v : v;
+        c[k].l = g->lblk[f->pool[in->imm + 2 + 2*k]];
     }
-    av_jumpto_(g, g->lblk[in->b]);
+    for (i32 k = 1; k < n; k++) {   // insertion sort by value
+        av_swcase x = c[k];
+        i32 j = k;
+        for (; j > 0 && c[j-1].v > x.v; j--) c[j] = c[j-1];
+        c[j] = x;
+    }
+    av_swtree_(g, sz, c, n, g->lblk[in->b]);
 }
 
 // ----------------------------------------------------------------------
@@ -6039,9 +6301,7 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
         iz at = which >= 1000 ? av_jcc32_(a, which - 1000) : av_jmp32_(a);
         if (dst->lbl >= 100) {   // to a label of the function
             struct av_asmrec *rec = &A->g->f->asms[A->g->f->ins[A->at].imm];
-            struct { iz at; i32 blk; } *fx = (void *)PUSH(A->g->m, A->g->fix, A->g->nfix, A->g->cfix);
-            fx->at = at;
-            fx->blk = A->g->lblk[rec->labels[dst->lbl - 100]];
+            av_fixto_(A->g, at, A->g->lblk[rec->labels[dst->lbl - 100]], 0);
             return 1;
         }
         if (dst->back) {
@@ -6433,6 +6693,7 @@ static void av_genins_(av_cg *g, i32 i)
         break;
     case O_COPY: {
         av_type t = in->type;
+        if (!in->a) break;   // av_undef
         if (av_isflt_(t)) {
             i32 xr = av_dreg_(g, in->dst, 0, XMM15);
             av_ldf_(g, xr, in->a);
@@ -6451,6 +6712,7 @@ static void av_genins_(av_cg *g, i32 i)
     } break;
     case O_BIN: av_genbin_(g, in); break;
     case O_UN:  av_genun_(g, in); break;
+    case O_SELECT: av_genselect_(g, in); break;
     case O_CMP: {
         b32 flt = av_gencmp_(g, in);
         av_ins *nx = i + 1 < f->nins ? &f->ins[i + 1] : 0;
@@ -7095,7 +7357,7 @@ static void av_lower128_(av_fn *f)
 }
 
 // ----------------------------------------------------------------------
-// Inlining (level 2)
+// Inlining
 // ----------------------------------------------------------------------
 //
 // Calls to small functions of the module are replaced by a copy of the
@@ -7104,7 +7366,8 @@ static void av_lower128_(av_fn *f)
 // the result and a jump past the call. Only callees with scalar
 // parameters and results and none of varargs, alloca, inline assembly,
 // a static chain or 128-bit lowering are copied; the copy is not inlined
-// into again (no recursion).
+// into again (no recursion). Functions are done callees first, so what is
+// copied is already inlined into and optimized.
 
 static b32 av_inlinable_(av_module *m, av_fn *g, b32 force)
 {
@@ -7126,8 +7389,7 @@ static b32 av_inlinable_(av_module *m, av_fn *g, b32 force)
         }
         n += in->op != O_LABEL;
     }
-    (void)m;
-    return n <= (force ? 400 : 40);
+    return n <= (force ? 2000 : m->opt >= 2 ? 40 : 12);
 }
 
 static void av_inline_(av_module *m, av_fn *f)
@@ -7203,7 +7465,7 @@ static void av_inline_(av_module *m, av_fn *f)
                 in.b = lmap[in.b];
                 in.imm = lmap[in.imm];
                 break;
-            case O_BIN: case O_CMP: case O_STORE: case O_COPYMEM:
+            case O_BIN: case O_CMP: case O_STORE: case O_COPYMEM: case O_SELECT:
                 in.b = vmap[in.b];
                 break;
             case O_ATOMIC:
@@ -7307,7 +7569,6 @@ typedef struct {
     i32       *dblk;        // value -> block of its definition, -1
     u8        *multi;       // values with several definitions (not SSA)
     i32        nmulti;      // size of multi
-    b32        debug;
 } av_opt;
 
 static i32 av_odef_(av_fn *f, av_ins *in);
@@ -7352,7 +7613,7 @@ static i32 av_onew_(av_opt *o, u8 op)
 static b32 av_opure_(av_fn *f, av_ins *in)
 {
     switch (in->op) {
-    case O_COPY: case O_UN: case O_CMP: case O_CAST: case O_PHI: return 1;
+    case O_COPY: case O_UN: case O_CMP: case O_CAST: case O_PHI: case O_SELECT: return 1;
     case O_BIN:
         if (in->sub == B_DIV || in->sub == B_UDIV || in->sub == B_REM || in->sub == B_UREM) {
             if (av_isfp_(in->type)) return 1;
@@ -7389,7 +7650,7 @@ static void av_uslots_(av_fn *f, av_ins *in, av_uslots *u)
         for (i32 k = 0; k < r->nout + r->nin && u->n < 64; k++) if (r->op[k].val) u->v[u->n++] = &r->op[k].val;
         return;
     }
-    case O_BIN: case O_CMP: case O_STORE: case O_COPYMEM:
+    case O_BIN: case O_CMP: case O_STORE: case O_COPYMEM: case O_SELECT:
         u->v[u->n++] = &in->a;
         u->v[u->n++] = &in->b;
         if (in->idx) u->v[u->n++] = &in->idx;
@@ -7564,12 +7825,12 @@ static void av_ossa_(av_opt *o)
     av_fn *f = o->f;
     av_module *m = o->m;
     i32 nv = f->nvals;
-    // candidates: registers, not named ones under debug info
+    // candidates: registers
     u8 *cand = NEW(m, nv, u8), *global = NEW(m, nv, u8);
     i32 *ndef = NEW(m, nv, i32);
     for (i32 v = 1; v < nv; v++) {
         av_value *x = &f->vals[v];
-        cand[v] = x->kind == V_REG && !(o->debug && (x->flags & VF_NAMED)) && x->type != AV_F80;
+        cand[v] = x->kind == V_REG && x->type != AV_F80;
     }
     for (i32 p = 0; p < f->nparams; p++) ndef[f->params[p]]++;
     u8 *killed = NEW(m, nv, u8);
@@ -7688,14 +7949,18 @@ static void av_ossa_(av_opt *o)
         mark[k] = nst;
         for (i32 j = 0; j < b->n; j++) {
             av_ins *in = &f->ins[b->ins[j]];
+            if (in->op == O_COPY && !in->a && cand[in->dst] && (global[in->dst] || ndef[in->dst] > 1)) {
+                PUSHDEF(in->dst, 0);   // av_undef: no value from here
+                in->op = O_NOP;
+                continue;
+            }
             if (in->op != O_PHI) {
                 av_uslots_(f, in, &u);
                 for (i32 q = 0; q < u.n + u.np; q++) {
                     i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
                     if (!cand[x] || (!global[x] && ndef[x] <= 1)) continue;
-                    i32 r;
-                    if (top[x]) r = stv[top[x]];
-                    else {
+                    i32 r = top[x] ? stv[top[x]] : 0;
+                    if (!r) {
                         if (!undef[x]) {
                             av_type t = f->vals[x].type;
                             undef[x] = av_isflt_(t) ? av_newval_(f, t, V_FLT) : av_intval_(f, t, 0);
@@ -7722,17 +7987,8 @@ static void av_ossa_(av_opt *o)
                 for (i32 j = 0; j < s->n; j++) {
                     av_ins *pi = &f->ins[s->ins[j]];
                     if (pi->op != O_PHI) break;
-                    i32 var = pi->b, r;
-                    if (top[var]) r = stv[top[var]];
-                    else {
-                        if (!undef[var]) {
-                            av_type t = f->vals[var].type;
-                            undef[var] = av_isflt_(t) ? av_newval_(f, t, V_FLT) : av_intval_(f, t, 0);
-                            pi = &f->ins[s->ins[j]];
-                        }
-                        r = undef[var];
-                    }
-                    f->pool[pi->imm + 1 + pj] = r;
+                    i32 var = pi->b;   // 0: undefined on this edge
+                    f->pool[pi->imm + 1 + pj] = top[var] ? stv[top[var]] : 0;
                 }
             }
         }
@@ -7816,6 +8072,18 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
             case B_USHR: r = w64 ? ux >> sh : (u64)((u32)ux >> sh); break;
             case U_NEG: r = 0 - ux; break;
             case U_NOT: r = ~ux; break;
+            case U_CTZ: case U_CLZ: case U_BSWAP: {
+                u32 n = w64 ? 64 : 32;
+                if (!w64) ux = (u32)ux;
+                if (in->sub == U_BSWAP) {
+                    r = 0;
+                    for (u32 k = 0; k < n; k += 8) r |= ((ux >> k) & 0xff) << (n - 8 - k);
+                    break;
+                }
+                for (r = 0; r < n; r++) {
+                    if ((ux >> (in->sub == U_CTZ ? r : n - 1 - r)) & 1) break;
+                }
+            } break;
             case B_DIV: case B_REM:
                 if (w64) {
                     if (!y || (x == INT64_MIN && y == -1)) return 0;
@@ -7957,7 +8225,7 @@ static void av_osccp_(av_opt *o)
     for (i32 v = 1; v < nv; v++) {
         av_value *x = &f->vals[v];
         if (x->kind == V_INT || (x->kind == V_FLT && x->type != AV_F80)) { lat[v] = LAT_CONST; cv[v] = x->imm; }
-        else if (x->kind != V_REG) lat[v] = LAT_BOT;
+        else if (x->kind != V_REG && v) lat[v] = LAT_BOT;   // value 0: undefined, top
     }
     for (i32 p = 0; p < f->nparams; p++) lat[f->params[p]] = LAT_BOT;
     // uses of each value: instruction lists
@@ -8081,6 +8349,7 @@ static void av_osccp_(av_opt *o)
         }
         i32 d = av_odef_(f, in);
         if (!d) continue;
+        if (in->op == O_COPY && !in->a) { LOWER(d, LAT_BOT, 0); continue; }   // av_undef left
         b32 anytop = 0, anybot = 0;
         av_uslots_(f, in, &u);
         for (i32 q = 0; q < u.n; q++) {
@@ -8236,12 +8505,13 @@ static void av_ocopies_(av_opt *o)
                 if (in->op == O_CAST && in->type == f->vals[in->a].type && in->type != AV_F80) {
                     in->op = O_COPY;   // a cast to the same type
                 }
+                // a copy between integer types of one width class (as known
+                // bits makes them) holds the same register: uses take the source
+                av_type td = f->vals[in->dst].type, ts = in->op == O_COPY ? f->vals[in->a].type : 0;
+                b32 same = td == ts || (av_isint_(td) && av_isint_(ts) && td != AV_I128 && ts != AV_I128
+                                        && av_is64_(td) == av_is64_(ts));
                 if (in->op == O_COPY && !(av_optbits_ & 1) && f->vals[in->dst].kind == V_REG && !map[in->dst]
-                        && !av_omulti_(o, in->dst) && !av_omulti_(o, in->a)
-                        && !(o->debug && (f->vals[in->dst].flags & VF_NAMED))
-                        && av_compat_(f->vals[in->dst].type, f->vals[in->a].type)
-                        && f->vals[in->dst].type == f->vals[in->a].type
-                        && f->vals[in->a].type != AV_F80) {
+                        && !av_omulti_(o, in->dst) && !av_omulti_(o, in->a) && same && ts != AV_F80) {
                     i32 src = av_oresolve_(map, in->a);
                     if (src != in->dst) { map[in->dst] = src; in->op = O_NOP; ch = 1; }
                 } else if (in->op == O_PHI && !(av_optbits_ & 2) && !map[in->dst] && !av_omulti_(o, in->dst)) {
@@ -8277,6 +8547,67 @@ static void av_ocopies_(av_opt *o)
 // Algebra on SSA form: identities (x+0, x*1, x>>0, x&-1, ...), multiply
 // and unsigned divide by powers of two as shifts, and branches on a
 // widened value or a comparison with zero tested directly.
+// x in a constant range, from x >= lo & x <= hi (or > and <, signed or
+// unsigned alike): t = x - lo, t <=u hi - lo. pos is where in block b the
+// and is; def and nuse cover values below nv; 1 if done.
+static b32 av_orange_(av_opt *o, av_ob *b, i32 pos, i32 *def, i32 *nuse, i32 nv)
+{
+    av_fn *f = o->f;
+    av_ins *in = &f->ins[b->ins[pos]];
+    i32 x = 0, nlo = 0, nhi = 0;
+    i64 lo = 0, hi = 0;
+    b32 uns = 0;
+    for (i32 side = 0; side < 2; side++) {
+        i32 c = side ? in->b : in->a;
+        if (c >= nv || def[c] < 0 || nuse[c] != 1) return 0;
+        av_ins *ci = &f->ins[def[c]];
+        if (ci->op != O_CMP || f->vals[ci->b].kind != V_INT) return 0;
+        av_type t = f->vals[ci->a].type;   // small types compare as I32
+        if (!av_isint_(t) || t == AV_I128 || av_omulti_(o, ci->a) || (x && ci->a != x)) return 0;
+        t = av_is64_(t) ? AV_I64 : AV_I32;
+        x = ci->a;
+        i64 k = f->vals[ci->b].imm;
+        if (t == AV_I32) k = ci->sub >= AV_ULT ? (i64)(u32)k : (i64)(i32)k;
+        u8 op = ci->sub;
+        b32 u = op >= AV_ULT;
+        if (op >= AV_ULT) op = (u8)(op - AV_ULT + AV_LT);
+        if (side && u != uns) return 0;
+        uns = u;
+        i64 mx = t == AV_I32 ? (u ? 0xffffffffll : INT32_MAX) : (u ? -1 : INT64_MAX);
+        i64 mn = t == AV_I32 ? (u ? 0 : INT32_MIN) : (u ? 0 : INT64_MIN);
+        switch (op) {
+        case AV_GE: lo = k; nlo++; break;
+        case AV_GT: if (k == mx) return 0; lo = k + 1; nlo++; break;
+        case AV_LE: hi = k; nhi++; break;
+        case AV_LT: if (k == mn) return 0; hi = k - 1; nhi++; break;
+        default: return 0;
+        }
+    }
+    if (nlo != 1 || nhi != 1) return 0;
+    if (uns ? (u64)lo > (u64)hi : lo > hi) return 0;
+    av_type t = av_is64_(f->vals[x].type) ? AV_I64 : AV_I32;
+    i32 d = av_onew_(o, O_BIN);
+    in = &f->ins[b->ins[pos]];
+    av_ins *si = &f->ins[d];
+    si->sub = B_SUB;
+    si->type = t;
+    si->dst = av_newval_(f, t, V_REG);
+    si->a = x;
+    si->b = av_intval_(f, t, lo);
+    si->line = in->line;
+    si->file = in->file;
+    in = &f->ins[b->ins[pos]];
+    in->op = O_CMP;
+    in->sub = AV_ULE;
+    in->a = si->dst;
+    in->b = av_intval_(f, t, (i64)((u64)hi - (u64)lo));
+    GROW(o->m, b->ins, b->n, b->c, b->n + 1);
+    for (i32 j = b->n; j > pos; j--) b->ins[j] = b->ins[j - 1];
+    b->ins[pos] = d;
+    b->n++;
+    return 1;
+}
+
 static void av_opeep_(av_opt *o)
 {
     av_fn *f = o->f;
@@ -8300,6 +8631,11 @@ static void av_opeep_(av_opt *o)
         av_ob *b = &o->b[k];
         for (i32 j = 0; j < b->n; j++) {
             av_ins *in = &f->ins[b->ins[j]];
+            if (in->op == O_BIN && in->sub == B_AND && in->type == AV_I32 && !av_omulti_(o, in->dst)
+                    && av_orange_(o, b, j, def, nuse, nv)) {
+                j++;   // past the new subtraction
+                continue;
+            }
             if (in->op == O_BIN && av_isint_(in->type) && in->type != AV_I128 && !av_omulti_(o, in->dst)) {
                 av_value *vb = &f->vals[in->b];
                 if (vb->kind != V_INT) continue;
@@ -8310,6 +8646,36 @@ static void av_opeep_(av_opt *o)
                 if (c > 0 && !(c & (c - 1))) for (sh = 0; ((u64)1 << sh) != (u64)c; sh++) ;
                 u8 op = in->sub;
                 b32 small = av_issmall_(in->type);
+                if (op == B_SUB) {   // x - c as x + -c, so that sums gather
+                    op = in->sub = B_ADD;
+                    c = (i64)(0 - (u64)c);
+                    if (!w64) c = (i32)c;
+                    in->b = av_intval_(f, f->vals[in->b].type, c);
+                }
+                // (u8) y & c, c within the small type: y & c (the cast only
+                // clears bits the mask clears too)
+                if (op == B_AND && c >= 0 && in->a < nv && def[in->a] >= 0) {
+                    av_ins *ci = &f->ins[def[in->a]];
+                    av_type ct = ci->type, yt = ci->op == O_CAST ? f->vals[ci->a].type : 0;
+                    if (ci->op == O_CAST && ci->sub != K_BITS && (ct == AV_U8 || ct == AV_U16)
+                            && c <= (ct == AV_U8 ? 0xff : 0xffff) && av_isint_(yt) && yt != AV_I128
+                            && !av_is64_(yt) && !w64 && !av_omulti_(o, ci->a)) {
+                        in->a = ci->a;
+                    }
+                }
+                // (x + c1) + c2: x + (c1 + c2), as all integer adds wrap
+                for (i32 guard = 0; op == B_ADD && guard < 8; guard++) {
+                    i32 x = in->a;
+                    if (x >= nv || def[x] < 0) break;
+                    av_ins *xi = &f->ins[def[x]];
+                    if (xi->op != O_BIN || (xi->sub != B_ADD && xi->sub != B_SUB) || xi->type != in->type
+                            || f->vals[xi->b].kind != V_INT || av_omulti_(o, xi->a)) break;
+                    i64 c2 = f->vals[xi->b].imm;
+                    c = (i64)((u64)c + (xi->sub == B_ADD ? (u64)c2 : 0 - (u64)c2));
+                    if (!w64) c = (i32)c;
+                    in->b = av_intval_(f, f->vals[in->b].type, c);
+                    in->a = xi->a;
+                }
                 if (((op == B_ADD || op == B_SUB || op == B_OR || op == B_XOR || op == B_SHL
                       || op == B_SHR || op == B_USHR) && c == 0)
                         || ((op == B_MUL || op == B_DIV || op == B_UDIV) && c == 1)
@@ -8352,6 +8718,329 @@ static void av_opeep_(av_opt *o)
             }
         }
     }
+}
+
+// Known bits: how many low bits of each value's register can be nonzero
+// (small types are kept extended in the whole register; an i32's upper half
+// may hold anything, so 64 unless an instruction is known to clear it).
+// Casts that would not change the register become copies, as do masks that
+// clear nothing and x == 1, x != 0 on values that are 0 or 1.
+static i32 av_obitw_(av_fn *f, i32 *w, i32 v)
+{
+    av_value *x = &f->vals[v];
+    if (x->kind == V_INT) {
+        u64 c = (u64)x->imm;
+        // a narrow negative constant: mov r32 clears the upper half, but
+        // a store to a spill slot extends the sign (either may happen)
+        if (!av_is64_(x->type) && ((c >> 31) & 1)) return 64;
+        if (!av_is64_(x->type)) c &= 0xffffffffu;
+        i32 n = 0;
+        while (n < 64 && c >> n) n++;
+        return n;
+    }
+    if (x->kind == V_REG && w[v] >= 0) return w[v];
+    return x->type == AV_U8 ? 8 : x->type == AV_U16 ? 16 : 64;
+}
+
+static i32 av_obitins_(av_fn *f, i32 *w, av_ins *in)
+{
+    av_type t = in->type;
+    i32 tb = t == AV_U8 ? 8 : t == AV_U16 ? 16 : 64;
+    i32 sz = av_is64_(t) ? 64 : 32;
+    i32 wa = in->a ? av_obitw_(f, w, in->a) : 64, r = 64;
+    switch (in->op) {
+    case O_COPY: r = wa; break;
+    case O_CMP:  r = av_isint_(t) ? 1 : 64; break;
+    case O_UN:   r = in->sub == U_CTZ || in->sub == U_CLZ ? 7 : 64; break;
+    case O_SELECT: {
+        i32 wb = av_obitw_(f, w, in->b);
+        r = wa > wb ? wa : wb;
+    } break;
+    case O_LOAD: r = t == AV_U8 ? 8 : t == AV_U16 ? 16 : t == AV_I32 ? 32 : 64; break;
+    case O_PHI: {
+        r = 0;
+        i64 n = f->pool[in->imm];
+        for (i64 k = 0; k < n; k++) {
+            i32 x = (i32)f->pool[in->imm + 1 + k];
+            i32 wx = x ? av_obitw_(f, w, x) : 64;
+            if (wx > r) r = wx;
+        }
+    } break;
+    case O_CAST: {
+        av_type from = f->vals[in->a].type;
+        if (!av_isint_(from) || !av_isint_(t) || t == AV_I128 || from == AV_I128 || in->sub == K_BITS) break;
+        if (av_is64_(from) && av_is64_(t)) r = wa;
+        else if (av_is64_(t)) r = in->sub == K_UNSIGNED ? (wa < 32 ? wa : 32) : (wa < 32 ? wa : 64);
+        else if (t == AV_U8) r = wa < 8 ? wa : 8;
+        else if (t == AV_U16) r = wa < 16 ? wa : 16;
+        else if (t == AV_I8) r = wa < 8 ? wa : 64;
+        else if (t == AV_I16) r = wa < 16 ? wa : 64;
+        else r = wa;   // to i32: nothing done
+    } break;
+    case O_BIN: {
+        if (!av_isint_(t) || t == AV_I128) break;
+        i32 wb = av_obitw_(f, w, in->b);
+        av_value *vb = &f->vals[in->b];
+        i64 c = vb->kind == V_INT ? vb->imm & (sz - 1) : -1;
+        if (sz == 32) { if (wa > 32) wa = 32; if (wb > 32) wb = 32; }
+        switch (in->sub) {
+        case B_AND:  r = wa < wb ? wa : wb; break;
+        case B_OR: case B_XOR: r = wa > wb ? wa : wb; break;
+        case B_ADD:  r = (wa > wb ? wa : wb) + 1; break;
+        case B_MUL:  r = wa + wb; break;
+        case B_UDIV: r = wa; break;
+        case B_UREM: r = wa < wb ? wa : wb; break;
+        case B_SHL:  r = c >= 0 ? wa + (i32)c : sz; break;
+        case B_USHR: r = c >= 0 ? (wa > c ? wa - (i32)c : 0) : wa; break;
+        case B_SHR:  r = wa < sz ? (c >= 0 ? (wa > c ? wa - (i32)c : 0) : wa) : sz; break;
+        default:     r = sz; break;
+        }
+        if (r > sz) r = sz;
+        // small types are brought back to their extended form (and, or,
+        // xor keep it); a signed one is extended from its sign bit
+        if ((t == AV_I8 && r > 7) || (t == AV_I16 && r > 15)) r = 64;
+    } break;
+    default: break;
+    }
+    return r < tb ? r : tb;
+}
+
+static void av_obits_(av_opt *o)
+{
+    av_fn *f = o->f;
+    av_module *m = o->m;
+    i32 nv = f->nvals;
+    i32 *w = NEW(m, nv, i32);
+    for (i32 v = 0; v < nv; v++) w[v] = -1;
+    // optimistic start for single definitions; widths only grow
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            av_ins *in = &f->ins[b->ins[j]];
+            i32 d = in->op == O_CALL || in->op == O_ASM ? 0 : av_odef_(f, in);
+            if (d && f->vals[d].kind == V_REG && !av_omulti_(o, d) && av_isint_(f->vals[d].type)) w[d] = 0;
+        }
+    }
+    for (b32 changed = 1; changed; ) {
+        changed = 0;
+        for (i32 k = 0; k < o->nb; k++) {
+            av_ob *b = &o->b[k];
+            for (i32 j = 0; j < b->n; j++) {
+                av_ins *in = &f->ins[b->ins[j]];
+                i32 d = in->dst;
+                if (!d || d >= nv || w[d] < 0 || av_odef_(f, in) != d) continue;
+                i32 r = av_obitins_(f, w, in);
+                if (r > w[d]) { w[d] = r; changed = 1; }
+            }
+        }
+    }
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            av_ins *in = &f->ins[b->ins[j]];
+            if (!in->dst || in->dst >= nv || w[in->dst] < 0) continue;
+            av_type t = in->type;
+            i32 wa = in->a ? av_obitw_(f, w, in->a) : 64;
+            b32 tocopy = 0;
+            if (in->op == O_CAST && in->sub != K_BITS && av_isint_(t) && t != AV_I128) {
+                av_type from = f->vals[in->a].type;
+                if (av_isint_(from) && from != AV_I128) {
+                    i32 keep = t == AV_U8 ? 8 : t == AV_U16 ? 16 : t == AV_I8 ? 7 : t == AV_I16 ? 15
+                             : av_is64_(t) && !av_is64_(from) ? (in->sub == K_UNSIGNED ? 32 : 31) : 64;
+                    tocopy = wa <= keep;
+                }
+            } else if (in->op == O_BIN && in->sub == B_AND && av_isint_(t) && t != AV_I128
+                       && f->vals[in->b].kind == V_INT && f->vals[in->a].type == t) {
+                u64 mask = wa >= 64 ? ~(u64)0 : ((u64)1 << wa) - 1;
+                tocopy = ((u64)f->vals[in->b].imm & mask) == mask;
+            } else if (in->op == O_CMP && av_isint_(f->vals[in->a].type) && f->vals[in->a].type != AV_I128
+                       && f->vals[in->b].kind == V_INT && wa <= 1) {
+                i64 c = f->vals[in->b].imm;
+                tocopy = (in->sub == AV_EQ && c == 1) || (in->sub == AV_NE && c == 0);
+            } else if (in->op == O_SELECT) {   // c ? 1 : 0 on a c of 0 or 1; c ? x : x
+                av_value *x = &f->vals[in->a], *y = &f->vals[in->b];
+                if (x->kind == V_INT && x->imm == 1 && y->kind == V_INT && !y->imm
+                        && av_obitw_(f, w, in->idx) <= 1) {
+                    in->a = in->idx;
+                    tocopy = 1;
+                } else {
+                    tocopy = in->a == in->b;
+                }
+            }
+            if (tocopy) {
+                in->op = O_COPY;
+                in->sub = 0;
+                in->b = in->idx = 0;
+            }
+        }
+    }
+}
+
+// If-conversion: a branch around a few cheap instructions whose only effect
+// is the values of phis becomes those instructions done unconditionally and
+// selects (cmov) for the phis: a diamond (H -> T, F -> J) or a triangle
+// (H -> T -> J, H -> J).
+// all speculatable; n counts operations (copies and casts are mostly free)
+static b32 av_ospec_(av_opt *o, av_ob *b, i32 *n)
+{
+    av_fn *f = o->f;
+    if (b->n > 10) return 0;
+    for (i32 j = 0; j < b->n - 1; j++) {
+        av_ins *in = &f->ins[b->ins[j]];
+        if (in->op == O_NOP) continue;
+        *n += in->op != O_COPY && in->op != O_CAST;
+        if (*n > 4 || !in->dst || av_omulti_(o, in->dst) || !av_isint_(in->type) || in->type == AV_I128) return 0;
+        if (in->op == O_BIN && in->sub != B_DIV && in->sub != B_UDIV && in->sub != B_REM && in->sub != B_UREM) continue;
+        if (in->op == O_COPY || in->op == O_UN || in->op == O_CMP) continue;
+        if (in->op == O_CAST && av_isint_(f->vals[in->a].type) && f->vals[in->a].type != AV_I128) continue;
+        return 0;
+    }
+    return f->ins[b->ins[b->n - 1]].op == O_JMP;
+}
+
+static void av_oifconv_(av_opt *o)
+{
+    av_fn *f = o->f;
+    av_module *m = o->m;
+    // rounds (nested ifs), each on blocks whose edges are still current
+    for (i32 round = 0; round < 4; round++) {
+    u8 *done = NEW(m, o->nb, u8);
+    b32 changed = 0;
+    for (i32 h = 0; h < o->nb; h++) {
+        av_ob *hb = &o->b[h];
+        if (hb->rpo < 0 || !hb->n || done[h]) continue;
+        av_ins *br = &f->ins[hb->ins[hb->n - 1]];
+        if (br->op != O_BR || f->vals[br->a].kind != V_REG) continue;
+        i32 t = o->lblk[br->b], e = o->lblk[(i32)br->imm];
+        if (t == e || t == h || e == h) continue;
+        av_ob *tb = &o->b[t], *eb = &o->b[e];
+        // the join, and which arms are blocks of their own
+        i32 j = -1;
+        b32 armt = tb->np == 1 && tb->ns == 1, arme = eb->np == 1 && eb->ns == 1;
+        if (armt && arme && tb->succ[0] == eb->succ[0]) j = tb->succ[0];
+        else if (armt && tb->succ[0] == e) { j = e; arme = 0; }
+        else if (arme && eb->succ[0] == t) { j = t; armt = 0; }
+        if (j <= 0 || j == h || o->b[j].np != 2 || done[t] || done[e] || done[j]) continue;
+        av_ob *jb = &o->b[j];
+        i32 n = 0;
+        if ((armt && !av_ospec_(o, tb, &n)) || (arme && !av_ospec_(o, eb, &n))) continue;
+        // the edges into j: from the true side and from the false side
+        i32 pt = armt ? t : h, pe = arme ? e : h, qt = -1, qe = -1;
+        for (i32 q = 0; q < 2; q++) {
+            if (jb->pred[q] == pt && qt < 0) qt = q;
+            else if (jb->pred[q] == pe && qe < 0) qe = q;
+        }
+        if (qt < 0 || qe < 0) continue;
+        b32 ok = 1;
+        i32 nphi = 0;
+        for (i32 k = 0; k < jb->n && ok; k++) {
+            av_ins *in = &f->ins[jb->ins[k]];
+            if (in->op != O_PHI) break;
+            i32 vt = (i32)f->pool[in->imm + 1 + qt], ve = (i32)f->pool[in->imm + 1 + qe];
+            ok = ++nphi <= 4 && av_isint_(in->type) && in->type != AV_I128 && vt && ve
+              && (f->vals[vt].kind == V_REG || f->vals[vt].kind == V_INT)
+              && (f->vals[ve].kind == V_REG || f->vals[ve].kind == V_INT);
+        }
+        if (!ok) continue;
+        // the arms' instructions, then the selects, go before h's branch
+        i32 cond = br->a, term = hb->ins[--hb->n];
+        av_ob *arms[2] = {armt ? tb : 0, arme ? eb : 0};
+        for (i32 a = 0; a < 2; a++) {
+            if (!arms[a]) continue;
+            for (i32 k = 0; k < arms[a]->n - 1; k++) {
+                av_obpush_(m, &hb->ins, &hb->n, &hb->c, arms[a]->ins[k]);
+                hb = &o->b[h];
+            }
+            arms[a]->n = 0;
+            arms[a]->rpo = -1;
+        }
+        for (i32 k = 0; k < jb->n; k++) {
+            av_ins *in = &f->ins[jb->ins[k]];
+            if (in->op != O_PHI) break;
+            i32 vt = (i32)f->pool[in->imm + 1 + qt], ve = (i32)f->pool[in->imm + 1 + qe];
+            in->op = O_SELECT;
+            in->idx = cond;
+            in->a = vt;
+            in->b = ve;
+            in->imm = 0;
+            av_obpush_(m, &hb->ins, &hb->n, &hb->c, jb->ins[k]);
+            hb = &o->b[h];
+            jb->ins[k] = -1;
+        }
+        i32 w = 0;
+        for (i32 k = 0; k < jb->n; k++) if (jb->ins[k] >= 0) jb->ins[w++] = jb->ins[k];
+        jb->n = w;
+        av_ins *tm = &f->ins[term];
+        tm->op = O_JMP;
+        tm->imm = jb->lbl;
+        tm->a = tm->b = 0;
+        av_obpush_(m, &hb->ins, &hb->n, &hb->c, term);
+        done[h] = done[t] = done[e] = done[j] = 1;
+        changed = 1;
+    }
+    if (!changed) break;
+    av_orecfg_(o);
+    }
+}
+
+// Address arithmetic into loads and stores, in SSA form (values do not
+// change, so any number of uses fold): base + constant, base + index,
+// base + index << k. Dead code removal then drops the adds.
+static void av_oaddr_(av_opt *o)
+{
+    av_fn *f = o->f;
+    av_module *m = o->m;
+    i32 nv = f->nvals;
+    i32 *def = NEW(m, nv, i32);
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        if (b->rpo < 0) continue;
+        for (i32 j = 0; j < b->n; j++) {
+            av_ins *in = &f->ins[b->ins[j]];
+            i32 d = av_odef_(f, in);
+            if (d && !av_omulti_(o, d)) def[d] = b->ins[j] + 1;
+        }
+    }
+    #define SSAREG(v) (f->vals[v].kind == V_REG && !av_omulti_(o, v))
+    #define DEFOF(v) (SSAREG(v) && def[v] ? &f->ins[def[v] - 1] : 0)
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        if (b->rpo < 0) continue;
+        for (i32 j = 0; j < b->n; j++) {
+            av_ins *in = &f->ins[b->ins[j]];
+            if ((in->op != O_LOAD && in->op != O_STORE) || av_isagg_(in->type) || in->type == AV_F80) continue;
+            for (;;) {
+                av_ins *di = DEFOF(in->a);
+                if (!di || di->op != O_BIN || di->sub != B_ADD || !av_is64_(di->type)) break;
+                i32 x = di->a, y = di->b;
+                if (f->vals[x].kind == V_INT) { x = di->b; y = di->a; }
+                av_value *vx = &f->vals[x], *vy = &f->vals[y];
+                if (vy->kind == V_INT) {
+                    if (!av_fits32_(in->imm + vy->imm)) break;
+                    if (!SSAREG(x) && vx->kind != V_SLOT && vx->kind != V_SYM) break;
+                    if (in->idx && vx->kind != V_REG) break;
+                    in->a = x;
+                    in->imm += vy->imm;
+                    continue;
+                }
+                if (in->idx || !SSAREG(x) || !SSAREG(y) || !av_is64_(vy->type)) break;
+                av_ins *si = DEFOF(y);
+                i32 sc = -1;
+                if (si && si->op == O_BIN && f->vals[si->b].kind == V_INT && SSAREG(si->a)
+                        && av_is64_(si->type) && av_is64_(f->vals[si->a].type)) {
+                    i64 c = f->vals[si->b].imm;
+                    if (si->sub == B_MUL) sc = c == 1 ? 0 : c == 2 ? 1 : c == 4 ? 2 : c == 8 ? 3 : -1;
+                    if (si->sub == B_SHL && c >= 0 && c <= 3) sc = (i32)c;
+                }
+                in->a = x;
+                in->idx = sc >= 0 ? si->a : y;
+                in->scale = (u8)(sc >= 0 ? sc : 0);
+                break;
+            }
+        }
+    }
+    #undef DEFOF
+    #undef SSAREG
 }
 
 // Value numbering of pure instructions over the dominator tree.
@@ -8398,7 +9087,7 @@ static void av_ognn_(av_opt *o)
             for (i32 q = 0; q < u.n; q++) if (map[*u.v[q]]) *u.v[q] = map[*u.v[q]];
             for (i32 q = 0; q < u.np; q++) if (u.pp[q] && map[u.pp[q]]) u.pp[q] = map[u.pp[q]];
             if (in->op != O_BIN && in->op != O_UN && in->op != O_CMP && in->op != O_CAST) continue;
-            if (f->vals[in->dst].kind != V_REG || (o->debug && (f->vals[in->dst].flags & VF_NAMED))) continue;
+            if (f->vals[in->dst].kind != V_REG) continue;
             if (av_omulti_(o, in->dst) || av_omulti_(o, in->a)
                     || ((in->op == O_BIN || in->op == O_CMP) && av_omulti_(o, in->b))) continue;
             if (in->type == AV_F80) continue;
@@ -8477,7 +9166,7 @@ static void av_odce_(av_opt *o)
                     || (in->op == O_LOAD && !in->sub && f->vals[in->dst].kind == V_REG)
                     || in->op == O_SPSAVE;
             i32 d = av_odef_(f, in);
-            if (pure && d && !(o->debug && (f->vals[d].flags & VF_NAMED))) continue;
+            if (pure && d) continue;
             if (in->op == O_NOP) continue;
             av_uslots_(f, in, &u);
             for (i32 q = 0; q < u.n + u.np; q++) {
@@ -8585,7 +9274,7 @@ static void av_olicm_(av_opt *o)
                 for (i32 j = 0; j < b->n; j++) {
                     av_ins *in = &f->ins[b->ins[j]];
                     if (in->op == O_PHI || !av_opure_(f, in) || in->op == O_NOP) continue;
-                    if (in->type == AV_F80 || (o->debug && (f->vals[in->dst].flags & VF_NAMED))) continue;
+                    if (in->type == AV_F80) continue;
                     if (av_omulti_(o, in->dst)) continue;
                     av_uslots u;
                     av_uslots_(f, in, &u);
@@ -8849,7 +9538,7 @@ static void av_olayout_(av_opt *o)
 
 // After layout: fold copies into the instructions that compute their
 // source, and address arithmetic into loads and stores.
-static void av_ofold_(av_module *m, av_fn *f, b32 debug)
+static void av_ofold_(av_module *m, av_fn *f)
 {
     i32 nv = f->nvals;
     i32 *nuse = NEW(m, nv, i32), *ndef = NEW(m, nv, i32), *defat = NEW(m, nv, i32);
@@ -8881,7 +9570,6 @@ static void av_ofold_(av_module *m, av_fn *f, b32 debug)
             av_value *vx = &f->vals[x], *vt = &f->vals[t];
             if (vx->kind != V_REG || vt->kind != V_REG || vx->type != vt->type) continue;
             if (ndef[t] != 1 || nuse[t] != 1 || (vt->flags & VF_PARAM)) continue;
-            if (debug && ((vx->flags | vt->flags) & VF_NAMED)) continue;
             i32 i = defat[t];
             if (i >= j || j - i > 64) continue;
             av_ins *di = &f->ins[i];
@@ -8904,7 +9592,6 @@ static void av_ofold_(av_module *m, av_fn *f, b32 debug)
         if (i >= j || j - i > 64) continue;
         av_ins *di = &f->ins[i];
         if (di->op != O_BIN || di->sub != B_ADD || di->dst != ad) continue;
-        if (debug && (f->vals[ad].flags & VF_NAMED)) continue;
         i32 base = di->a, off = di->b;
         if (f->vals[base].kind == V_INT) { i32 tt = base; base = off; off = tt; }
         av_value *vo = &f->vals[off];
@@ -8990,12 +9677,11 @@ static void av_ocompact_(av_opt *o)
 // for bisecting the optimizer: stop after a pass, or optimize only the
 // functions numbered first..last
 static int av_optstop_ = 99, av_optfirst_ = 0, av_optlast_ = 0x7fffffff, av_optcount_;
-static void av_optimize_(av_module *m, av_fn *f, b32 debug)
+static void av_optimize_(av_module *m, av_fn *f)
 {
     av_opt o = {0};
     o.m = m;
     o.f = f;
-    o.debug = debug;
     if (!av_oblocks_(&o)) return;
     av_oedges_(&o);
     av_odom_(&o);
@@ -9003,14 +9689,69 @@ static void av_optimize_(av_module *m, av_fn *f, b32 debug)
     av_ofindmulti_(&o);
     if (av_optstop_ > 1) { av_osccp_(&o); av_ocompact_(&o); av_orecfg_(&o); }
     if (av_optstop_ > 2) { av_ocopies_(&o); av_ocompact_(&o); }
-    if (av_optstop_ > 2 && !(av_optbits_ & 32)) { av_opeep_(&o); av_ocopies_(&o); av_ocompact_(&o); }
-    if (av_optstop_ > 3 && !(av_optbits_ & 16)) { av_ognn_(&o); av_ocopies_(&o); av_ocompact_(&o); }
+    if (av_optstop_ > 2 && !(av_optbits_ & 64)) av_oifconv_(&o);
+    if (av_optstop_ > 2 && !(av_optbits_ & 32)) {
+        av_opeep_(&o);
+        if (!(av_optbits_ & 128)) av_obits_(&o);
+        av_ocopies_(&o);
+        av_ocompact_(&o);
+    }
+    if (av_optstop_ > 3 && !(av_optbits_ & 16)) {
+        av_ognn_(&o);
+        if (!(av_optbits_ & 32)) av_opeep_(&o);   // again, on merged values
+        av_ocopies_(&o);
+        av_ocompact_(&o);
+    }
     if (av_optstop_ > 4 && !(av_optbits_ & 8)) av_olicm_(&o);
+    if (av_optstop_ > 5 && !(av_optbits_ & 256)) av_oaddr_(&o);
     if (av_optstop_ > 5) av_odce_(&o);
     av_ophicopies_(&o);
     av_osimplify_(&o);
     av_olayout_(&o);
-    if (av_optstop_ > 6) av_ofold_(m, f, debug);
+    if (av_optstop_ > 6) av_ofold_(m, f);
+}
+
+static void av_optfn_(av_module *m, av_fn *f)
+{
+    if (f->optimized || f->hasasmgoto) return;
+    f->optimized = 1;
+    av_optcount_++;
+    if (av_optcount_ < av_optfirst_ || av_optcount_ > av_optlast_) return;   // bisecting
+    if (!(av_optbits_ & 4)) av_inline_(m, f);
+    av_optimize_(m, f);
+}
+
+// the module's functions in call graph postorder: callees before callers
+static void av_optall_(av_module *m)
+{
+    u8 *seen = NEW(m, m->nsyms, u8);
+    struct { av_fn *f; i32 at; } *st = 0;
+    i32 nst = 0, cst = 0;
+    for (av_fn *root = m->fns; root; root = root->next) {
+        if (seen[root->sym]) continue;
+        seen[root->sym] = 1;
+        nst = 0;
+        PUSH(m, st, nst, cst)->f = root;
+        st[nst - 1].at = 0;
+        while (nst) {
+            av_fn *f = st[nst - 1].f;
+            av_fn *g = 0;
+            while (!g && st[nst - 1].at < f->nins) {
+                av_ins *in = &f->ins[st[nst - 1].at++];
+                if (in->op != O_CALL || f->vals[in->a].kind != V_SYM) continue;
+                av_symbol *s = &m->syms[f->vals[in->a].ref];
+                if (s->kind == SK_FUNC && s->fn && !seen[s->fn->sym]) g = s->fn;
+            }
+            if (g) {
+                seen[g->sym] = 1;
+                PUSH(m, st, nst, cst)->f = g;
+                st[nst - 1].at = 0;
+                continue;
+            }
+            av_optfn_(m, f);
+            nst--;
+        }
+    }
 }
 
 static void av_genfn_(av_out *out, av_fn *f)
@@ -9052,10 +9793,28 @@ static void av_genfn_(av_out *out, av_fn *f)
         r->file = f->declfile;
         r->line = f->declline;
     }
-    av_push_(a, RBP);
-    df->cfi_push = a->b->len - start;
-    av_mov_rr_(a, 8, RBP, RSP);
-    df->cfi_mov = a->b->len - start;
+    // an optimized leaf with nothing in memory and nothing on the stack:
+    // no frame at all
+    df->leaf = m->opt && !g->frame && !df->ncs && !f->variadic && !g->retmem && !f->hasframe;
+    for (i32 p = 0; p < f->nparams && df->leaf; p++) df->leaf = !g->pabi[p].mem;
+    for (i32 i = 0; i < f->nins && df->leaf; i++) {
+        av_ins *in = &f->ins[i];
+        switch (in->op) {
+        case O_CALL: case O_ALLOCA: case O_VASTART: case O_VAARG: case O_SPSAVE: case O_SPRESTORE: case O_ASM:
+            df->leaf = 0;
+            break;
+        case O_COPYMEM:   // a long one pushes
+            df->leaf = av_ti_(m, in->type)->size <= 256;
+            break;
+        }
+        if (in->type == AV_F80) df->leaf = 0;
+    }
+    if (!df->leaf) {
+        av_push_(a, RBP);
+        df->cfi_push = a->b->len - start;
+        av_mov_rr_(a, 8, RBP, RSP);
+        df->cfi_mov = a->b->len - start;
+    }
     if (g->frame) {
         av_xop_(a, 8, 0x81, 0x81, 5, av_R_(RSP), 4);   // sub rsp, frame
         av_e4_(a, g->frame);
@@ -9095,10 +9854,14 @@ static void av_genfn_(av_out *out, av_fn *f)
     }
     boff[g->nblk] = a->b->len;
     for (i32 k = df->ncs - 1; k >= 0; k--) av_load_(a, 8, df->csreg[k], av_M_(RBP, df->csoff[k]));
-    av_e1_(a, 0xc9);   // leave
+    if (!df->leaf) av_e1_(a, 0xc9);   // leave
     df->cfi_ret = a->b->len - start;
     av_e1_(a, 0xc3);   // ret
-    for (i32 i = 0; i < g->nfix; i++) av_patch32_(a, g->fix[i].at, boff[g->fix[i].blk]);
+    for (i32 i = 0; i < g->nfix; i++) {
+        av_cgfix *fx = &g->fix[i];
+        if (fx->base) av_putat32_(a, fx->at, boff[fx->blk] - fx->base);
+        else av_patch32_(a, fx->at, boff[fx->blk]);
+    }
     df->end = a->b->len;
     out->o.syms[df->sym].value = start;
     out->o.syms[df->sym].size  = df->end - start;
@@ -9112,7 +9875,9 @@ static void av_genfn_(av_out *out, av_fn *f)
             if (!(x->flags & VF_NAMED)) continue;
             i32 off;
             av_type t = x->type;
-            if (x->kind == V_REG && g->spill[v]) off = g->spill[v];
+            // a spill slot holds the value only while it is live: none
+            // after optimization, where variables are not kept in memory
+            if (x->kind == V_REG && g->spill[v] && !m->opt) off = g->spill[v];
             else if (x->kind == V_SLOT && !x->imm) {
                 off = f->slots[x->ref].off;
                 t = f->slots[x->ref].type;
@@ -9176,6 +9941,7 @@ static void av_ehframe_(av_out *out)
         av_putle_(m, b, 0, 4);
         av_putle_(m, b, (u64)(df->end - df->start), 4);
         av_putuleb_(m, b, 0);
+        if (df->leaf) goto pad;   // the CIE's rule holds throughout
         av_cfaadv_(m, b, df->cfi_push);
         av_put1_(m, b, 0x0e); av_putuleb_(m, b, 16);
         av_put1_(m, b, 0x86); av_putuleb_(m, b, 2);
@@ -9188,6 +9954,7 @@ static void av_ehframe_(av_out *out)
         }
         av_cfaadv_(m, b, df->cfi_ret - df->cfi_saves);
         av_put1_(m, b, 0x0c); av_putuleb_(m, b, 7); av_putuleb_(m, b, 8);
+    pad:
         while ((b->len - at) % 8) av_put1_(m, b, 0);
         u64 len = (u64)(b->len - at - 4);
         for (i32 k = 0; k < 4; k++) b->data[at + k] = (u8)(len >> (8*k));
@@ -9683,13 +10450,8 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
             f->has128 = 0;
             av_lower128_(f);
         }
-        if (m->opt && !f->optimized && !f->hasasmgoto) {
-            f->optimized = 1;
-            if (m->opt >= 2 && !(av_optbits_ & 4)) av_inline_(m, f);
-            av_optcount_++;
-            if (av_optcount_ >= av_optfirst_ && av_optcount_ <= av_optlast_) av_optimize_(m, f, out->debug);
-        }
     }
+    if (m->opt) av_optall_(m);
     if (m->errors) return 0;
     av_obj *o = &out->o;
     av_addsec_(m, o, "", SHT_NULL, 0, 0);
