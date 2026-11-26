@@ -4124,7 +4124,6 @@ typedef struct {
     u8        *folded;   // loads folded into the next instruction
     b32        fpo;      // no frame pointer: rbp is a register, the frame rsp-based
     i32        nvsplit;  // values from here on are splits' copies
-    u8        *splitblk; // blocks a split has renamed or put copies in
     u8        *xsave;    // value in a caller-saved register across calls: saved around them
     i32       *xslot;    // its save slot
     i32       *xcs, *xcv;   // calls: xcv[xcs[k] .. xcs[k+1]) are the values saved around call k
@@ -11260,23 +11259,15 @@ static void av_foldloads_(av_cg *g)
     }
 }
 
-// whether block a dominates block b, given immediate dominators
-static b32 av_bdom_(i32 *idom, i32 a, i32 b)
-{
-    for (i32 steps = 0; steps < 1 << 20; steps++) {
-        if (b == a) return 1;
-        if (b <= 0 || idom[b] == b || idom[b] < 0) return a == 0;
-        b = idom[b];
-    }
-    return 0;
-}
-
-// Live-range splitting at loops, from what allocation did: in a loop
-// where a value it uses was left in memory, that value gets a copy of its
-// own for the loop (loaded on the way in, stored back on the way out if
-// the loop sets it), and values the loop only carries past (live through
-// it, unused in it) go to memory around it, freeing their registers
-// there. Allocation then runs again. False when nothing changed.
+// Live-range splitting at loops, from what allocation did. A loop is a
+// header t with the blocks on cycles through its jumps back (reachable
+// from t without passing them, reaching them without passing t), entered
+// anywhere. In a loop where a value it uses was left in memory, the value
+// gets a copy of its own there (loaded on every way in, stored back on
+// every way out if the loop sets it), and values the loop only carries
+// past go to memory around it, freeing their registers. A way out to a
+// block also reached from elsewhere gets a block of its own for the
+// copies. Allocation then runs again. False when nothing changed.
 static b32 av_splitloops_(av_cg *g)
 {
     av_fn *f = g->f;
@@ -11297,108 +11288,78 @@ static b32 av_splitloops_(av_cg *g)
             if (t < nb) pl[po[t] + np[t]++] = k;
         }
     }
-    if (!g->splitblk) g->splitblk = NEW(m, nb + 1, u8);
-    u8 *rblk = g->splitblk, *inl = NEW(m, nb + 1, u8), *mark = NEW(m, nv0, u8);
+    // rblk: blocks touched by a split in this round (copies are pending
+    // there; the next round sees them as instructions)
+    u8 *rblk = NEW(m, nb + 1, u8), *inl = NEW(m, nb + 1, u8), *fwd = NEW(m, nb + 1, u8), *mark = NEW(m, nv0, u8);
     i32 *ren = NEW(m, nv0, i32), *bef = NEW(m, f->nins + 1, i32), *aft = NEW(m, f->nins + 1, i32);
-    struct { i32 d, s, next; } *cp = 0;
-    i32 ncp = 0, ccp = 0;
-    // dominators (Cooper, Harvey, Kennedy) over reverse postorder
-    i32 *rpo = NEW(m, nb + 1, i32), *rnum = NEW(m, nb + 1, i32), *idom = NEW(m, nb + 1, i32), *it = NEW(m, nb + 1, i32);
-    i32 nr = 0;
-    {
-        u8 *vis = NEW(m, nb + 1, u8);
-        i32 sp = 0, *post = NEW(m, nb + 1, i32), npost = 0;
-        stk[sp] = 0; it[sp++] = 0; vis[0] = 1;
-        while (sp) {
-            i32 x = stk[sp - 1];
-            if (it[sp - 1] < g->blk[x].nsucc) {
-                i32 y = g->blk[x].succ[it[sp - 1]++];
-                if (y < nb && !vis[y]) { vis[y] = 1; stk[sp] = y; it[sp++] = 0; }
-            } else {
-                post[npost++] = x;
-                sp--;
-            }
-        }
-        for (i32 k = 0; k < nb; k++) rnum[k] = -1;
-        for (i32 k = npost - 1; k >= 0; k--) { rnum[post[k]] = nr; rpo[nr++] = post[k]; }
-    }
-    for (i32 k = 0; k < nb; k++) idom[k] = -1;
-    idom[0] = 0;
-    for (b32 ch = 1; ch; ) {
-        ch = 0;
-        for (i32 r = 1; r < nr; r++) {
-            i32 k = rpo[r], nd = -1;
-            for (i32 q = 0; q < np[k]; q++) {
-                i32 p = pl[po[k] + q];
-                if (idom[p] < 0) continue;
-                if (nd < 0) { nd = p; continue; }
-                i32 x = p, y = nd;
-                while (x != y) {
-                    while (rnum[x] > rnum[y]) x = idom[x];
-                    while (rnum[y] > rnum[x]) y = idom[y];
-                }
-                nd = x;
-            }
-            if (nd >= 0 && idom[k] != nd) { idom[k] = nd; ch = 1; }
-        }
-    }
-    #define DOMS(A, B) av_bdom_(idom, A, B)
-    // natural loops: a header and what reaches its back edges without
-    // passing it; the smallest first
+    i32 *stub = NEW(m, f->nins + 1, i32), *jmpto = NEW(m, f->nins + 1, i32), *estub = NEW(m, nb + 1, i32);
+    struct { i32 d, s, next; } *cp = 0;   // copies; a stub's are on its own list
+    struct { i32 lbl, to, copies, next; } *sb = 0;
+    i32 ncp = 0, ccp = 0, nsb = 0, csb = 0;
+    // the loops, smallest first
     i32 *hl = NEW(m, nb + 1, i32), *hsz = NEW(m, nb + 1, i32), nh = 0;
     for (i32 t = 1; t < nb; t++) {
-        if (rnum[t] < 0) continue;
+        if (!g->blk[t].reach) continue;
         b32 h = 0;
-        for (i32 q = 0; q < np[t]; q++) h |= rnum[pl[po[t] + q]] >= 0 && DOMS(t, pl[po[t] + q]);
+        for (i32 q = 0; q < np[t]; q++) h |= g->blk[pl[po[t] + q]].first >= g->blk[t].first;
         if (h) hl[nh++] = t;
     }
     u8 **body = NEW(m, nh + 1, u8 *);
     for (i32 h = 0; h < nh; h++) {
         i32 t = hl[h], sp = 0;
         u8 *in2 = body[h] = NEW(m, nb + 1, u8);
-        in2[t] = 1;
-        for (i32 q = 0; q < np[t]; q++) {
-            i32 p = pl[po[t] + q];
-            if (rnum[p] >= 0 && DOMS(t, p) && !in2[p]) { in2[p] = 1; stk[sp++] = p; }
+        for (i32 k = 0; k < nb; k++) fwd[k] = 0;
+        fwd[t] = 1;
+        stk[sp++] = t;
+        while (sp) {   // forward from t, not past a latch
+            i32 x = stk[--sp];
+            b32 latch = x != t && g->blk[x].first >= g->blk[t].first;
+            for (i32 q = 0; q < np[t] && latch; q++) latch = pl[po[t] + q] != x ? latch : 2;
+            if (latch == 2) continue;
+            for (i32 j = 0; j < g->blk[x].nsucc; j++) {
+                i32 y = g->blk[x].succ[j];
+                if (y < nb && !fwd[y]) { fwd[y] = 1; stk[sp++] = y; }
+            }
         }
+        for (i32 q = 0; q < np[t]; q++) {   // back from the latches, not past t
+            i32 p = pl[po[t] + q];
+            if (g->blk[p].first >= g->blk[t].first && fwd[p] && !in2[p]) { in2[p] = 1; stk[sp++] = p; }
+        }
+        in2[t] = 1;
         while (sp) {
             i32 x = stk[--sp];
             for (i32 q = 0; q < np[x]; q++) {
                 i32 p = pl[po[x] + q];
-                if (rnum[p] >= 0 && !in2[p]) { in2[p] = 1; stk[sp++] = p; }
+                if (fwd[p] && !in2[p]) { in2[p] = 1; stk[sp++] = p; }
             }
         }
         for (i32 k = 0; k < nb; k++) hsz[h] += in2[k];
     }
-    #undef DOMS
     i32 *ord = NEW(m, nh + 1, i32);
     for (i32 h = 0; h < nh; h++) ord[h] = h;
     av_sort_(m, ord, nh, hsz);
     #define CPY(D, S, AT, LIST) do { PUSH(m, cp, ncp, ccp); cp[ncp - 1].d = (D); cp[ncp - 1].s = (S); \
-        cp[ncp - 1].next = LIST[AT]; LIST[AT] = ncp; } while (0)
+        cp[ncp - 1].next = (LIST)[AT]; (LIST)[AT] = ncp; } while (0)
     b32 any = 0;
     av_uslots u;
     for (i32 oi = 0; oi < nh; oi++) {
         i32 h = ord[oi], t = hl[h];
         for (i32 k = 0; k < nb; k++) inl[k] = body[h][k];
-        b32 ok = !inl[0], exitsok = 1;
+        b32 ok = !inl[0] && hsz[h] <= 16;   // a small loop: big ones are entered and left too often
         for (i32 k = 0; k < nb && ok; k++) {
             if (!inl[k]) continue;
             if (rblk[k]) ok = 0;
             for (i32 q = 0; q < np[k] && ok; q++) if (rblk[pl[po[k] + q]]) ok = 0;
             for (i32 j = 0; j < g->blk[k].nsucc && ok; j++) {
                 i32 e = g->blk[k].succ[j];
-                if (e >= nb || inl[e]) continue;
-                if (rblk[e]) ok = 0;
-                for (i32 q = 0; q < np[e]; q++) if (!inl[pl[po[e] + q]]) exitsok = 0;
-                if (f->ins[g->blk[e].first].op != O_LABEL) exitsok = 0;
+                if (e < nb && !inl[e] && (rblk[e] || f->ins[g->blk[e].first].op != O_LABEL)) ok = 0;
             }
             for (i32 i = g->blk[k].first; i <= g->blk[k].last && ok; i++) if (f->ins[i].op == O_ASM) ok = 0;
         }
         if (!ok) continue;
-        // the values it touches: spilled ones it uses (1, 2 when it sets them
-        // after a use, 3 when it sets them first), and any it touches (4)
-        i32 nsp = 0;
+        // what it touches: spilled values it uses (1; 2 if it sets them
+        // after) or sets first (3), anything else (4)
+        i32 nsp = 0, nlt = 0;
         for (i32 k = 0; k < nb; k++) {
             if (!inl[k]) continue;
             for (i32 i = g->blk[k].first; i <= g->blk[k].last; i++) {
@@ -11406,9 +11367,9 @@ static b32 av_splitloops_(av_cg *g)
                 av_uslots_(f, in, &u);
                 for (i32 q = 0; q < u.n + u.np; q++) {
                     i32 v = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
-                    if (v <= 0 || v >= nv0 || f->vals[v].kind != V_REG) continue;
-                    if (!mark[v]) mark[v] = g->spill[v] && v < g->nvsplit && f->vals[v].type != AV_F80
-                                            && !av_isagg_(f->vals[v].type) && !(f->vals[v].flags & VF_MEM) ? 1 : 4;
+                    if (v <= 0 || v >= nv0 || f->vals[v].kind != V_REG || mark[v]) continue;
+                    mark[v] = g->spill[v] && v < g->nvsplit && f->vals[v].type != AV_F80
+                              && !av_isagg_(f->vals[v].type) && !(f->vals[v].flags & VF_MEM) ? 1 : 4;
                 }
                 i32 d = av_def_(g, in);
                 if (d && d < nv0) {
@@ -11417,39 +11378,71 @@ static b32 av_splitloops_(av_cg *g)
                 }
             }
         }
-        for (i32 v = 1; v < nv0; v++) nsp += mark[v] == 1 || (mark[v] == 2 && exitsok);
-        b32 did = 0;
-        for (i32 v = 1; v < nv0 && nsp; v++) {
-            b32 take = mark[v] == 1 || (mark[v] == 2 && exitsok);
-            if (!take) continue;
-            i32 nvv = av_newval_(f, f->vals[v].type, V_REG);
-            ren[v] = nvv;
-            did = 1;
+        for (i32 v = 1; v < nv0; v++) {
+            if (mark[v] != 1 && mark[v] != 2) continue;
+            ren[v] = av_newval_(f, f->vals[v].type, V_REG);
+            nsp++;
         }
-        // live through, in a register: to memory around the loop
-        i32 nlt = 0;
-        if (nsp && exitsok) {
+        if (nsp) {   // live through it, in a register: to memory around it
             u64 *lin = g->blk[t].in;
             for (i32 d = 0; d < g->nrv && nlt < nsp + 2; d++) {
                 if (!(lin[d >> 6] >> (d & 63) & 1)) continue;
                 i32 v = g->rv[d];
-                if (v >= nv0 || mark[v] || g->reg[v] < 0 || g->reg[v] >= XMM0 || v >= g->nvsplit) continue;
-                if (!av_isint_(f->vals[v].type) || f->vals[v].type == AV_I128) continue;
+                if (v >= nv0 || mark[v] || g->reg[v] < 0 || g->reg[v] >= XMM0 || v >= g->nvsplit
+                        || !av_isint_(f->vals[v].type) || f->vals[v].type == AV_I128) continue;
                 i32 mv = av_newval_(f, f->vals[v].type, V_REG);
                 f->vals[mv].flags |= VF_MEM;
-                ren[v] = -mv;   // not renamed in the loop: saved in mv
+                ren[v] = -mv;
                 nlt++;
-                did = 1;
             }
         }
-        if (!did) { for (i32 v = 1; v < nv0; v++) mark[v] = 0; continue; }
-        // copies on the ways in and out
+        if (!nsp) { for (i32 v = 1; v < nv0; v++) mark[v] = 0; continue; }
+        // the ways out: straight into the exit block when nothing else
+        // reaches it, else through a stub block of the loop's own
+        for (i32 k = 0; k < nb; k++) estub[k] = -1;
+        for (i32 k = 0; k < nb; k++) {
+            if (!inl[k]) continue;
+            for (i32 j = 0; j < g->blk[k].nsucc; j++) {
+                i32 e = g->blk[k].succ[j];
+                if (e >= nb || inl[e] || estub[e] >= 0) continue;
+                b32 only = 1;
+                for (i32 q = 0; q < np[e]; q++) only &= inl[pl[po[e] + q]];
+                if (only) { estub[e] = 0; continue; }
+                PUSH(m, sb, nsb, csb);
+                sb[nsb - 1].lbl = av_newlbl_(f);
+                sb[nsb - 1].to = (i32)f->ins[g->blk[e].first].imm;
+                sb[nsb - 1].copies = 0;
+                sb[nsb - 1].next = stub[g->blk[e].first];
+                stub[g->blk[e].first] = nsb;
+                estub[e] = nsb;
+            }
+        }
+        for (i32 k = 0; k < nb; k++) {   // jumps out go to the stubs
+            if (!inl[k]) continue;
+            av_ins *ti = &f->ins[g->blk[k].last];
+            for (i32 j = 0; j < g->blk[k].nsucc; j++) {
+                i32 e = g->blk[k].succ[j];
+                if (e >= nb || inl[e] || estub[e] <= 0) continue;
+                i32 old = sb[estub[e] - 1].to, nl = sb[estub[e] - 1].lbl;
+                if (ti->op == O_JMP && ti->imm == old) ti->imm = nl;
+                else if (ti->op == O_BR) {
+                    if (ti->b == old) ti->b = nl;
+                    if (ti->imm == old) ti->imm = nl;
+                } else if (ti->op == O_SWITCH) {
+                    if (ti->b == old) ti->b = nl;
+                    i64 nc = f->pool[ti->imm];
+                    for (i64 c = 0; c < nc; c++) if (f->pool[ti->imm + 2 + 2*c] == old) f->pool[ti->imm + 2 + 2*c] = nl;
+                } else if (!av_isterm_(ti->op) || ti->op == O_LABEL) {
+                    jmpto[g->blk[k].last] = nl + 1;   // it fell into e
+                }
+            }
+        }
         for (i32 v = 1; v < nv0; v++) {
             if (!ren[v]) continue;
             i32 w = ren[v] > 0 ? ren[v] : -ren[v];
             for (i32 k = 0; k < nb; k++) {
                 if (!inl[k]) continue;
-                for (i32 q = 0; q < np[k]; q++) {   // in: the copy at the end of each block outside jumping in
+                for (i32 q = 0; q < np[k]; q++) {   // in: at the end of each block jumping in
                     i32 p = pl[po[k] + q];
                     if (inl[p]) continue;
                     i32 at = g->blk[p].last;
@@ -11464,14 +11457,14 @@ static b32 av_splitloops_(av_cg *g)
                     rblk[p] = 1;
                 }
                 if (ren[v] > 0 && mark[v] != 2) continue;   // nothing to bring back
-                for (i32 j = 0; j < g->blk[k].nsucc; j++) {   // out: back at each exit
+                for (i32 j = 0; j < g->blk[k].nsucc; j++) {   // out
                     i32 e = g->blk[k].succ[j];
                     if (e >= nb || inl[e]) continue;
-                    i32 at = g->blk[e].first;
-                    b32 dup = 0;
-                    for (i32 x = aft[at]; x && !dup; x = cp[x - 1].next) dup = cp[x - 1].d == v;
-                    if (!dup) CPY(v, w, at, aft);
                     rblk[e] = 1;
+                    i32 *list = estub[e] > 0 ? &sb[estub[e] - 1].copies : &aft[g->blk[e].first];
+                    b32 dup = 0;
+                    for (i32 x = *list; x && !dup; x = cp[x - 1].next) dup = cp[x - 1].d == v;
+                    if (!dup) CPY(v, w, 0, list);
                 }
             }
         }
@@ -11491,23 +11484,23 @@ static b32 av_splitloops_(av_cg *g)
     }
     #undef CPY
     if (!any) return 0;
-    av_ins *ni = NEW(m, f->nins + ncp + 1, av_ins);
+    av_ins *ni = NEW(m, f->nins + ncp + 4*nsb + 4, av_ins);
     i32 n = 0;
+    #define EMIT(OP, D, A, IMM) do { av_ins *c_ = &ni[n++]; av_zero_(c_, (iz)sizeof(*c_)); c_->op = (OP); c_->dst = (D); \
+        c_->a = (A); c_->imm = (IMM); c_->type = (D) ? f->vals[D].type : 0; c_->line = f->ins[i].line; c_->file = f->ins[i].file; } while (0)
     for (i32 i = 0; i < f->nins; i++) {
-        for (i32 pass = 0; pass < 2; pass++) {
-            if (pass) ni[n++] = f->ins[i];
-            for (i32 x = pass ? aft[i] : bef[i]; x; x = cp[x - 1].next) {
-                av_ins *c = &ni[n++];
-                av_zero_(c, (iz)sizeof(*c));
-                c->op = O_COPY;
-                c->dst = cp[x - 1].d;
-                c->a = cp[x - 1].s;
-                c->type = f->vals[c->dst].type;
-                c->line = f->ins[i].line;
-                c->file = f->ins[i].file;
-            }
+        for (i32 x = stub[i]; x; x = sb[x - 1].next) {   // stubs ahead of the exit block they lead to
+            if (n && !av_isterm_(ni[n - 1].op)) EMIT(O_JMP, 0, 0, sb[x - 1].to);
+            EMIT(O_LABEL, 0, 0, sb[x - 1].lbl);
+            for (i32 c = sb[x - 1].copies; c; c = cp[c - 1].next) EMIT(O_COPY, cp[c - 1].d, cp[c - 1].s, 0);
+            EMIT(O_JMP, 0, 0, sb[x - 1].to);
         }
+        for (i32 x = bef[i]; x; x = cp[x - 1].next) EMIT(O_COPY, cp[x - 1].d, cp[x - 1].s, 0);
+        ni[n++] = f->ins[i];
+        for (i32 x = aft[i]; x; x = cp[x - 1].next) EMIT(O_COPY, cp[x - 1].d, cp[x - 1].s, 0);
+        if (jmpto[i]) EMIT(O_JMP, 0, 0, jmpto[i] - 1);
     }
+    #undef EMIT
     f->ins = ni;
     f->nins = n;
     f->cins = n;
@@ -11543,7 +11536,7 @@ static void av_genfn_(av_out *out, av_fn *f)
     av_paramabi_(g);
     av_regalloc_(g);
     g->nvsplit = f->nvals;
-    for (i32 round = 0; round < 3 && f->optimized && !(av_optbits_ & 131072) && av_splitloops_(g); round++) {
+    for (i32 round = 0; round < 2 && f->optimized && !(av_optbits_ & 131072) && av_splitloops_(g); round++) {
         g->ncalls = g->nasmpos = 0;
         g->asmpos = 0;
         g->usedcs = 0;
