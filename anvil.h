@@ -5481,6 +5481,135 @@ static void av_genatomic_(av_cg *g, av_ins *in)
     }
 }
 
+// Division by a constant as a multiplication (Hacker's Delight 10): the
+// magic number and shift for signed 64-bit division by d (|d| >= 2)...
+static void av_magics_(i64 d, i64 *mag, i32 *sh)
+{
+    const u64 two63 = (u64)1 << 63;
+    u64 ad = d < 0 ? 0 - (u64)d : (u64)d, t = two63 + ((u64)d >> 63);
+    u64 anc = t - 1 - t % ad, q1 = two63 / anc, r1 = two63 - q1 * anc;
+    u64 q2 = two63 / ad, r2 = two63 - q2 * ad, delta;
+    i32 p = 63;
+    do {
+        p++;
+        q1 *= 2; r1 *= 2;
+        if (r1 >= anc) { q1++; r1 -= anc; }
+        q2 *= 2; r2 *= 2;
+        if (r2 >= ad) { q2++; r2 -= ad; }
+        delta = ad - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    *mag = (i64)(q2 + 1);
+    if (d < 0) *mag = (i64)(0 - (q2 + 1));
+    *sh = p - 64;
+}
+
+// ...and for unsigned (with add when the magic needs 65 bits)
+static void av_magicu_(u64 d, u64 *mag, i32 *sh, b32 *add)
+{
+    const u64 two63 = (u64)1 << 63;
+    u64 nc = ~(u64)0 - (0 - d) % d, q1 = two63 / nc, r1 = two63 - q1 * nc;
+    u64 q2 = (two63 - 1) / d, r2 = (two63 - 1) - q2 * d, delta;
+    i32 p = 63;
+    *add = 0;
+    do {
+        p++;
+        if (r1 >= nc - r1) { q1 = 2*q1 + 1; r1 = 2*r1 - nc; }
+        else { q1 = 2*q1; r1 = 2*r1; }
+        if (r2 + 1 >= d - r2) {
+            if (q2 >= two63 - 1) *add = 1;
+            q2 = 2*q2 + 1; r2 = 2*r2 + 1 - d;
+        } else {
+            if (q2 >= two63) *add = 1;
+            q2 = 2*q2; r2 = 2*r2 + 1;
+        }
+        delta = d - 1 - r2;
+    } while (p < 128 && (q1 < delta || (q1 == delta && r1 == 0)));
+    *mag = q2 + 1;
+    *sh = p - 64;
+}
+
+// x / d and x % d for a constant d, in rax, rcx, rdx only: the quotient by
+// multiplying (32-bit operands extended to 64 bits first). False when d
+// is one the division instruction is left for.
+static b32 av_gendivk_(av_cg *g, av_ins *in)
+{
+    av_asm *a = &g->a;
+    av_type t = in->type;
+    i64 d = g->f->vals[in->b].imm;
+    b32 sign = in->sub == B_DIV || in->sub == B_REM, rem = in->sub == B_REM || in->sub == B_UREM;
+    b32 w64 = av_is64_(t);
+    if (av_isflt_(t) || t == AV_I128 || d == 0 || d == 1 || d == -1 || (sign && d == INT64_MIN)) return 0;
+    if (!w64 && sign && (d > 0x7fffffff || d < -0x7fffffff)) return 0;
+    u64 ud = sign ? (u64)(d < 0 ? -d : d) : w64 ? (u64)d : (u64)(u32)d;
+    if (!w64 && !sign && ud < 2) return 0;
+    av_ldi_(g, RCX, in->a);   // the dividend, as 64 bits
+    if (!w64) {
+        if (sign) av_movsxd_(a, RCX, av_R_(RCX));
+        else av_mov_rr_(a, 4, RCX, RCX);
+    }
+    i32 k = 0;
+    while (k < 64 && ((u64)1 << k) < ud) k++;
+    b32 pow2 = ((u64)1 << k) == ud;
+    if (pow2 && !sign) {   // a shift or a mask
+        av_mov_rr_(a, 8, RDX, RCX);
+        if (!rem) av_shi_(a, 5, 8, av_R_(RDX), k);
+        else if (k < 32) av_alui_(a, 4, 8, av_R_(RDX), (i64)(ud - 1));
+        else { av_movi_(a, 8, RAX, (i64)(ud - 1)); av_alu_(a, 4, 8, RDX, av_R_(RAX)); }
+    } else if (pow2) {   // round toward zero: add 2^k - 1 to a negative dividend
+        av_mov_rr_(a, 8, RDX, RCX);
+        av_shi_(a, 7, 8, av_R_(RDX), 63);
+        av_shi_(a, 5, 8, av_R_(RDX), 64 - k);
+        av_alu_(a, 0, 8, RDX, av_R_(RCX));
+        av_shi_(a, 7, 8, av_R_(RDX), k);
+        if (d < 0 && !rem) av_f7_(a, 3, 8, av_R_(RDX));   // neg
+    } else if (sign) {
+        i64 mg;
+        i32 sh;
+        av_magics_(d, &mg, &sh);
+        av_movi_(a, 8, RAX, mg);
+        av_f7_(a, 5, 8, av_R_(RCX));   // imul rcx: rdx:rax = rax * rcx
+        if (d > 0 && mg < 0) av_alu_(a, 0, 8, RDX, av_R_(RCX));
+        if (d < 0 && mg > 0) av_alu_(a, 5, 8, RDX, av_R_(RCX));
+        if (sh) av_shi_(a, 7, 8, av_R_(RDX), sh);
+        av_mov_rr_(a, 8, RAX, RDX);
+        av_shi_(a, 5, 8, av_R_(RAX), 63);
+        av_alu_(a, 0, 8, RDX, av_R_(RAX));
+    } else {
+        u64 mg;
+        i32 sh;
+        b32 add;
+        av_magicu_(ud, &mg, &sh, &add);
+        av_movi_(a, 8, RAX, (i64)mg);
+        av_f7_(a, 4, 8, av_R_(RCX));   // mul rcx: rdx:rax = rax * rcx
+        if (!add) {
+            if (sh) av_shi_(a, 5, 8, av_R_(RDX), sh);
+        } else {
+            av_mov_rr_(a, 8, RAX, RCX);
+            av_alu_(a, 5, 8, RAX, av_R_(RDX));
+            av_shi_(a, 5, 8, av_R_(RAX), 1);
+            av_alu_(a, 0, 8, RAX, av_R_(RDX));
+            if (sh > 1) av_shi_(a, 5, 8, av_R_(RAX), sh - 1);
+            av_mov_rr_(a, 8, RDX, RAX);
+        }
+    }
+    if (rem && !(pow2 && !sign)) {   // x - q * d (by |d| for a power of two: q was taken for |d|)
+        i64 m = sign && !pow2 ? d : (i64)ud;
+        if (av_fits32_(m)) {
+            av_enc_(a, 0, 1, 0, 0x69, RDX, av_R_(RDX), 4);   // imul rdx, rdx, imm32
+            av_e4_(a, m);
+        } else {
+            av_movi_(a, 8, RAX, m);
+            av_imul_(a, 8, RDX, av_R_(RAX));
+        }
+        av_alu_(a, 5, 8, RCX, av_R_(RDX));
+        av_mov_rr_(a, 8, RDX, RCX);
+    }
+    if (!w64) av_mov_rr_(a, 4, RDX, RDX);   // 32-bit values keep their upper half clear
+    av_canonr_(g, RDX, t);
+    av_sti_(g, in->dst, RDX);
+    return 1;
+}
+
 static void av_genbin_(av_cg *g, av_ins *in)
 {
     av_asm *a = &g->a;
@@ -5570,6 +5699,7 @@ static void av_genbin_(av_cg *g, av_ins *in)
         av_sti_(g, in->dst, r);
     } break;
     case B_DIV: case B_UDIV: case B_REM: case B_UREM: {
+        if (g->f->vals[in->b].kind == V_INT && !(av_optbits_ & 65536) && av_gendivk_(g, in)) break;
         b32 sign = in->sub == B_DIV || in->sub == B_REM;
         av_ldi_(g, RAX, in->a);
         av_src s = av_isrc_(g, in->b, RCX, 0);
@@ -7907,7 +8037,8 @@ static void av_inline_(av_module *m, av_fn *f)
 // bisecting: 1 copies, 2 trivial phis, 4 inlining, 8 code motion, 16
 // value numbering, 32 algebra, 64 if-conversion, 128 known bits, 256
 // address folding, 512 promotion of stack slots, 1024 loop rotation and
-// jump chains, 2048 jump threading, 4096 promotion of memory in loops.
+// jump chains, 2048 jump threading, 4096 promotion of memory in loops,
+// 65536 division by constants as multiplication (code generator).
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 

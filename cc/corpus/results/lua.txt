@@ -33,5 +33,5 @@ rtime_clang1=480
 rtime_clang2=537
 ins_gcc2=1652
 cyc_gcc2=1685
-ins_avcc2=2282
-cyc_avcc2=1948
+ins_avcc2=2255
+cyc_avcc2=1242

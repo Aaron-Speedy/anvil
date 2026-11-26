@@ -1472,6 +1472,19 @@ static av_val binary(cp_node *e)
         int pa = isptrlike(a->ty), pb = isptrlike(b->ty);
         if (pa && pb) {
             av_val d = av_sub(F, av_cast(F, AV_I64, rval(a)), av_cast(F, AV_I64, rval(b)));
+            cp_type *et = ST(ptarget(a->ty));
+            int64_t sz = et && !isvla(et) ? et->size : 0;
+            if (sz > 0) {   // an exact division: a shift, then the odd part's inverse mod 2^64
+                int k = 0;
+                while (!(sz & 1)) { sz >>= 1; k++; }
+                if (k) d = av_shr(F, d, I64(k));
+                if (sz != 1) {
+                    uint64_t inv = (uint64_t)sz;   // Newton: each step doubles the correct bits
+                    for (int i = 0; i < 5; i++) inv *= 2 - (uint64_t)sz * inv;
+                    d = av_mul(F, d, I64((int64_t)inv));
+                }
+                return d;
+            }
             return av_div(F, d, sizeval(ptarget(a->ty), e));
         }
         if (pa) { av_val p = rval(a); return ptradd(p, a->ty, rval(b), b->ty, op == CP_MINUS, e); }
