@@ -10365,7 +10365,7 @@ static void av_tkstep_(av_fn *f, av_ins *in, av_tk *k, i32 *nk)
         if (two) t.b = av_tkof_(f, k, *nk, in->b);
         i64 r;
         if (t.a && (!two || t.b) && f->vals[d].type != AV_F80 && av_isint_(f->vals[d].type)) {
-            if (in->op == O_COPY) c = t.a;
+            if (in->op == O_COPY) c = f->vals[t.a].type == f->vals[d].type ? t.a : 0;   // a copy may change width
             else if (av_fold_(f, &t, &r)) c = av_intval_(f, f->vals[d].type, r);
         }
     }
@@ -10401,8 +10401,9 @@ static i32 av_thread_(av_thr *T, i32 l, av_tk *k0, i32 nk0, i32 depth, b32 emit)
     for (i32 i = 0; i < nk; i++) k[i] = k0[i];
     for (i32 hops = 0;; hops++) {
         i32 at = f->lbl[l] + 1, e = at;
-        while (e < f->nins && f->ins[e].op != O_LABEL && !av_isterm_(f->ins[e].op)) e++;
-        if (hops > 8 || T->budget < e - at || e - at > 16 || e >= f->nins) break;
+        b32 hasasm = 0;   // an asm's operands are shared by its copies: never copied
+        while (e < f->nins && f->ins[e].op != O_LABEL && !av_isterm_(f->ins[e].op)) hasasm |= f->ins[e++].op == O_ASM;
+        if (hops > 8 || T->budget < e - at || e - at > 16 || e >= f->nins || hasasm) break;
         av_tk kk[8];
         i32 nkk = nk;
         for (i32 i = 0; i < nk; i++) kk[i] = k[i];
@@ -10543,7 +10544,8 @@ static void av_othread_(av_module *m, av_fn *f)
         } else if (in->op == O_BR && i && f->ins[i - 1].op == O_CMP && f->ins[i - 1].dst == in->a
                    && (f->ins[i - 1].sub == AV_EQ || f->ins[i - 1].sub == AV_NE)
                    && f->vals[f->ins[i - 1].a].kind == V_REG && f->vals[f->ins[i - 1].b].kind == V_INT
-                   && av_isint_(f->vals[f->ins[i - 1].a].type)) {
+                   && av_isint_(f->vals[f->ins[i - 1].a].type)
+                   && f->vals[f->ins[i - 1].a].type == f->vals[f->ins[i - 1].b].type) {
             i32 l = f->ins[i - 1].sub == AV_EQ ? in->b : (i32)in->imm;
             if (nref[l] == 1 && in->b != in->imm) { fv[l] = f->ins[i - 1].a; fc[l] = f->ins[i - 1].b; }
         }
