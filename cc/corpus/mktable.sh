@@ -7,6 +7,23 @@ g() { sed -n "s/^$1=//p" $f; }
 ms() { [ -n "$1" ] && echo "$1" || echo -; }
 ratio() { [ -n "$1" ] && [ -n "$2" ] && [ "$2" -gt 0 ] && awk "BEGIN{printf \"%.2f\", $1/$2}" || echo -; }
 
+echo "### Speed against gcc -O2 (CPU counters)"
+echo
+echo "Millions of instructions and of cycles (fewest of three runs) of each"
+echo "benchmark, from bench.sh. The mark compares avcc -O2's cycles with gcc"
+echo "-O2's: at target when no more, below target otherwise."
+echo
+echo "| project | avcc O2 ins | gcc O1 ins | gcc O2 ins | clang O2 ins | ins vs gcc O2 | avcc O2 cyc | gcc O2 cyc | cyc vs gcc O2 | |"
+echo "|---|---|---|---|---|---|---|---|---|---|"
+for f in $HERE/results/*.txt; do
+    p=$(basename $f .txt)
+    ai=$(g ins_avcc2); [ -n "$ai" ] || continue
+    ac=$(g cyc_avcc2); gc=$(g cyc_gcc2)
+    mark=-
+    [ -n "$ac" ] && [ -n "$gc" ] && { [ "$ac" -le "$gc" ] && mark="at target" || mark="below target"; }
+    echo "| $p | $ai | $(ms "$(g ins_gcc1)") | $(ms "$(g ins_gcc2)") | $(ms "$(g ins_clang2)") | $(ratio "$ai" "$(g ins_gcc2)") | $(ms "$ac") | $(ms "$gc") | $(ratio "$ac" "$gc") | $mark |"
+done
+echo
 echo "### Correctness"
 echo
 echo "Own tests are the project's test suite built by avcc (passed/total);"

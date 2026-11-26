@@ -87,16 +87,35 @@ I/O, and the JIT (mmap, dlsym).
   names fields and types pointers), and `.eh_frame` for unwinding.
 
 Optimization levels (`av_optlevel`): 0 compiles fastest and gives about
-`gcc -O0` code. 1 works on SSA form: sparse conditional constant
-propagation, copy propagation, known bits (casts and masks that change
-nothing), if-conversion to conditional moves, value numbering, range
-checks as one compare, loop-invariant code motion, address arithmetic
-folded into loads and stores, dead code removal; then block cleanup,
-jump tables for dense switches, frameless leaf functions, and linear scan
-register allocation over live ranges with holes, spilling the values
-least used in loops. Functions are optimized callees first, inlining tiny
-ones and `AV_INLINE` ones; 2 inlines more. See `cc/CORPUS.md` for speed
-against gcc and clang at each level.
+`gcc -O0` code. 1 works on SSA form:
+- stack slots whose address escapes nowhere become variables, unions and
+  type punning included;
+- sparse conditional constant propagation, copy propagation, known bits,
+  and if-conversion to conditional moves;
+- value numbering that also merges loads and forwards stores; alias
+  classes (`av_loadc`, `av_storec`) let a store of one class leave loads
+  of another alone;
+- range checks as one compare;
+- loop-invariant code motion, loads included where the loop cannot write
+  them, and memory a loop keeps updating held in a register through the
+  loop;
+- address arithmetic folded into loads and stores, and dead code removal.
+
+The code generator then:
+- threads jumps through blocks whose branch or switch the values already
+  decide, and rotates loops;
+- lays out jump tables;
+- folds loads into the arithmetic and compares that use them, and uses
+  `lea` for three-address adds;
+- divides by constants with multiplications;
+- allocates registers by linear scan over exact live ranges with holes,
+  with values in caller-saved registers saved around the calls they cross
+  when that is cheaper than memory.
+
+Functions are optimized callees first, inlining small and `AV_INLINE`
+ones. Level 2 inlines more (static functions called once at any size)
+and leaves out the frame pointer where nothing needs it. See
+`cc/CORPUS.md` for speed against gcc and clang at each level.
 
 ## Tests
 
@@ -137,6 +156,8 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
 
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
+    cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
+    cc/corpus/pmu record OUT CMD...        samples for cc/corpus/prof.py profiles
     cc/tests/fnbisect.sh ./avcc prog.c     which function is miscompiled
     cc/tests/creduce.py ./avcc prog.c out.c   shrink a miscompiled program
 
