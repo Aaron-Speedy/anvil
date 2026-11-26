@@ -4131,9 +4131,9 @@ typedef struct {
 
 // R11 is also the code generator's scratch, but only in calls, atomics
 // and the parameter moves at entry: values living there do not get it
-#define AV_NINTREGS 11
-static const u8 av_intregs_[AV_NINTREGS] = {RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15};
-#define AV_NCALLER 6
+#define AV_NINTREGS 12
+static const u8 av_intregs_[AV_NINTREGS] = {RSI, RDI, R8, R9, R10, R11, RDX, RBX, R12, R13, R14, R15};
+#define AV_NCALLER 7
 #define AV_NFLTREGS 14
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
@@ -4410,6 +4410,31 @@ static b32 av_rmeet_(i32 *cur, i32 *ro, i32 *rs, i32 *re, i32 e, i32 d)
 // operand's last use and a result share an instruction). Values that do
 // not fit stay in memory whole; the one spilled is the lightest by uses,
 // weighted by loop depth.
+// Whether the code for an instruction may use RDX: calls and returns
+// (arguments, results), atomics, va_list work, inline asm, block copies,
+// division, x87 values, symbols too far for a 32-bit displacement.
+static b32 av_usesrdx_(av_cg *g, av_ins *in)
+{
+    av_fn *f = g->f;
+    switch (in->op) {
+    case O_CALL: case O_RET: case O_ATOMIC: case O_VAARG: case O_VASTART: case O_ASM: case O_COPYMEM:
+        return 1;
+    case O_BIN:
+        if (in->sub == B_DIV || in->sub == B_UDIV || in->sub == B_REM || in->sub == B_UREM || in->sub == B_UMULH) return 1;
+        break;
+    case O_LOAD: case O_STORE:
+        if (av_isagg_(in->type)) return 1;
+        break;
+    }
+    if (in->type == AV_F80 || (in->dst && f->vals[in->dst].type == AV_F80)) return 1;
+    i32 nu = av_uses_(g, in);
+    for (i32 q = 0; q < nu; q++) {
+        av_value *x = &f->vals[g->tmp[q]];
+        if (x->type == AV_F80 || (x->kind == V_SYM && !av_fits32_(x->imm))) return 1;
+    }
+    return 0;
+}
+
 static void av_regalloc_(av_cg *g)
 {
     av_fn *f = g->f;
@@ -4449,6 +4474,7 @@ static void av_regalloc_(av_cg *g)
     i32 *head = NEW(m, n, i32), *tail = NEW(m, n, i32), *open = NEW(m, n, i32), *opened = NEW(m, n, i32);
     i64 *wt = NEW(m, n, i64);
     i32 *r11use = NEW(m, f->nins + 1, i32), nr11 = 0;   // where R11 is scratch
+    i32 *rdxuse = NEW(m, f->nins + 1, i32), nrdx = 0;   // where RDX is
     struct { i32 d, s, e; } *br = 0;   // one block's ranges, latest first
     i32 nbr = 0, cbr = 0;
     for (i32 d = 0; d < n; d++) head[d] = tail[d] = open[d] = -1;
@@ -4460,6 +4486,7 @@ static void av_regalloc_(av_cg *g)
             i32 pos = 2*i + 2;
             if (in->op == O_CALL) g->calls[g->ncalls++] = pos;
             if (in->op == O_CALL || in->op == O_ATOMIC) r11use[nr11++] = pos;
+            if (av_usesrdx_(g, in)) rdxuse[nrdx++] = pos;
             if (in->op == O_ASM) {
                 if (!g->asmpos) g->asmpos = NEW(m, f->nins, i32);
                 g->asmpos[g->nasmpos++] = pos;
@@ -4662,6 +4689,17 @@ static void av_regalloc_(av_cg *g)
                 bad = lo < nr11 && r11use[lo] <= re[x];
             }
             if (bad) ok[R11] = 0;
+            bad = p <= 1;   // RDX: not at entry, nor where an instruction needs it
+            for (i32 x = ro[d]; x < ro[d + 1] && !bad; x++) {
+                i32 lo = 0, hi = nrdx;
+                while (lo < hi) {
+                    i32 mid = (lo + hi) / 2;
+                    if (rdxuse[mid] < rs[x]) lo = mid + 1;
+                    else hi = mid;
+                }
+                bad = lo < nrdx && rdxuse[lo] <= re[x];
+            }
+            if (bad) ok[RDX] = 0;
         }
         for (i32 j = 0; j < na; j++) busy[g->reg[g->rv[act[j]]]] = 1;
         for (i32 j = 0; j < ni; j++) {
@@ -5252,12 +5290,12 @@ static b32 av_gencmp_(av_cg *g, av_ins *in)
     if (fl) {   // one side is a load folded in: compare with its memory
         av_ins *ld = &g->f->ins[fl - 1];
         b32 left = ld->dst == in->a;
+        av_rm mx = av_maddr_(g, ld);   // first: it may use rax
         av_src s = av_isrc_(g, left ? in->b : in->a, RAX, left);
         if (!s.isimm && !s.x.isreg) {
             av_ldi_(g, RAX, left ? in->b : in->a);
             s.x = av_R_(RAX);
         }
-        av_rm mx = av_maddr_(g, ld);
         if (!left) av_alu_(a, 7, sz, s.x.reg, mx);        // cmp reg, mem
         else if (s.isimm) av_alui_(a, 7, sz, mx, s.imm);   // cmp mem, imm
         else av_xop_(a, sz, 0x38, 0x39, s.x.reg, mx, 0);   // cmp mem, reg
@@ -5785,11 +5823,14 @@ static void av_genun_(av_cg *g, av_ins *in)
 static void av_genselect_(av_cg *g, av_ins *in)
 {
     av_asm *a = &g->a;
-    av_src sa = av_isrc_(g, in->a, RCX, 0), sc = av_isrc_(g, in->idx, RDX, 0);
+    // b into the result, then test the condition, then cmov a (moves keep flags)
     i32 r = av_dreg_(g, in->dst, in->a, RAX);
-    if (sc.x.isreg && sc.x.reg == r) r = RAX;
+    av_value *cv = &g->f->vals[in->idx];
+    if (cv->kind == V_REG && g->reg[in->idx] == r) r = RAX;
     av_ldi_(g, r, in->b);
+    av_src sc = av_isrc_(g, in->idx, RCX, 0);
     av_alui_(a, 7, av_is64_(g->f->vals[in->idx].type) ? 8 : 4, sc.x, 0);
+    av_src sa = av_isrc_(g, in->a, RCX, 0);
     av_enc_(a, 0, 1, 0, 0x0f45, r, sa.x, 0);   // cmovne
     av_sti_(g, in->dst, r);
 }
@@ -5916,16 +5957,26 @@ static void av_gencast_(av_cg *g, av_ins *in)
 
 // The address of a scalar load or store: a + idx << scale + imm, with
 // rdx and rcx for whatever is not in a register.
+// The memory operand of a load or store: needs at most RCX (and RAX for a
+// moment), so callers work it out before they put anything in RAX.
 static av_rm av_maddr_(av_cg *g, av_ins *in)
 {
-    if (!in->idx) return av_addr_(g, in->a, RDX, in->imm);
+    if (!in->idx) return av_addr_(g, in->a, RCX, in->imm);
     av_fn *f = g->f;
     i32 b = f->vals[in->a].kind == V_REG && g->reg[in->a] >= 0 ? g->reg[in->a] : -1;
-    if (b < 0) {
-        av_ldi_(g, RDX, in->a);
-        b = RDX;
-    }
     i32 x = f->vals[in->idx].kind == V_REG && g->reg[in->idx] >= 0 ? g->reg[in->idx] : -1;
+    if (b < 0) {
+        av_ldi_(g, RCX, in->a);
+        b = RCX;
+    }
+    if (x < 0 && b == RCX) {   // both in rcx: the sum there
+        av_ldi_(g, RAX, in->idx);
+        av_rm s = av_M_(RCX, 0);
+        s.index = RAX;
+        s.scale = (u8)(1 << in->scale);
+        av_lea_(&g->a, RCX, s);
+        return av_M_(RCX, (i32)in->imm);
+    }
     if (x < 0) {
         av_ldi_(g, RCX, in->idx);
         x = RCX;
