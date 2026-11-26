@@ -2021,7 +2021,7 @@ static av_val smallmem(cp_node *c, cp_node *a0, cp_node *a1, cp_node *a2)
     int sz[9];
     for (int i = 0; i < m; i++) sz[i] = w;
     if (k == 's') {
-        av_val b = av_ucast(F, AV_I64, av_cast(F, AV_I8, toi64(x, a1->ty)));
+        av_val b = av_ucast(F, AV_I64, av_cast(F, AV_U8, toi64(x, a1->ty)));   // the byte, zero-extended
         av_val w8 = av_mul(F, b, I64(0x0101010101010101));
         for (int i = 0; i < m; i++) v[i] = sz[i] == 8 ? w8 : av_cast(F, ty[sz[i]], w8);
     } else {
