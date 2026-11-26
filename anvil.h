@@ -738,7 +738,7 @@ typedef struct {
 } av_value;
 
 enum { V_NONE, V_REG, V_INT, V_FLT, V_SYM, V_SLOT };
-enum { VF_PARAM = 1, VF_NAMED = 2, VF_CHAIN = 4 };
+enum { VF_PARAM = 1, VF_NAMED = 2, VF_CHAIN = 4, VF_MEM = 8 };   // VF_MEM: kept in memory (a split's spill)
 
 typedef struct {
     u8      op;
@@ -4123,6 +4123,8 @@ typedef struct {
     i32       *foldld;   // instruction -> 1 + the load folded into it as a memory operand
     u8        *folded;   // loads folded into the next instruction
     b32        fpo;      // no frame pointer: rbp is a register, the frame rsp-based
+    i32        nvsplit;  // values from here on are splits' copies
+    u8        *splitblk; // blocks a split has renamed or put copies in
     u8        *xsave;    // value in a caller-saved register across calls: saved around them
     i32       *xslot;    // its save slot
     i32       *xcs, *xcv;   // calls: xcv[xcs[k] .. xcs[k+1]) are the values saved around call k
@@ -4580,7 +4582,8 @@ static void av_regalloc_(av_cg *g)
                 atasm = rs[x] <= g->asmpos[k] && g->asmpos[k] <= re[x];
             }
         }
-        if ((g->out->debug && !g->m->opt && (f->vals[v].flags & VF_NAMED)) || f->vals[v].type == AV_F80 || atasm) {
+        if ((g->out->debug && !g->m->opt && (f->vals[v].flags & VF_NAMED)) || f->vals[v].type == AV_F80 || atasm
+                || (f->vals[v].flags & VF_MEM)) {
             g->spill[v] = 1;   // forced into memory; offset set later
             continue;
         }
@@ -8089,7 +8092,8 @@ static void av_inline_(av_module *m, av_fn *f)
 // value numbering, 32 algebra, 64 if-conversion, 128 known bits, 256
 // address folding, 512 promotion of stack slots, 1024 loop rotation and
 // jump chains, 2048 jump threading, 4096 promotion of memory in loops,
-// 65536 division by constants as multiplication (code generator).
+// 65536 division by constants as multiplication, 131072 live-range
+// splitting at loops (code generator).
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
@@ -11256,6 +11260,261 @@ static void av_foldloads_(av_cg *g)
     }
 }
 
+// whether block a dominates block b, given immediate dominators
+static b32 av_bdom_(i32 *idom, i32 a, i32 b)
+{
+    for (i32 steps = 0; steps < 1 << 20; steps++) {
+        if (b == a) return 1;
+        if (b <= 0 || idom[b] == b || idom[b] < 0) return a == 0;
+        b = idom[b];
+    }
+    return 0;
+}
+
+// Live-range splitting at loops, from what allocation did: in a loop
+// where a value it uses was left in memory, that value gets a copy of its
+// own for the loop (loaded on the way in, stored back on the way out if
+// the loop sets it), and values the loop only carries past (live through
+// it, unused in it) go to memory around it, freeing their registers
+// there. Allocation then runs again. False when nothing changed.
+static b32 av_splitloops_(av_cg *g)
+{
+    av_fn *f = g->f;
+    av_module *m = g->m;
+    i32 nb = g->nblk, nv0 = f->nvals;
+    i32 *np = NEW(m, nb + 1, i32), *po = NEW(m, nb + 2, i32), *stk = NEW(m, nb + 1, i32);
+    for (i32 k = 0; k < nb; k++) {
+        if (!g->blk[k].reach) continue;
+        for (i32 j = 0; j < g->blk[k].nsucc; j++) if (g->blk[k].succ[j] < nb) np[g->blk[k].succ[j]]++;
+    }
+    for (i32 k = 0; k < nb; k++) po[k + 1] = po[k] + np[k];
+    i32 *pl = NEW(m, po[nb] + 1, i32);
+    for (i32 k = 0; k < nb; k++) np[k] = 0;
+    for (i32 k = 0; k < nb; k++) {
+        if (!g->blk[k].reach) continue;
+        for (i32 j = 0; j < g->blk[k].nsucc; j++) {
+            i32 t = g->blk[k].succ[j];
+            if (t < nb) pl[po[t] + np[t]++] = k;
+        }
+    }
+    if (!g->splitblk) g->splitblk = NEW(m, nb + 1, u8);
+    u8 *rblk = g->splitblk, *inl = NEW(m, nb + 1, u8), *mark = NEW(m, nv0, u8);
+    i32 *ren = NEW(m, nv0, i32), *bef = NEW(m, f->nins + 1, i32), *aft = NEW(m, f->nins + 1, i32);
+    struct { i32 d, s, next; } *cp = 0;
+    i32 ncp = 0, ccp = 0;
+    // dominators (Cooper, Harvey, Kennedy) over reverse postorder
+    i32 *rpo = NEW(m, nb + 1, i32), *rnum = NEW(m, nb + 1, i32), *idom = NEW(m, nb + 1, i32), *it = NEW(m, nb + 1, i32);
+    i32 nr = 0;
+    {
+        u8 *vis = NEW(m, nb + 1, u8);
+        i32 sp = 0, *post = NEW(m, nb + 1, i32), npost = 0;
+        stk[sp] = 0; it[sp++] = 0; vis[0] = 1;
+        while (sp) {
+            i32 x = stk[sp - 1];
+            if (it[sp - 1] < g->blk[x].nsucc) {
+                i32 y = g->blk[x].succ[it[sp - 1]++];
+                if (y < nb && !vis[y]) { vis[y] = 1; stk[sp] = y; it[sp++] = 0; }
+            } else {
+                post[npost++] = x;
+                sp--;
+            }
+        }
+        for (i32 k = 0; k < nb; k++) rnum[k] = -1;
+        for (i32 k = npost - 1; k >= 0; k--) { rnum[post[k]] = nr; rpo[nr++] = post[k]; }
+    }
+    for (i32 k = 0; k < nb; k++) idom[k] = -1;
+    idom[0] = 0;
+    for (b32 ch = 1; ch; ) {
+        ch = 0;
+        for (i32 r = 1; r < nr; r++) {
+            i32 k = rpo[r], nd = -1;
+            for (i32 q = 0; q < np[k]; q++) {
+                i32 p = pl[po[k] + q];
+                if (idom[p] < 0) continue;
+                if (nd < 0) { nd = p; continue; }
+                i32 x = p, y = nd;
+                while (x != y) {
+                    while (rnum[x] > rnum[y]) x = idom[x];
+                    while (rnum[y] > rnum[x]) y = idom[y];
+                }
+                nd = x;
+            }
+            if (nd >= 0 && idom[k] != nd) { idom[k] = nd; ch = 1; }
+        }
+    }
+    #define DOMS(A, B) av_bdom_(idom, A, B)
+    // natural loops: a header and what reaches its back edges without
+    // passing it; the smallest first
+    i32 *hl = NEW(m, nb + 1, i32), *hsz = NEW(m, nb + 1, i32), nh = 0;
+    for (i32 t = 1; t < nb; t++) {
+        if (rnum[t] < 0) continue;
+        b32 h = 0;
+        for (i32 q = 0; q < np[t]; q++) h |= rnum[pl[po[t] + q]] >= 0 && DOMS(t, pl[po[t] + q]);
+        if (h) hl[nh++] = t;
+    }
+    u8 **body = NEW(m, nh + 1, u8 *);
+    for (i32 h = 0; h < nh; h++) {
+        i32 t = hl[h], sp = 0;
+        u8 *in2 = body[h] = NEW(m, nb + 1, u8);
+        in2[t] = 1;
+        for (i32 q = 0; q < np[t]; q++) {
+            i32 p = pl[po[t] + q];
+            if (rnum[p] >= 0 && DOMS(t, p) && !in2[p]) { in2[p] = 1; stk[sp++] = p; }
+        }
+        while (sp) {
+            i32 x = stk[--sp];
+            for (i32 q = 0; q < np[x]; q++) {
+                i32 p = pl[po[x] + q];
+                if (rnum[p] >= 0 && !in2[p]) { in2[p] = 1; stk[sp++] = p; }
+            }
+        }
+        for (i32 k = 0; k < nb; k++) hsz[h] += in2[k];
+    }
+    #undef DOMS
+    i32 *ord = NEW(m, nh + 1, i32);
+    for (i32 h = 0; h < nh; h++) ord[h] = h;
+    av_sort_(m, ord, nh, hsz);
+    #define CPY(D, S, AT, LIST) do { PUSH(m, cp, ncp, ccp); cp[ncp - 1].d = (D); cp[ncp - 1].s = (S); \
+        cp[ncp - 1].next = LIST[AT]; LIST[AT] = ncp; } while (0)
+    b32 any = 0;
+    av_uslots u;
+    for (i32 oi = 0; oi < nh; oi++) {
+        i32 h = ord[oi], t = hl[h];
+        for (i32 k = 0; k < nb; k++) inl[k] = body[h][k];
+        b32 ok = !inl[0], exitsok = 1;
+        for (i32 k = 0; k < nb && ok; k++) {
+            if (!inl[k]) continue;
+            if (rblk[k]) ok = 0;
+            for (i32 q = 0; q < np[k] && ok; q++) if (rblk[pl[po[k] + q]]) ok = 0;
+            for (i32 j = 0; j < g->blk[k].nsucc && ok; j++) {
+                i32 e = g->blk[k].succ[j];
+                if (e >= nb || inl[e]) continue;
+                if (rblk[e]) ok = 0;
+                for (i32 q = 0; q < np[e]; q++) if (!inl[pl[po[e] + q]]) exitsok = 0;
+                if (f->ins[g->blk[e].first].op != O_LABEL) exitsok = 0;
+            }
+            for (i32 i = g->blk[k].first; i <= g->blk[k].last && ok; i++) if (f->ins[i].op == O_ASM) ok = 0;
+        }
+        if (!ok) continue;
+        // the values it touches: spilled ones it uses (1, 2 when it sets them
+        // after a use, 3 when it sets them first), and any it touches (4)
+        i32 nsp = 0;
+        for (i32 k = 0; k < nb; k++) {
+            if (!inl[k]) continue;
+            for (i32 i = g->blk[k].first; i <= g->blk[k].last; i++) {
+                av_ins *in = &f->ins[i];
+                av_uslots_(f, in, &u);
+                for (i32 q = 0; q < u.n + u.np; q++) {
+                    i32 v = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
+                    if (v <= 0 || v >= nv0 || f->vals[v].kind != V_REG) continue;
+                    if (!mark[v]) mark[v] = g->spill[v] && v < g->nvsplit && f->vals[v].type != AV_F80
+                                            && !av_isagg_(f->vals[v].type) && !(f->vals[v].flags & VF_MEM) ? 1 : 4;
+                }
+                i32 d = av_def_(g, in);
+                if (d && d < nv0) {
+                    if (mark[d] == 1) mark[d] = 2;
+                    else if (!mark[d]) mark[d] = g->spill[d] ? 3 : 4;
+                }
+            }
+        }
+        for (i32 v = 1; v < nv0; v++) nsp += mark[v] == 1 || (mark[v] == 2 && exitsok);
+        b32 did = 0;
+        for (i32 v = 1; v < nv0 && nsp; v++) {
+            b32 take = mark[v] == 1 || (mark[v] == 2 && exitsok);
+            if (!take) continue;
+            i32 nvv = av_newval_(f, f->vals[v].type, V_REG);
+            ren[v] = nvv;
+            did = 1;
+        }
+        // live through, in a register: to memory around the loop
+        i32 nlt = 0;
+        if (nsp && exitsok) {
+            u64 *lin = g->blk[t].in;
+            for (i32 d = 0; d < g->nrv && nlt < nsp + 2; d++) {
+                if (!(lin[d >> 6] >> (d & 63) & 1)) continue;
+                i32 v = g->rv[d];
+                if (v >= nv0 || mark[v] || g->reg[v] < 0 || g->reg[v] >= XMM0 || v >= g->nvsplit) continue;
+                if (!av_isint_(f->vals[v].type) || f->vals[v].type == AV_I128) continue;
+                i32 mv = av_newval_(f, f->vals[v].type, V_REG);
+                f->vals[mv].flags |= VF_MEM;
+                ren[v] = -mv;   // not renamed in the loop: saved in mv
+                nlt++;
+                did = 1;
+            }
+        }
+        if (!did) { for (i32 v = 1; v < nv0; v++) mark[v] = 0; continue; }
+        // copies on the ways in and out
+        for (i32 v = 1; v < nv0; v++) {
+            if (!ren[v]) continue;
+            i32 w = ren[v] > 0 ? ren[v] : -ren[v];
+            for (i32 k = 0; k < nb; k++) {
+                if (!inl[k]) continue;
+                for (i32 q = 0; q < np[k]; q++) {   // in: the copy at the end of each block outside jumping in
+                    i32 p = pl[po[k] + q];
+                    if (inl[p]) continue;
+                    i32 at = g->blk[p].last;
+                    av_ins *ti = &f->ins[at];
+                    b32 term = av_isterm_(ti->op);
+                    if (term && at > g->blk[p].first && f->ins[at - 1].op == O_CMP && f->ins[at - 1].dst == ti->a) at--;
+                    b32 dup = 0;
+                    for (i32 x = term ? bef[at] : aft[at]; x && !dup; x = cp[x - 1].next) dup = cp[x - 1].d == w;
+                    if (dup) continue;
+                    if (term) CPY(w, v, at, bef);
+                    else CPY(w, v, at, aft);
+                    rblk[p] = 1;
+                }
+                if (ren[v] > 0 && mark[v] != 2) continue;   // nothing to bring back
+                for (i32 j = 0; j < g->blk[k].nsucc; j++) {   // out: back at each exit
+                    i32 e = g->blk[k].succ[j];
+                    if (e >= nb || inl[e]) continue;
+                    i32 at = g->blk[e].first;
+                    b32 dup = 0;
+                    for (i32 x = aft[at]; x && !dup; x = cp[x - 1].next) dup = cp[x - 1].d == v;
+                    if (!dup) CPY(v, w, at, aft);
+                    rblk[e] = 1;
+                }
+            }
+        }
+        for (i32 k = 0; k < nb; k++) {   // rename in the loop
+            if (!inl[k]) continue;
+            rblk[k] = 1;
+            for (i32 i = g->blk[k].first; i <= g->blk[k].last; i++) {
+                av_ins *in = &f->ins[i];
+                av_uslots_(f, in, &u);
+                for (i32 q = 0; q < u.n; q++) if (*u.v[q] < nv0 && ren[*u.v[q]] > 0) *u.v[q] = ren[*u.v[q]];
+                for (i32 q = 0; q < u.np; q++) if (u.pp[q] < nv0 && ren[u.pp[q]] > 0) u.pp[q] = ren[u.pp[q]];
+                if (in->dst && in->dst < nv0 && ren[in->dst] > 0 && av_def_(g, in)) in->dst = ren[in->dst];
+            }
+        }
+        for (i32 v = 1; v < nv0; v++) ren[v] = mark[v] = 0;
+        any = 1;
+    }
+    #undef CPY
+    if (!any) return 0;
+    av_ins *ni = NEW(m, f->nins + ncp + 1, av_ins);
+    i32 n = 0;
+    for (i32 i = 0; i < f->nins; i++) {
+        for (i32 pass = 0; pass < 2; pass++) {
+            if (pass) ni[n++] = f->ins[i];
+            for (i32 x = pass ? aft[i] : bef[i]; x; x = cp[x - 1].next) {
+                av_ins *c = &ni[n++];
+                av_zero_(c, (iz)sizeof(*c));
+                c->op = O_COPY;
+                c->dst = cp[x - 1].d;
+                c->a = cp[x - 1].s;
+                c->type = f->vals[c->dst].type;
+                c->line = f->ins[i].line;
+                c->file = f->ins[i].file;
+            }
+        }
+    }
+    f->ins = ni;
+    f->nins = n;
+    f->cins = n;
+    for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
+    return 1;
+}
+
 static void av_genfn_(av_out *out, av_fn *f)
 {
     av_module *m = out->m;
@@ -11283,6 +11542,21 @@ static void av_genfn_(av_out *out, av_fn *f)
     av_liveness_(g);
     av_paramabi_(g);
     av_regalloc_(g);
+    g->nvsplit = f->nvals;
+    for (i32 round = 0; round < 3 && f->optimized && !(av_optbits_ & 131072) && av_splitloops_(g); round++) {
+        g->ncalls = g->nasmpos = 0;
+        g->asmpos = 0;
+        g->usedcs = 0;
+        g->xsave = 0;
+        g->xslot = g->xcs = g->xcv = 0;
+        g->foldld = 0;
+        g->folded = 0;
+        if (!(av_optbits_ & 8192)) av_foldloads_(g);
+        if (!av_blocks_(g)) return;
+        av_liveness_(g);
+        av_paramabi_(g);
+        av_regalloc_(g);
+    }
 
     av_dfn *df = PUSH(m, out->fns, out->nfns, out->cfns);
     g->dfn = df;
