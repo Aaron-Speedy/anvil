@@ -37,6 +37,14 @@ tests/prog.sh 1 $P > $T/prog 2>&1; r=$(last $T/prog); case "$r" in *" 0 failed")
 fuzz/asm.sh $A 2000 > $T/asm 2>&1 && note "assembler vs GNU as ($A x 2000)" ok || note "assembler vs GNU as" "$(last $T/asm)"
 tests/gdb.sh > $T/gdb 2>&1; r=$(last $T/gdb); case "$r" in *ok) note "gdb" ok;; *skipped*) note "gdb" skipped;; *) note "gdb" FAIL; head -20 $T/gdb;; esac
 
+# API features in the JIT, from parallel threads, under TSan when it is there
+if cc -std=c99 -O1 -g -rdynamic -fsanitize=thread -w -o $T/api tests/api.c -lm 2>/dev/null ||
+   cc -std=c99 -O1 -g -rdynamic -w -o $T/api tests/api.c -lm; then
+    r=$($T/api 2>&1); [ "$(echo "$r" | tail -1)" = "api ok" ] && note "API checks, threads (TSan)" ok || { note "API checks" FAIL; echo "$r" | head -20; }
+else
+    note "API checks" "FAIL (build)"
+fi
+
 # fuzz regressions and random API use, under sanitizers
 if cc -std=c99 -g -O1 -DANVIL_DEBUG -fsanitize=address,undefined -fno-sanitize-recover=all -w -o $T/apifuzz fuzz/apifuzz.c 2>/dev/null; then
     ok=1

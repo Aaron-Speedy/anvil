@@ -166,6 +166,8 @@ enum {
     AV_NOINLINE = 1<<4,  // function: never inlined (optimization level 2)
     AV_INLINE = 1<<5,  // function: inlined whenever possible
 };
+// Set a symbol's flags, replacing the ones it had (to add one, pass the
+// old flags with it). Unknown bits are an error.
 void av_symflags(av_module *, av_str name, int32_t flags);
 // Put data in a named section (".init_array" and ".fini_array" entries,
 // or any name; the linker defines __start_X and __stop_X for a section
@@ -838,9 +840,12 @@ struct av_module {
     i32         opt;         // optimization level
     void     *(*jittlsfn)(void *);   // JIT: this thread's TLS block (hosted layer)
     void       *jittlsctx;
+    u64         jittp;       // JIT: the thread pointer (for the host's thread-locals)
+    i64         jittlsmax;   // and the size of static TLS below it, 0 if unknown
     struct av_dt *dts;  i32 ndts, cdts;      // debug types
     struct av_dglobal *dglobals; i32 ndglobals, cdglobals;
     u8         *once;        // optimizing: a static function called from one place only
+    i32         noptfns;     // functions optimized so far (for bisecting)
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -1381,6 +1386,10 @@ void av_symflags(av_module *m, av_str name, int32_t flags)
     GUARD(m, );
     if (!av_goodname_(name)) {
         av_merr_(m, "av_symflags: bad symbol name");
+        return;
+    }
+    if (flags & ~(AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS|AV_NOINLINE|AV_INLINE)) {
+        av_merr_(m, "av_symflags: unknown flags %d for %S", flags, name);
         return;
     }
     i32 s = av_intern_(m, name);
@@ -4953,7 +4962,7 @@ static void av_symaddr_(av_cg *g, i32 r, i32 s, i64 add)
     av_module *m = g->m;
     av_asm *a = &g->a;
     i32 os = g->out->symmap[s];
-    if ((m->syms[s].flags & AV_TLS) && g->out->jit && m->jittlsfn) {
+    if ((m->syms[s].flags & AV_TLS) && g->out->jit && m->jittlsfn && av_symdefined_(m, s)) {
         // a stub puts this thread's TLS block in r; the offset comes from
         // the image's TLS template
         av_out *out = g->out;
@@ -4975,8 +4984,10 @@ static void av_symaddr_(av_cg *g, i32 r, i32 s, i64 add)
         return;
     }
     if (m->syms[s].flags & AV_TLS) {
-        if (g->out->jit) av_cgerr_(g, -1, "thread-local %S is not supported by the JIT",
-                                   m->syms[s].name);
+        // extern thread-locals in the JIT are the host's, in static TLS:
+        // their offset from the thread pointer goes in a GOT slot
+        if (g->out->jit && av_symdefined_(m, s))
+            av_cgerr_(g, -1, "thread-local %S is not supported by the JIT", m->syms[s].name);
         av_rm fs0 = av_M_(NOREG, 0);
         fs0.seg = 0x64;
         if (av_symdefined_(m, s)) {
@@ -7353,7 +7364,7 @@ static void av_genparams_(av_cg *g)
         for (i32 k = 0; k < 8; k++) av_stf_(a, 1, av_M_(RBP, g->rsa + 48 + 16*k), XMM0 + k);
     }
     if (g->retmem) av_store_(a, 8, av_fb_(g, g->sretoff), RDI);
-    struct { i32 dst, src; } mv[14];
+    struct { i32 dst, src; } mv[16];   // 6 integer + 8 float registers + the chain
     i32 nmv = 0;
     for (i32 p = 0; p < f->nparams; p++) {
         i32 v = f->params[p];
@@ -10905,8 +10916,9 @@ static void av_ocompact_(av_opt *o)
 }
 
 // for bisecting the optimizer: stop after a pass, or optimize only the
-// functions numbered first..last
-static int av_optstop_ = 99, av_optfirst_ = 0, av_optlast_ = 0x7fffffff, av_optcount_;
+// functions numbered first..last (numbered per module, so modules compile
+// in parallel threads without sharing anything)
+static int av_optstop_ = 99, av_optfirst_ = 0, av_optlast_ = 0x7fffffff;
 // Calls that return twice: locals must stay in memory across them.
 static b32 av_retwice_(av_module *m, av_fn *f)
 {
@@ -11137,8 +11149,8 @@ static void av_optfn_(av_module *m, av_fn *f)
 {
     if (f->optimized || f->hasasmgoto) return;
     f->optimized = 1;
-    av_optcount_++;
-    if (av_optcount_ < av_optfirst_ || av_optcount_ > av_optlast_) return;   // bisecting
+    i32 n = ++m->noptfns;
+    if (n < av_optfirst_ || n > av_optlast_) return;   // bisecting
     if (!(av_optbits_ & 4)) av_inline_(m, f);
     av_optimize_(m, f);
 }
@@ -12806,10 +12818,16 @@ static b32 av_linkprep_(av_image *L)
             }
         }
     }
-    if (L->jit && L->g) {
+    if (L->jit && L->g) {   // the JIT reaches only the host's thread-locals by the GOT
         for (i32 i = 0; i < L->ngot; i++) {
-            if (av_istls_(L, L->got[i].obj, L->got[i].sym)) {
+            av_osym *s = &L->objs[L->got[i].obj].syms[L->got[i].sym];
+            if (!av_istls_(L, L->got[i].obj, L->got[i].sym)) continue;
+            if (s->glob < 0 || !L->g[s->glob].import) {
                 av_lerr_(L, "thread-local storage is not supported by the JIT");
+                return 0;
+            }
+            if (!m->jittp) {
+                av_lerr_(L, "thread-local %S of the host needs av_jit (the thread pointer)", s->name);
                 return 0;
             }
         }
@@ -13247,6 +13265,16 @@ static b32 av_linkapply_(av_image *L, u64 base)
             v = L->jit && L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
             if (L->jit && !v && g->strong) {
                 av_lerr_(L, "undefined symbol %S", g->name);
+            }
+            if (L->jit && v && g->type == STT_TLS) {
+                // the host's thread-local, at a fixed offset from the thread
+                // pointer when it is in static TLS (the executable and the
+                // libraries loaded with it)
+                i64 off = (i64)(v - m->jittp);
+                if (off >= 0 || (m->jittlsmax && -off > m->jittlsmax)) {
+                    av_lerr_(L, "thread-local %S is not in static TLS (a dlopen'ed library?)", g->name);
+                }
+                v = (u64)off;
             }
         } else if (av_istls_(L, e->obj, e->sym)) {
             v = av_symaddr2_(L, e->obj, e->sym) - L->tlsaddr - L->tlsend;
@@ -14192,13 +14220,17 @@ struct av_jit {
 
 // The unwinder (libgcc_s) learns about JIT code through __register_frame,
 // so exceptions, backtrace() and debuggers can walk through it.
+// libgcc_s is opened once (pthread_once: JITs may be made in many threads).
+static void *av_libgcc_;
+static pthread_once_t av_libgcconce_ = PTHREAD_ONCE_INIT;
+static void av_openlibgcc_(void) { av_libgcc_ = dlopen("libgcc_s.so.1", 0x102); }
+
 static void (*av_unwindfn_(char const *name))(void *)
 {
-    static void *lib;
     void *p = dlsym((void *)0, name);   // RTLD_DEFAULT
     if (!p) {
-        if (!lib) lib = dlopen("libgcc_s.so.1", 0x102);
-        if (lib) p = dlsym(lib, name);
+        pthread_once(&av_libgcconce_, av_openlibgcc_);
+        if (av_libgcc_) p = dlsym(av_libgcc_, name);
     }
     void (*fn)(void *) = 0;
     if (p) av_cpy_(&fn, &p, (iz)sizeof(fn));
@@ -14212,9 +14244,7 @@ static void *av_dlresolve_(void *ctx, av_str name)
     if (name.len >= (iz)sizeof(buf)) return 0;
     av_cpy_(buf, name.data, name.len);
     buf[name.len] = 0;
-    static void *self;
-    if (!self) self = dlopen(0, 1);
-    return self ? dlsym(self, buf) : 0;
+    return dlsym((void *)0, buf);   // RTLD_DEFAULT: the program and its libraries
 }
 
 // thread-local storage for JIT code: a block per thread, made from the
@@ -14239,6 +14269,20 @@ static void *av_jittls_(void *ctx)
 
 static void av_jittlsfree_(void *b) { free(b); }
 
+// The size of static TLS, from glibc's dynamic loader (0 elsewhere: unknown).
+static i64 av_tlsstatic_;
+static pthread_once_t av_tlsinfoonce_ = PTHREAD_ONCE_INIT;
+static void av_gettlsinfo_(void)
+{
+    void *p = dlsym((void *)0, "_dl_get_tls_static_info");
+    if (!p) return;
+    void (*fn)(size_t *, size_t *);
+    av_cpy_(&fn, &p, (iz)sizeof(fn));
+    size_t size = 0, align = 0;
+    fn(&size, &align);
+    av_tlsstatic_ = (i64)size;
+}
+
 av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs,
                     av_resolver resolve, void *ctx)
 {
@@ -14248,9 +14292,16 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
     av_zero_(tls, (iz)sizeof(*tls));
     m->jittlsfn = av_jittls_;
     m->jittlsctx = tls;
+    // x86-64 glibc and musl: pthread_self() is the thread pointer (fs:0)
+    m->jittp = (u64)(uintptr_t)pthread_self();
+    pthread_once(&av_tlsinfoonce_, av_gettlsinfo_);
+    m->jittlsmax = av_tlsstatic_;
     av_image *img = av_image_new(a, m, objs, nobjs, resolve ? resolve : av_dlresolve_, ctx);
     m->jittlsfn = 0;
-    if (!img) return 0;
+    if (!img) {
+        m->jittp = 0;
+        return 0;
+    }
     size_t size = (size_t)av_image_size(img);
     if (!size) size = 4096;
     void *mem = mmap(0, size, 3, 0x22, -1, 0);   // RW, MAP_PRIVATE|MAP_ANONYMOUS
@@ -14258,7 +14309,9 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
         av_merr_(m, "mmap failed");
         return 0;
     }
-    if (!av_image_place(img, mem)) {
+    b32 placed = av_image_place(img, mem);
+    m->jittp = 0;
+    if (!placed) {
         munmap(mem, size);
         return 0;
     }
