@@ -18670,7 +18670,10 @@ static const struct { u16 key; char const *t; } av_map3_[] = {
     {0x2103, "phaddsw Vx,Hx,Wx"}, {0x2104, "pmaddubsw Vx,Hx,Wx"}, {0x2105, "phsubw Vx,Hx,Wx"},
     {0x2106, "phsubd Vx,Hx,Wx"}, {0x2107, "phsubsw Vx,Hx,Wx"}, {0x2108, "psignb Vx,Hx,Wx"},
     {0x2109, "psignw Vx,Hx,Wx"}, {0x210a, "psignd Vx,Hx,Wx"}, {0x210b, "pmulhrsw Vx,Hx,Wx"},
-    {0x210c, "@vpermilps Vx,Hx,Wx"}, {0x210d, "@vpermilpd Vx,Hx,Wx"}, {0x2110, "pblendvb Vx,Wx,A0"},
+    {0x210c, "@vpermilps Vx,Hx,Wx"}, {0x210d, "@vpermilpd Vx,Hx,Wx"},
+    {0x210e, "@vtestps Vx,Wx"}, {0x210f, "@vtestpd Vx,Wx"}, {0x21db, "aesimc Vx,Wx"},
+    {0x21dc, "aesenc Vx,Hx,Wx"}, {0x21dd, "aesenclast Vx,Hx,Wx"}, {0x21de, "aesdec Vx,Hx,Wx"},
+    {0x21df, "aesdeclast Vx,Hx,Wx"}, {0x31df, "aeskeygenassist Vx,Wx,Ib"}, {0x2110, "pblendvb Vx,Wx,A0"},
     {0x2113, "@vcvtph2ps Vx,Ws"}, {0x2114, "blendvps Vx,Wx,A0"}, {0x2115, "blendvpd Vx,Wx,A0"},
     {0x2116, "@vpermps Vx,Hx,Wx"}, {0x2117, "ptest Vx,Wx"}, {0x2118, "@vbroadcastss Vx,Ws"},
     {0x2119, "@vbroadcastsd Vx,Ws"}, {0x211a, "@vbroadcastf128 Vx,Mx"}, {0x211c, "pabsb Vx,Wx"},
@@ -19205,6 +19208,17 @@ static i32 av_dis1_(u8 const *p, iz n, iz at, av_dins *d)
             for (char const *s = pr[v]; *s; s++) d->mn[k++] = *s;
             d->mn[k++] = s0;
             d->mn[k++] = s1;
+            d->mn[k] = 0;
+            d->nop--;
+        }
+    }
+    if (map == 3 && op == 0x44 && mp == 1) {   // pclmulqdq $k: pclmullqhqdq and the like
+        i64 v = d->op[d->nop - 1].v;
+        if ((v & 0xee) == 0) {
+            k = S.vex;
+            d->mn[0] = 'v';
+            for (char const *t = v & 1 ? "pclmulhq" : "pclmullq"; *t; t++) d->mn[k++] = *t;
+            for (char const *t = v & 0x10 ? "hqdq" : "lqdq"; *t; t++) d->mn[k++] = *t;
             d->mn[k] = 0;
             d->nop--;
         }
