@@ -253,6 +253,6 @@ of `cparse.h`.
 | MSVC: `__int64`, `__declspec(align, noinline, thread)`, `__forceinline` | yes | msvc.c |
 | MSVC `__try`/`__finally`, `__leave` | yes | msvc.c |
 | MSVC `__try`/`__except` | the handler never runs: Linux has no structured exceptions | msvc.c |
-| MSVC inline assembly (`__asm { ... }`, Intel syntax) | no | |
+| MSVC inline assembly (`__asm { ... }`, Intel syntax) | yes: instructions anvil's assembler has, integer and pointer variables, labels | msasm.c |
 | Windows target (`windows.c`), SDCC 8051 (`sdcc.c`), embedded dialects (`embedded.c`) | not applicable: other targets | |
 | code with missing headers (`missing.c`) | rejected, as gcc does (cparse's guesses are errors in avcc) | |

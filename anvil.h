@@ -4446,6 +4446,7 @@ typedef struct {
     i32       *foldld;   // instruction -> 1 + the load folded into it as a memory operand
     u8        *folded;   // loads folded into the next instruction
     u8        *dead;     // optimized code: instructions whose result nothing reads
+    i32       *extld;    // a widening cast -> 1 + the load it does as one extending load
     b32        fpo;      // no frame pointer: rbp is a register, the frame rsp-based
     u8        *xsave;    // value in a caller-saved register across calls: saved around them
     i32       *xslot;    // its save slot
@@ -6117,9 +6118,18 @@ static void av_genbin_(av_cg *g, av_ins *in)
     }
     if (av_isflt_(t)) {
         b32 dbl = t == AV_F64;
-        i32 xr = av_dreg_(g, in->dst, in->b, XMM15);
-        av_ldf_(g, xr, in->a);
-        av_rm s = av_fsrc_(g, in->b, XMM14);
+        i32 x = in->a, y = in->b;
+        i32 fl = g->foldld ? g->foldld[in - g->f->ins] : 0;
+        // commutative, and the result goes where y already is: swap
+        if (!fl && (in->sub == B_ADD || in->sub == B_MUL) && in->dst && g->f->vals[in->dst].kind == V_REG
+                && g->reg[in->dst] >= XMM0 && g->f->vals[y].kind == V_REG && g->reg[y] == g->reg[in->dst]) {
+            x = in->b;
+            y = in->a;
+        }
+        i32 xr = av_dreg_(g, in->dst, y, XMM15);
+        av_ldf_(g, xr, x);
+        // y a load folded in: its memory as the operand
+        av_rm s = fl ? av_maddr_(g, &g->f->ins[fl - 1]) : av_fsrc_(g, y, XMM14);
         static const u32 opc[] = {0x0f58, 0x0f5c, 0x0f59, 0x0f5e};
         av_sse_(a, dbl ? 0xf2 : 0xf3, 0, opc[in->sub], xr, s);
         av_stfv_(g, in->dst, xr);
@@ -7823,7 +7833,23 @@ static void av_genins_(av_cg *g, i32 i)
         av_movx_(a, 0, 1, 0, RAX, av_R_(RAX));
         av_sti_(g, in->dst, RAX);
     } break;
-    case O_CAST:    av_gencast_(g, in); break;
+    case O_CAST:
+        if (g->extld && g->extld[i]) {   // the load before it, extended as it is read
+            av_ins *ld = &f->ins[g->extld[i] - 1];
+            av_rm x = av_maddr_(g, ld);
+            i32 r = av_dreg_(g, in->dst, 0, RAX);
+            switch (ld->type) {
+            case AV_I32: if (in->sub == K_SIGNED) av_movsxd_(a, r, x); else av_load_(a, 4, r, x); break;
+            case AV_U8:  av_movx_(a, 0, 1, 0, r, x); break;
+            case AV_U16: av_movx_(a, 0, 2, 0, r, x); break;
+            case AV_I8:  av_movx_(a, 1, 1, 1, r, x); break;
+            default:     av_movx_(a, 1, 2, 1, r, x); break;
+            }
+            av_sti_(g, in->dst, r);
+            break;
+        }
+        av_gencast_(g, in);
+        break;
     case O_LOAD:    if (!g->folded || !g->folded[i]) av_genload_(g, in); break;
     case O_STORE:   av_genstore_(g, in); break;
     case O_COPYMEM:
@@ -12032,7 +12058,22 @@ static void av_foldloads_(av_cg *g)
         av_ins *ld = &f->ins[i], *in = &f->ins[i + 1];
         i32 v = ld->dst;
         if (ld->op != O_LOAD || ld->sub || !v || f->vals[v].kind != V_REG || nuse[v] != 1 || ndef[v] != 1) continue;
-        if (!av_isint_(ld->type) || ld->type == AV_I128 || (av_ti_(m, ld->type)->size != 4 && av_ti_(m, ld->type)->size != 8)) continue;
+        // a load widened right after: one movsx/movzx from memory
+        if (in->op == O_CAST && in->a == v && av_is64_(in->type) && av_isint_(in->type) && in->sub != K_BITS
+                && (ld->type == AV_I32 || ld->type == AV_U8 || ld->type == AV_U16
+                    || ((ld->type == AV_I8 || ld->type == AV_I16) && in->sub == K_SIGNED))
+                && f->vals[in->dst].kind == V_REG) {
+            if (!g->extld) g->extld = NEW(m, f->nins + 1, i32);
+            if (!g->folded) {
+                g->foldld = NEW(m, f->nins + 1, i32);
+                g->folded = NEW(m, f->nins + 1, u8);
+            }
+            g->extld[i + 1] = i + 1;
+            g->folded[i] = 1;
+            continue;
+        }
+        if (!av_isflt_(ld->type) && (!av_isint_(ld->type) || ld->type == AV_I128
+                || (av_ti_(m, ld->type)->size != 4 && av_ti_(m, ld->type)->size != 8))) continue;
         if (in->op == O_CMP && in->sub <= AV_UGE && (in->a == v) != (in->b == v) && av_isint_(f->vals[in->a].type)
                 && av_ti_(m, f->vals[in->a].type)->size == av_ti_(m, ld->type)->size
                 && av_ti_(m, f->vals[in->b].type)->size == av_ti_(m, ld->type)->size) {
@@ -12045,8 +12086,9 @@ static void av_foldloads_(av_cg *g)
             continue;
         }
         if (in->op != O_BIN || in->type != ld->type || f->vals[in->dst].kind != V_REG) continue;
+        if (av_isflt_(in->type) && in->sub > B_DIV) continue;   // float: add, sub, mul, div
         b32 comm = in->sub == B_ADD || in->sub == B_AND || in->sub == B_OR || in->sub == B_XOR || in->sub == B_MUL;
-        if (!comm && in->sub != B_SUB) continue;
+        if (!comm && in->sub != B_SUB && !(in->sub == B_DIV && av_isflt_(in->type))) continue;
         if (in->a == v && in->b == v) continue;
         if (in->a == v) {
             if (!comm) continue;

@@ -3793,6 +3793,228 @@ static void asmstmt(cp_node *s)
     }
 }
 
+// MSVC __asm blocks: Intel syntax, one instruction a line (; starts a
+// comment), C variables named in operands. Each line becomes AT&T for
+// anvil's assembler; variables are register operands read and written
+// back; labels are local; every register named is clobbered.
+static int msreg(cp_str t, int *size)
+{
+    static char const *const r[] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11",
+        "r12","r13","r14","r15","eax","ecx","edx","ebx","esp","ebp","esi","edi","r8d","r9d","r10d","r11d",
+        "r12d","r13d","r14d","r15d","ax","cx","dx","bx","sp","bp","si","di","al","cl","dl","bl","ah","ch",
+        "dh","bh","sil","dil", 0};
+    for (int i = 0; r[i]; i++) {
+        size_t n = strlen(r[i]);
+        if ((size_t)t.len != n) continue;
+        int ok = 1;
+        for (size_t k = 0; k < n && ok; k++) ok = (t.data[k] | 0x20) == r[i][k];
+        if (ok) { *size = i < 16 ? 8 : i < 32 ? 4 : i < 40 ? 2 : 1; return i; }
+    }
+    return -1;
+}
+
+static int mseq(cp_str t, char const *w)
+{
+    size_t n = strlen(w);
+    if ((size_t)t.len != n) return 0;
+    for (size_t k = 0; k < n; k++) if ((t.data[k] | 0x20) != w[k]) return 0;
+    return 1;
+}
+
+static cp_sym *msvar(cp_str name, int at)
+{
+    cp_sym *best = 0;
+    for (cp_sym *x = U->syms; x; x = x->next) {
+        if ((x->kind != CP_SYM_VAR && x->kind != CP_SYM_PARAM) || x->name.len != name.len || memcmp(x->name.data, name.data, (size_t)name.len)) continue;
+        if (x->func && x->func != curfnsym) continue;
+        if (x->decl && x->decl->tok > at) continue;   // declared after the asm
+        if (!best || (x->func && (!best->func || x->decl->tok > best->decl->tok))) best = x;
+    }
+    return best;
+}
+
+static void msasm(cp_node *s)
+{
+    cp_token *tk = U->toks;
+    int a = s->tok, z = (int)s->ival;
+    char buf[8192];
+    size_t bn = 0;
+    av_asmop ops[30];
+    cp_sym *vs[30];
+    LV lvs[30];
+    av_val tmps[30];
+    int nops = 0, used = 0;   // registers named (bits)
+    cp_str labels[32];
+    int nlab = 0;
+    // labels first: a name followed by ':' at the start of a line
+    for (int i = a; i + 1 < z; i++) {
+        if (tk[i + 1].kind == CP_COLON && (i == a || tk[i - 1].line != tk[i].line) && nlab < 9) labels[nlab++] = tk[i].text;
+    }
+    int i = a;
+    while (i < z) {
+        // one line: skip __asm, braces and comments
+        int line = tk[i].line, e = i;
+        while (e < z && tk[e].line == line) e++;
+        int j = i, end = e;
+        for (int k = i; k < e; k++) if (tk[k].kind == CP_SEMI) { end = k; break; }
+        while (j < end && (tk[j].kind == CP_K_ASM || tk[j].kind == CP_LBRACE || tk[j].kind == CP_RBRACE
+                           || mseq(tk[j].text, "__asm") || mseq(tk[j].text, "_asm"))) j++;
+        while (end > j && tk[end - 1].kind == CP_RBRACE) end--;
+        i = e;
+        if (j >= end) continue;
+        if (j + 1 < end && tk[j + 1].kind == CP_COLON) {   // a label
+            for (int l = 0; l < nlab; l++) if (labels[l].len == tk[j].text.len && !memcmp(labels[l].data, tk[j].text.data, (size_t)tk[j].text.len))
+                bn += (size_t)snprintf(buf + bn, sizeof buf - bn, "%d:\n", 1 + l);
+            j += 2;
+            if (j >= end) continue;
+        }
+        cp_str mn = tk[j++].text;
+        // operands, split at top-level commas
+        int ob[4], oe[4], no = 0;
+        if (j < end) {
+            ob[0] = j;
+            int depth = 0;
+            for (int k = j; k < end; k++) {
+                if (tk[k].kind == CP_LBRACK) depth++;
+                if (tk[k].kind == CP_RBRACK) depth--;
+                if (tk[k].kind == CP_COMMA && !depth && no < 3) { oe[no++] = k; ob[no] = k + 1; }
+            }
+            oe[no++] = end;
+        }
+        char opt[4][256];
+        int osz[4], sfx = 0;   // operand sizes known from registers or ptr
+        for (int q = 0; q < no; q++) {
+            char *o = opt[q];
+            size_t on = 0;
+            osz[q] = 0;
+            int k = ob[q];
+            if (k < oe[q] && k + 1 < oe[q] && mseq(tk[k + 1].text, "ptr")) {
+                cp_str w = tk[k].text;
+                sfx = mseq(w, "byte") ? 1 : mseq(w, "word") ? 2 : mseq(w, "dword") ? 4 : mseq(w, "qword") ? 8 : 0;
+                k += 2;
+            }
+            int rs, r;
+            if (k + 1 == oe[q] && (r = msreg(tk[k].text, &rs)) >= 0) {
+                on += (size_t)snprintf(o + on, 256 - on, "%%%.*s", (int)tk[k].text.len, tk[k].text.data);
+                for (size_t c = 1; c < on; c++) o[c] = (char)(o[c] | 0x20);
+                osz[q] = rs;
+                used |= 1 << (r & 15);
+            } else if (k < oe[q] && tk[k].kind == CP_LBRACK) {   // [base + index*scale + disp]
+                char base[16] = "", idx[16] = "";
+                long long disp = 0, scale = 1;
+                int sign = 1;
+                for (k++; k < oe[q] && tk[k].kind != CP_RBRACK; k++) {
+                    cp_str t = tk[k].text;
+                    if (tk[k].kind == CP_PLUS) { sign = 1; continue; }
+                    if (tk[k].kind == CP_MINUS) { sign = -1; continue; }
+                    if ((r = msreg(t, &rs)) >= 0) {
+                        used |= 1 << (r & 15);
+                        char *dst = !base[0] && !(k + 1 < oe[q] && tk[k + 1].kind == CP_STAR) ? base : idx;
+                        snprintf(dst, 16, "%%%.*s", (int)t.len, t.data);
+                        for (char *c = dst + 1; *c; c++) *c = (char)(*c | 0x20);
+                        if (k + 2 < oe[q] && tk[k + 1].kind == CP_STAR) { scale = strtoll(tk[k + 2].text.data, 0, 0); k += 2; }
+                        continue;
+                    }
+                    if (tk[k].kind == CP_INTLIT || (t.len && t.data[0] >= '0' && t.data[0] <= '9')) {
+                        long long v = strtoll(t.data, 0, 0);
+                        if (t.len > 1 && (t.data[t.len - 1] | 0x20) == 'h') v = strtoll(t.data, 0, 16);
+                        if (k + 2 < oe[q] && tk[k + 1].kind == CP_STAR && msreg(tk[k + 2].text, &rs) >= 0) {
+                            scale = v;   // scale*reg
+                            continue;
+                        }
+                        while (k + 2 < oe[q] && tk[k + 1].kind == CP_STAR && tk[k + 2].text.len
+                               && tk[k + 2].text.data[0] >= '0' && tk[k + 2].text.data[0] <= '9') {
+                            v *= strtoll(tk[k + 2].text.data, 0, 0);   // constant products
+                            k += 2;
+                        }
+                        disp += sign * v;
+                        continue;
+                    }
+                    error(s, "__asm: %.*s in an address is not supported", (int)t.len, t.data);
+                    return;
+                }
+                on += (size_t)snprintf(o + on, 256 - on, "%lld(%s%s%s", disp, base, idx[0] ? "," : "", idx);
+                if (idx[0]) on += (size_t)snprintf(o + on, 256 - on, ",%lld", scale);
+                on += (size_t)snprintf(o + on, 256 - on, ")");
+            } else if (k + 1 == oe[q] && (tk[k].text.len && tk[k].text.data[0] >= '0' && tk[k].text.data[0] <= '9')) {
+                cp_str t = tk[k].text;
+                long long v = (t.len > 1 && (t.data[t.len - 1] | 0x20) == 'h') ? strtoll(t.data, 0, 16) : strtoll(t.data, 0, 0);
+                snprintf(o, 256, "$%lld", v);
+            } else if (k + 2 == oe[q] && tk[k].kind == CP_MINUS) {
+                snprintf(o, 256, "$-%lld", strtoll(tk[k + 1].text.data, 0, 0));
+            } else if (k + 1 == oe[q] && tk[k].kind == CP_IDENT) {   // a label or a C variable
+                int l = 0;
+                for (; l < nlab; l++) if (labels[l].len == tk[k].text.len && !memcmp(labels[l].data, tk[k].text.data, (size_t)tk[k].text.len)) break;
+                if (l < nlab) {
+                    int def = 0;   // defined before this line: backward
+                    for (int x = a; x < j; x++) def |= x + 1 < z && tk[x + 1].kind == CP_COLON && tk[x].text.len == labels[l].len
+                                                      && !memcmp(tk[x].text.data, labels[l].data, (size_t)labels[l].len);
+                    snprintf(o, 256, "%d%c", 1 + l, def ? 'b' : 'f');
+                } else {
+                    cp_sym *v = msvar(tk[k].text, s->tok);
+                    if (!v || !(isint(ST(v->ty)) || isptr(ST(v->ty))) || ST(v->ty)->size > 8) {
+                        error(s, "__asm: '%.*s' is not an integer variable in scope", (int)tk[k].text.len, tk[k].text.data);
+                        return;
+                    }
+                    int n = 0;
+                    for (; n < nops && vs[n] != v; n++) ;
+                    if (n == nops) {
+                        if (nops == 30) { error(s, "__asm: too many variables"); return; }
+                        cp_node fake = {0};
+                        fake.kind = CP_E_IDENT;
+                        fake.sym = v;
+                        fake.ty = v->ty;
+                        fake.text = v->name;
+                        fake.tok = s->tok;
+                        vs[nops] = v;
+                        lvs[nops] = lval(&fake);
+                        tmps[nops] = AV_NONE;
+                        ops[nops].constraint = AV_S("+r");
+                        if (lvs[nops].k == LV_VAR) ops[nops].val = lvs[nops].p;
+                        else {
+                            tmps[nops] = av_var(F, sty(v->ty, s));
+                            av_set(F, tmps[nops], lvload(lvs[nops], s));
+                            ops[nops].val = tmps[nops];
+                        }
+                        nops++;
+                    }
+                    int sz = (int)ST(v->ty)->size;
+                    snprintf(o, 256, "%%%c%d", sz == 8 ? 'q' : sz == 4 ? 'k' : sz == 2 ? 'w' : 'b', n);
+                    osz[q] = sz;
+                }
+            } else {
+                error(s, "__asm: operand not supported");
+                return;
+            }
+        }
+        // AT&T: the mnemonic (with a size when no register gives one), operands reversed
+        int known = 0;
+        for (int q = 0; q < no; q++) known |= osz[q] != 0;
+        char m[32];
+        snprintf(m, sizeof m, "%.*s", (int)mn.len, mn.data);
+        for (char *c = m; *c; c++) *c = (char)(*c | 0x20);
+        bn += (size_t)snprintf(buf + bn, sizeof buf - bn, "%s%s", m,
+                               !known && sfx ? (sfx == 1 ? "b" : sfx == 2 ? "w" : sfx == 4 ? "l" : "q") : "");
+        for (int q = no - 1; q >= 0; q--) bn += (size_t)snprintf(buf + bn, sizeof buf - bn, "%s%s", q == no - 1 ? " " : ", ", opt[q]);
+        bn += (size_t)snprintf(buf + bn, sizeof buf - bn, "\n");
+        if (bn > sizeof buf - 600) { error(s, "__asm: block too long"); return; }
+    }
+    // the operands: % in the template is %% except for ours
+    char out[16384];
+    size_t on = 0;
+    for (size_t k = 0; k < bn && on + 4 < sizeof out; k++) {
+        if (buf[k] == '%' && !(k + 1 < bn && (buf[k + 1] == 'q' || buf[k + 1] == 'k' || buf[k + 1] == 'w' || buf[k + 1] == 'b')
+                               && k + 2 < bn && buf[k + 2] >= '0' && buf[k + 2] <= '9')) out[on++] = '%';
+        out[on++] = buf[k];
+    }
+    char clob[256];
+    size_t cn = (size_t)snprintf(clob, sizeof clob, "memory,cc");
+    static char const *const r64[] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
+    for (int r = 0; r < 16; r++) if ((used >> r) & 1 && r != 4) cn += (size_t)snprintf(clob + cn, sizeof clob - cn, ",%s", r64[r]);
+    av_inlineasm(F, (av_str){out, (ptrdiff_t)on}, nops, ops, 0, 0, (av_str){clob, (ptrdiff_t)cn});
+    for (int n = 0; n < nops; n++) if (tmps[n].id) lvstore(lvs[n], tmps[n], s);
+}
+
 static void stmt(cp_node *s)
 {
     if (!s) return;
@@ -3954,9 +4176,7 @@ static void stmt(cp_node *s)
         av_jmp(F, leavelbl);
         deadend();
         return;
-    case CP_S_MSASM:
-        error(s, "MSVC inline assembly (Intel syntax) is not supported");
-        return;
+    case CP_S_MSASM: msasm(s); return;
     case CP_S_ASM: asmstmt(s); return;
     }
     cp_str k = cp_nodename(s->kind);
