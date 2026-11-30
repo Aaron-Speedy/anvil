@@ -14,7 +14,8 @@
 //
 // With ANVIL_TARGET=aarch64: AArch64 (no long double), the C half
 // freestanding for clang (tests/a64rt.c has printf); x links any number
-// of objects.
+// of objects. With ANVIL_TARGET=win64: Windows (COFF objects, PE executables;
+// the C half for mingw-w64 gcc).
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -35,7 +36,7 @@ enum { SC, ST, UN, AR };
 enum { SCHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, FLOAT, DOUBLE, PTR, LDOUBLE, INT128, NSC };
 static char const *cname[] = {
     "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned",
-    "long", "float", "double", "void *", "long double", "__int128",
+    "long long", "float", "double", "void *", "long double", "__int128",
 };
 static av_type avsc[] = {AV_I8, AV_U8, AV_I16, AV_U16, AV_I32, AV_I32, AV_I64, AV_F32, AV_F64,
                          AV_PTR, AV_F80, AV_I128};
@@ -449,6 +450,7 @@ int main(int argc, char **argv)
     av_arena a = av_newarena(1 << 22);
     av_module *m = av_new(&a);
     if (a64) av_target(m, AV_AARCH64);
+    if (tgt && !strcmp(tgt, "win64")) av_target(m, AV_X86_64_WIN);
     if (getenv("ANVIL_OPT")) av_optlevel(m, atoi(getenv("ANVIL_OPT")));
     buildav(m);
     if (av_printerrors(m)) return 3;

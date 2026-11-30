@@ -53,6 +53,25 @@ during a run do not spoil it).
 - Lesson: never rebuild a binary a running test uses (two false csmith
   alarms came from that); work/gtmp/deep.sh validates on a snapshot.
 
+### Compile time (sqlite3.c, user instructions / cycles, millions)
+
+| build | -O0 | -O1 | -O2 |
+|---|---|---|---|
+| known-good (master) | 3099 / 2057 | 4942 / 3124 | 6974 / 4068 |
+| opt-push (start of gaps) | | | 9274 |
+| gaps before splitting (ffb5b29) | | | 9408 |
+| gaps with loop splitting (26b571c) | | | 10667 |
+| gaps + linear inlineonly (avcc) | 3074 / 1672 | 5379 / 3073 | 10471 / 5522 |
+
+The previous owner's optimizer push added +33% at -O2; this branch's
+splitting +13% (an extra liveness pass in functions with loops). avcc's
+C99 inline check was quadratic (7% of -O2 samples), now linear. Splitting
+only where allocation spilled cost more (+5%: sqlite spills a lot), so it
+stays. Now 1.50x known-good in instructions, 1.36x in cycles.
+
+New goal (from Aaron): avcc 100x faster than gcc at each level, wall
+clock, executables no slower. See the 100x section as it starts.
+
 ## Next
 
 - Merge the helpers' branches as they finish; one clean corpus run;

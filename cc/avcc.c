@@ -56,6 +56,7 @@ static av_module *M;
 static int optlevel;
 static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
 static int a64;         // -target aarch64: AArch64 code, freestanding static links
+static int win;         // -target x86_64-windows-gnu: Windows (mingw-w64's headers and libraries)
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
@@ -240,7 +241,8 @@ static av_type sty(cp_type *t, cp_node *where)
         case CP_BT_SHORT: return AV_I16;
         case CP_BT_USHORT: return AV_U16;
         case CP_BT_INT: case CP_BT_UINT: return AV_I32;
-        case CP_BT_LONG: case CP_BT_ULONG: case CP_BT_LLONG: case CP_BT_ULLONG: return AV_I64;
+        case CP_BT_LONG: case CP_BT_ULONG: return t->size == 4 ? AV_I32 : AV_I64;   // (Windows: 4)
+        case CP_BT_LLONG: case CP_BT_ULLONG: return AV_I64;
         case CP_BT_INT128: case CP_BT_UINT128: return AV_I128;
         case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
         case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
@@ -1481,7 +1483,7 @@ static av_val vlane(av_val x, cp_type *xt, int i, cp_type *et)
 static int regvec(cp_type *t)
 {
     t = ST(t);
-    if (a64 || !isvec(t) || (t->size != 16 && t->size != 32)) return 0;   // AArch64: aggregates
+    if (a64 || win || !isvec(t) || (t->size != 16 && t->size != 32)) return 0;   // AArch64, Windows: aggregates
     cp_type *b = ST(t->base);
     if (isflt(b)) return !iscplx(b) && (b->size == 4 || b->size == 8);
     return isint(b) && !isbool(b) && b->size <= 8;
@@ -2860,19 +2862,21 @@ static av_val builtin(cp_node *e, int *done)
     cp_str name = c->text;
     cp_node *a0 = argn(e, 0), *a1 = argn(e, 1), *a2 = argn(e, 2);
     *done = 1;
+    // (va_list is an array on System V, a pointer on Windows: the
+    // va_list object is where the array decays to, or the variable)
     if (namedis(c, "__builtin_va_start") || namedis(c, "__builtin_c23_va_start")) {
-        av_vastart(F, rval(a0));
+        av_vastart(F, win ? addr(a0) : rval(a0));
         return I32(0);
     }
     if (namedis(c, "__builtin_va_end")) { discard(a0); return I32(0); }
     if (namedis(c, "__builtin_va_copy")) {
-        av_val d = rval(a0);
-        av_copy(F, d, rval(a1), AV_VALIST);
+        av_val d = win ? addr(a0) : rval(a0);
+        av_copy(F, d, win ? addr(a1) : rval(a1), AV_VALIST);
         return I32(0);
     }
     if (namedis(c, "__builtin_va_arg")) {
         cp_type *t = ST(e->ty);
-        av_val ap = rval(a0);
+        av_val ap = win ? addr(a0) : rval(a0);
         if (isrec(t)) return av_addrof(F, av_vaarg(F, rect(t, e), ap));
         return av_vaarg(F, sty(t, e), ap);
     }
@@ -5597,11 +5601,17 @@ static av_val bigop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_typ
 static char const rt_tramp[] =
     // nested function addresses: mov r10, chain; mov r11, fn; jmp r11,
     // from a per-thread pool of executable pages, freed in call order
-    "void *mmap(void *, unsigned long, int, int, int, long);\n"
+    "#ifdef _WIN32\n"
+    "void *VirtualAlloc(void *, __SIZE_TYPE__, unsigned, unsigned);\n"
+    "#define __avcc_pages() VirtualAlloc(0, 65536, 0x3000, 0x40)\n"
+    "#else\n"
+    "void *mmap(void *, __SIZE_TYPE__, int, int, int, long);\n"
+    "#define __avcc_pages() mmap(0, 65536, 7, 0x22, -1, 0)\n"
+    "#endif\n"
     "static __thread char *__avcc_trampnext, *__avcc_trampend;\n"
     "static void *__avcc_tramp(void *fn, void *chain) {\n"
     "    char *p = __avcc_trampnext;\n"
-    "    if (p + 32 > __avcc_trampend) { p = mmap(0, 65536, 7, 0x22, -1, 0); __avcc_trampend = p + 65536; }\n"
+    "    if (p + 32 > __avcc_trampend) { p = __avcc_pages(); __avcc_trampend = p + 65536; }\n"
     "    __avcc_trampnext = p + 32;\n"
     "    *(unsigned short *)p = 0xba49; *(void **)(p + 2) = chain;\n"
     "    *(unsigned short *)(p + 10) = 0xbb49; *(void **)(p + 12) = fn;\n"
@@ -5611,10 +5621,10 @@ static char const rt_tramp[] =
     "static void __avcc_trampfree(void *p) { if (p) __avcc_trampnext = p; }\n";
 static char const rt_blocks[] =
     // the blocks runtime, minimal: copies of a block are plain heap copies
-    "void *malloc(unsigned long); void *memcpy(void *, const void *, unsigned long); void free(void *);\n"
+    "void *malloc(__SIZE_TYPE__); void *memcpy(void *, const void *, __SIZE_TYPE__); void free(void *);\n"
     "__attribute__((weak)) char _NSConcreteStackBlock[32], _NSConcreteGlobalBlock[32], _NSConcreteMallocBlock[32];\n"
     "__attribute__((weak)) void *_Block_copy(const void *b) {\n"
-    "    unsigned long n = ((unsigned long *)((void **)b)[3])[1];\n"
+    "    __SIZE_TYPE__ n = ((__SIZE_TYPE__ *)((void **)b)[3])[1];\n"
     "    void **c = memcpy(malloc(n), b, n);\n"
     "    c[0] = _NSConcreteMallocBlock;\n"
     "    return c;\n"
@@ -5625,58 +5635,58 @@ static char const rt_blocks[] =
 static char const rt_big[] =
     // _BitInt wider than 128 bits: little-endian 64-bit limbs; each
     // result is wrapped to its width by __avcc_bi_wrap
-    "typedef unsigned long L;\n"
-    "static void __avcc_bi_wrap(L *r, long n, long bits, int sg) {\n"
-    "    long sh = n*64 - bits;\n"
-    "    if (sh > 0) r[n-1] = sg ? (L)((long)(r[n-1] << sh) >> sh) : r[n-1] << sh >> sh;\n"
+    "typedef unsigned long long L;\n"
+    "static void __avcc_bi_wrap(L *r, long long n, long long bits, int sg) {\n"
+    "    long long sh = n*64 - bits;\n"
+    "    if (sh > 0) r[n-1] = sg ? (L)((long long)(r[n-1] << sh) >> sh) : r[n-1] << sh >> sh;\n"
     "}\n"
-    "static void __avcc_bi_set(L *r, long n, long v, int sg) {\n"
+    "static void __avcc_bi_set(L *r, long long n, long long v, int sg) {\n"
     "    r[0] = v;\n"
-    "    for (long i = 1; i < n; i++) r[i] = sg && v < 0 ? ~0ul : 0;\n"
+    "    for (long long i = 1; i < n; i++) r[i] = sg && v < 0 ? ~0ull : 0;\n"
     "}\n"
-    "static void __avcc_bi_conv(L *r, long n, L const *a, long m, int sg, long bits) {\n"
-    "    L fill = sg && (long)a[m-1] < 0 ? ~0ul : 0;\n"
-    "    for (long i = 0; i < n; i++) r[i] = i < m ? a[i] : fill;\n"
+    "static void __avcc_bi_conv(L *r, long long n, L const *a, long long m, int sg, long long bits) {\n"
+    "    L fill = sg && (long long)a[m-1] < 0 ? ~0ull : 0;\n"
+    "    for (long long i = 0; i < n; i++) r[i] = i < m ? a[i] : fill;\n"
     "    __avcc_bi_wrap(r, n, bits, sg);\n"
     "}\n"
-    "static int __avcc_bi_cmp(L const *a, L const *b, long n, int sg) {\n"
-    "    for (long i = n - 1; i >= 0; i--) {\n"
+    "static int __avcc_bi_cmp(L const *a, L const *b, long long n, int sg) {\n"
+    "    for (long long i = n - 1; i >= 0; i--) {\n"
     "        if (a[i] == b[i]) continue;\n"
-    "        if (i == n - 1 && sg) return (long)a[i] < (long)b[i] ? -1 : 1;\n"
+    "        if (i == n - 1 && sg) return (long long)a[i] < (long long)b[i] ? -1 : 1;\n"
     "        return a[i] < b[i] ? -1 : 1;\n"
     "    }\n"
     "    return 0;\n"
     "}\n"
     // kind 0: left, 1: arithmetic right, 2: logical right
-    "static void __avcc_bi_shift(L *r, L const *a, long k, long n, int kind) {\n"
-    "    L t[n], fill = kind == 1 && (long)a[n-1] < 0 ? ~0ul : 0;\n"
-    "    long q = k / 64, b = k % 64;\n"
-    "    for (long i = 0; i < n; i++) {\n"
-    "        long jl = kind ? i + q : i - q - 1, jh = kind ? i + q + 1 : i - q;\n"
+    "static void __avcc_bi_shift(L *r, L const *a, long long k, long long n, int kind) {\n"
+    "    L t[n], fill = kind == 1 && (long long)a[n-1] < 0 ? ~0ull : 0;\n"
+    "    long long q = k / 64, b = k % 64;\n"
+    "    for (long long i = 0; i < n; i++) {\n"
+    "        long long jl = kind ? i + q : i - q - 1, jh = kind ? i + q + 1 : i - q;\n"
     "        L lo = jl >= 0 && jl < n ? a[jl] : kind ? fill : 0, hi = jh >= 0 && jh < n ? a[jh] : kind ? fill : 0;\n"
     "        t[i] = kind ? lo >> b | hi << 1 << (63 - b) : hi << b | lo >> 1 >> (63 - b);\n"
     "    }\n"
-    "    for (long i = 0; i < n; i++) r[i] = t[i];\n"
+    "    for (long long i = 0; i < n; i++) r[i] = t[i];\n"
     "}\n"
-    "static void __avcc_bi_neg(L *r, long n) {\n"
+    "static void __avcc_bi_neg(L *r, long long n) {\n"
     "    int c = 1;\n"
-    "    for (long i = 0; i < n; i++) { r[i] = ~r[i] + c; c = c && !r[i]; }\n"
+    "    for (long long i = 0; i < n; i++) { r[i] = ~r[i] + c; c = c && !r[i]; }\n"
     "}\n"
     // code: 0 add, 1 subtract, 2 and, 3 or, 4 xor, 5 multiply, 6 divide, 7 remainder
-    "static void __avcc_bi_op(L *r, L const *a, L const *b, long n, int code, int sg) {\n"
+    "static void __avcc_bi_op(L *r, L const *a, L const *b, long long n, int code, int sg) {\n"
     "    L t[n], c = 0;\n"
-    "    for (long i = 0; i < n; i++) t[i] = 0;\n"
+    "    for (long long i = 0; i < n; i++) t[i] = 0;\n"
     "    if (code <= 4) {\n"
-    "        for (long i = 0; i < n; i++) {\n"
+    "        for (long long i = 0; i < n; i++) {\n"
     "            L x = a[i], y = b[i], s;\n"
     "            if (code == 0) { s = x + y; t[i] = s + c; c = s < x || t[i] < s; }\n"
     "            else if (code == 1) { s = x - y; t[i] = s - c; c = x < y || s < c; }\n"
     "            else t[i] = code == 2 ? x & y : code == 3 ? x | y : x ^ y;\n"
     "        }\n"
     "    } else if (code == 5) {\n"
-    "        for (long i = 0; i < n; i++) {\n"
+    "        for (long long i = 0; i < n; i++) {\n"
     "            c = 0;\n"
-    "            for (long j = 0; i + j < n; j++) {\n"
+    "            for (long long j = 0; i + j < n; j++) {\n"
     "                unsigned __int128 p = (unsigned __int128)a[i] * b[j] + t[i+j] + c;\n"
     "                t[i+j] = (L)p;\n"
     "                c = (L)(p >> 64);\n"
@@ -5684,22 +5694,22 @@ static char const rt_big[] =
     "        }\n"
     "    } else {   // magnitudes by shift and subtract, then the signs\n"
     "        L ua[n], ub[n], rem[n];\n"
-    "        int na = sg && (long)a[n-1] < 0, nb = sg && (long)b[n-1] < 0;\n"
-    "        for (long i = 0; i < n; i++) { ua[i] = a[i]; ub[i] = b[i]; rem[i] = 0; }\n"
+    "        int na = sg && (long long)a[n-1] < 0, nb = sg && (long long)b[n-1] < 0;\n"
+    "        for (long long i = 0; i < n; i++) { ua[i] = a[i]; ub[i] = b[i]; rem[i] = 0; }\n"
     "        if (na) __avcc_bi_neg(ua, n);\n"
     "        if (nb) __avcc_bi_neg(ub, n);\n"
-    "        for (long bit = n*64 - 1; bit >= 0; bit--) {\n"
+    "        for (long long bit = n*64 - 1; bit >= 0; bit--) {\n"
     "            __avcc_bi_shift(rem, rem, 1, n, 0);\n"
     "            rem[0] |= ua[bit/64] >> bit%64 & 1;\n"
     "            if (__avcc_bi_cmp(rem, ub, n, 0) >= 0) {\n"
     "                __avcc_bi_op(rem, rem, ub, n, 1, 0);\n"
-    "                t[bit/64] |= 1ul << bit%64;\n"
+    "                t[bit/64] |= 1ull << bit%64;\n"
     "            }\n"
     "        }\n"
-    "        if (code == 7) for (long i = 0; i < n; i++) t[i] = rem[i];\n"
+    "        if (code == 7) for (long long i = 0; i < n; i++) t[i] = rem[i];\n"
     "        if (code == 6 ? na != nb : na) __avcc_bi_neg(t, n);\n"
     "    }\n"
-    "    for (long i = 0; i < n; i++) r[i] = t[i];\n"
+    "    for (long long i = 0; i < n; i++) r[i] = t[i];\n"
     "}\n";
 
 static cp_config *ccfg;
@@ -5826,20 +5836,30 @@ static int treeattr(cp_node *n, char const *name, int depth)
 
 static int inlineonly(cp_sym *s)
 {
-    // GNU's extern inline (gcc's intrinsics are such): never an external definition
-    for (cp_node *d = U->decls; d; d = d->next) {
-        if (d->kind != CP_D_FUNC || !d->list || d->list->sym != s) continue;
-        if (symattr(s, "gnu_inline") || treeattr(d->list, "gnu_inline", 0)) {
+    for (cp_symref *r = s->decls; r; r = r->next) {   // GNU's extern inline (gcc's intrinsics): inline only
+        cp_node *d = r->node ? cp_ancestor(r->node, CP_D_FUNC) : 0;
+        if (d && d->list && (symattr(s, "gnu_inline") || treeattr(d->list, "gnu_inline", 0))) {
             return (d->flags & CP_SC_INLINE) && (d->flags & CP_SC_EXTERN);
         }
     }
-    for (cp_node *d = U->decls; d; d = d->next) {
-        if (d->kind != CP_D_FUNC && d->kind != CP_D_DECL) continue;
-        int mine = 0;
-        for (cp_node *m = d->list; m && !mine; m = m->next) mine = m->kind == CP_D_DECLARATOR && m->sym == s;
-        if (mine && (!(d->flags & CP_SC_INLINE) || (d->flags & CP_SC_EXTERN))) return 0;
+    for (cp_symref *r = s->decls; r; r = r->next) {   // its declarations only
+        cp_node *d = r->node ? cp_ancestor(r->node, CP_D_DECL) : 0;
+        if (!d && r->node) d = cp_ancestor(r->node, CP_D_FUNC);
+        if (!d) continue;
+        if (!(d->flags & CP_SC_INLINE) || (d->flags & CP_SC_EXTERN)) return 0;
     }
     return 1;
+}
+
+// a definition with the gnu_inline attribute (anywhere before its body)
+static int gnuinline(cp_node *d)
+{
+    int32_t end = d->a ? d->a->tok : d->tok;
+    for (int32_t k = d->tok; k >= 0 && k < end && k < U->ntoks; k++) {
+        cp_str t = U->toks[k].text;
+        if ((t.len == 10 && !memcmp(t.data, "gnu_inline", 10)) || (t.len == 14 && !memcmp(t.data, "__gnu_inline__", 14))) return 1;
+    }
+    return 0;
 }
 
 static int compileunit(void)
@@ -5853,7 +5873,8 @@ static int compileunit(void)
     for (cp_node *d = U->decls; d; d = d->next) {
         if (d->kind == CP_D_FUNC && d->list && d->list->sym) {
             cp_sym *s = d->list->sym;
-            int inl = inlineonly(s);
+            // gnu_inline: extern inline is an inline definition only
+            int inl = inlineonly(s) || ((d->flags & CP_SC_INLINE) && (d->flags & CP_SC_EXTERN) && gnuinline(d));
             if (s->linkage != CP_LINK_INTERNAL && !inl) need(s);
             if (symattr(s, "constructor") || symattr(s, "destructor") || symattr(s, "used")) need(s);
         } else if (d->kind == CP_D_DECL) {
@@ -6076,6 +6097,58 @@ static void writedeps(char const *obj)
 static av_jit *jitimage;   // -run: its destructors run at exit
 static void jitfini(void) { av_jit_ctors(jitimage, 1); }
 
+// Windows: anvil's PE linker with mingw-w64's libraries (the C runtime,
+// UCRT through libmsvcrt.a, kernel32, libgcc, -l ones), its built-in entry
+static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *libs, Strs *ldirs,
+                   char *out, int shared, char *sonm)
+{
+    char const *cc = getenv("AVCC_WINCC") ? getenv("AVCC_WINCC") : "x86_64-w64-mingw32-gcc";
+    static char const *const std[] = {"mingw32", "mingwex", "msvcrt", "pthread", "kernel32", "user32", "advapi32", "shell32"};
+    int n0 = (int)(sizeof std / sizeof std[0]);
+    av_str *all = xalloc(sizeof(av_str) * (size_t)(nob + n0 + libs->n + 1));
+    int n = 0;
+    for (int k = 0; k < nob; k++) all[n++] = objbytes[k];
+    for (int k = 0; k < n0 + libs->n + 1; k++) {
+        char const *l = k < n0 ? std[k] : k < n0 + libs->n ? libs->v[k - n0] : 0;
+        if (k >= n0 && l && (!strcmp(l, "c") || !strcmp(l, "m") || !strcmp(l, "pthread"))) continue;
+        char *f = 0;
+        for (int d = 0; l && d < ldirs->n && !f; d++) {
+            char *p = fmt("%s/lib%s.a", ldirs->v[d], l);
+            FILE *t = fopen(p, "rb");
+            if (t) { fclose(t); f = p; }
+        }
+        if (!f) {   // ask the compiler where its library is
+            FILE *p = popen(l ? fmt("%s -print-file-name=lib%s.a", cc, l) : fmt("%s -print-libgcc-file-name", cc), "r");
+            char line[4096] = {0};
+            if (p && fgets(line, sizeof line, p)) line[strcspn(line, "\n")] = 0;
+            if (p) pclose(p);
+            if (strchr(line, '/')) f = xstrdup(line, strlen(line));
+        }
+        av_str b = f ? av_readfile(aa, f) : (av_str){0, 0};
+        if (!b.data) {
+            fprintf(stderr, "avcc: cannot find %s for Windows\n", l ? fmt("lib%s.a", l) : "libgcc.a");
+            return 1;
+        }
+        all[n++] = b;
+    }
+    av_linkopts lo = {0};
+    lo.objs = all;
+    lo.nobjs = n;
+    lo.shared = shared;
+    char const *name = out ? out : shared ? "a.dll" : "a.exe";
+    if (shared) {
+        char const *base = strrchr(name, '/');
+        lo.soname = avs(sonm ? sonm : base ? (char *)base + 1 : (char *)name);
+    }
+    av_str x = av_link(aa, last, &lo);
+    if (!x.data) return av_printerrors(last) ? 1 : 1;
+    if (!av_writefile(name, x, 1)) {
+        fprintf(stderr, "avcc: cannot write %s\n", name);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
@@ -6101,13 +6174,19 @@ int main(int argc, char **argv)
             continue;
         }
         // queries that configure scripts and build systems make
-        if (!strcmp(a, "-dumpmachine")) { puts(a64 ? "aarch64-unknown-linux-gnu" : "x86_64-pc-linux-gnu"); return 0; }
+        if (!strcmp(a, "-dumpmachine")) {
+            puts(a64 ? "aarch64-unknown-linux-gnu" : win ? "x86_64-w64-mingw32" : "x86_64-pc-linux-gnu");
+            return 0;
+        }
         if ((!strcmp(a, "-target") && i + 1 < argc) || !strncmp(a, "--target=", 9)) {
             char *t = a[1] == '-' ? a + 9 : argv[++i];
+            win = 0;
             if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
-            else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) a64 = 0;
-            else {
-                fprintf(stderr, "avcc: unsupported target %s (x86_64 or aarch64)\n", t);
+            else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) {
+                a64 = 0;
+                win = strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32");
+            } else {
+                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu or aarch64)\n", t);
                 return 2;
             }
             continue;
@@ -6244,8 +6323,23 @@ int main(int argc, char **argv)
     av_module *last = 0;
     // the host configuration (asks cc for its macros) once for all files
     cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
-    // no MMX macros: the __m64 builtins are not compiled
-    if (!a64) {
+    // no MMX macros (the __m64 builtins are not compiled); for Windows no
+    // SSE ones either (vectors are aggregates there: no intrinsics)
+    if (win) {
+        // mingw-w64's predefined macros and headers, from its gcc (or
+        // AVCC_WINCC); LLP64 types
+        push(&ppargs, "--cc");
+        push(&ppargs, getenv("AVCC_WINCC") ? getenv("AVCC_WINCC") : "x86_64-w64-mingw32-gcc");
+        push(&ppargs, "--target");
+        push(&ppargs, "llp64");
+        push(&ppargs, "-mno-mmx");
+        push(&ppargs, "-mno-sse");
+        push(&ppargs, "-mno-sse2");
+        if (run || asms.n) {
+            fprintf(stderr, "avcc: -target x86_64-windows-gnu makes objects, executables and DLLs (no -run or assembly)\n");
+            return 2;
+        }
+    } else if (!a64) {
         push(&ppargs, "-mno-mmx");
     } else {
         // AArch64's predefined macros and headers: from clang for that
@@ -6306,6 +6400,7 @@ int main(int argc, char **argv)
         if (getenv("AVCC_OPTLAST")) av_optlast_ = atoi(getenv("AVCC_OPTLAST"));
         M = av_new(&aa);
         if (a64) av_target(M, AV_AARCH64);
+        if (win) av_target(M, AV_X86_64_WIN);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
         if (!a64) av_cpu(M, cpufeat);
         av_pic(M, pic || shared);
@@ -6398,7 +6493,9 @@ int main(int argc, char **argv)
     if (!last) {
         last = av_new(&aa);
         if (a64) av_target(last, AV_AARCH64);
+        if (win) av_target(last, AV_X86_64_WIN);
     }
+    if (win) return winlink(&aa, last, objbytes, nob, &libs, &ldirs, out, shared, sonm);
     if (a64) {   // no C library: the objects alone, anvil's _start unless -nostdlib
         av_linkopts lo = {0};
         lo.nodynamic = 1;
