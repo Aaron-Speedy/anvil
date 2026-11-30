@@ -711,6 +711,11 @@ static int nvlasp, brkh, conth;   // and the depth a break/continue returns to
 typedef struct { av_val fn, addr; cp_node *blk, *fin; } Cleanup;   // fin: a __finally block
 static Cleanup cln[512];
 static cp_node *curblk;   // the innermost block or for statement being compiled
+// VLAs allocated so far in the blocks being compiled, with the stack before
+// each: a goto to a label they do not reach gives their space back
+typedef struct { cp_node *blk; int32_t tok; av_val sp; } Vla;
+static Vla vlas[256];
+static int nvlas;
 static int ncln, brkc, contc;
 static av_label leavelbl;   // __leave: the end of the __try block
 static int leavec;
@@ -3421,6 +3426,7 @@ static void localdecl(cp_node *d)
         if (isvla(t)) {
             evalvla(m->type);
             l->mem = 1;
+            if (nvlas < 256) vlas[nvlas++] = (Vla){curblk, m->tok, av_stacksave(F)};
             l->v = av_alloca(F, sizeval(t, m), 16);
         } else if (curenv && mapget(&curenv->off, s)) {   // used by nested functions
             evalvla(m->type);
@@ -3738,12 +3744,13 @@ static void stmt(cp_node *s)
     case CP_S_COMPOUND: {
         int vla = hasvla(s) && nvlasp < 256;
         if (vla) vlasp[nvlasp++] = av_stacksave(F);
-        int mark = ncln;
+        int mark = ncln, vmark = nvlas;
         cp_node *outer = curblk;
         curblk = s;
         for (cp_node *x = s->list; x; x = x->next) stmt(x);
         runcleanups(mark);
         ncln = mark;
+        nvlas = vmark;
         curblk = outer;
         if (vla) av_stackrestore(F, vlasp[--nvlasp]);
         return;
@@ -3834,6 +3841,9 @@ static void stmt(cp_node *s)
             int i = 0;   // the cleanups of statements not around the label run
             while (i < ncln && encloses(cln[i].blk, s->ref)) i++;
             runcleanups(i);
+            int v = 0;   // VLAs before the label in blocks around it stay
+            while (v < nvlas && encloses(vlas[v].blk, s->ref) && vlas[v].tok < s->ref->tok) v++;
+            if (v < nvlas) av_stackrestore(F, vlas[v].sp);
             av_jmp(F, lbl(s->ref));
         } else error(s, "goto to an unknown label");
         deadend();
@@ -4077,7 +4087,7 @@ static void blockfn(Block *b)
     mapclear(&vlasz);
     returns_twice = 0;
     nvlasp = brkh = conth = 0;
-    ncln = brkc = contc = 0;
+    ncln = brkc = contc = nvlas = 0;
     curblk = 0;
     curenv = 0;
     chainv = AV_NONE;
@@ -4298,7 +4308,7 @@ static void funcdef(cp_node *d)
     mapclear(&asmmem);
     returns_twice = 0;
     nvlasp = brkh = conth = 0;
-    ncln = brkc = contc = 0;
+    ncln = brkc = contc = nvlas = 0;
     curblk = 0;
     cp_walk(d->a, prescan, 0);
     loc(d);
