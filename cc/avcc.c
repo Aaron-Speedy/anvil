@@ -36,7 +36,11 @@
 // types them, which for fields wider than int differs from gcc.
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
+#ifdef AVCC_CPARSE   // another cparse: cc -DAVCC_CPARSE='"path/cparse.h"'
+#include AVCC_CPARSE
+#else
 #include "../../cparse/cparse.h"
+#endif
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"

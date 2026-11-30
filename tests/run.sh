@@ -7,6 +7,7 @@
 #   CTS=dir       a c-testsuite checkout (for avcc)
 #   TCC=dir       a tcc source tree (its tests2, for avcc)
 #   CSMITH=dir    a csmith install (bin/csmith, include/), for avcc
+#   CPARSE_H=file another cparse.h to build avcc with (default ../cparse)
 cd "$(dirname "$0")/.." || exit 1
 full=0; [ "$1" = full ] && full=1
 T=${TMPDIR:-/tmp}/anvil-run.$$
@@ -64,7 +65,8 @@ fi
 
 # the C compiler demo
 if [ -f ../cparse/cparse.h ]; then
-    cc -std=c99 -O2 -w -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
+    # CPARSE_H=path: build avcc against that cparse.h instead
+    cc -std=c99 -O2 -w ${CPARSE_H:+"-DAVCC_CPARSE=\"$CPARSE_H\""} -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
     cc/tests/gdb.sh $T/avcc > $T/cgdb 2>&1; note "avcc: gdb" "$(last $T/cgdb | sed 's/avcc gdb tests: //')"
     if [ -n "$CTS" ]; then cc/tests/ctestsuite.sh $T/avcc $CTS > $T/cts 2>&1; note "avcc: c-testsuite" "ok: $(last $T/cts)"; fi
     if [ -n "$TCC" ]; then cc/tests/tcctests.sh $T/avcc $TCC > $T/tcc 2>&1; note "avcc: tcc tests2" "ok: $(last $T/tcc)"; fi
