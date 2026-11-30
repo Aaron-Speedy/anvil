@@ -2,7 +2,8 @@
 
 Each entry has a minimal reproduction, its state, and what avcc does about
 it. The first ones are fixed in cparse commit 41c6b07 ("Fix bugs found by
-avcc"), the last two on cparse's branch avcc-fixes (a42b2ad, d2d24f5), each
+avcc"), the last three on cparse's branch avcc-fixes (a42b2ad, d2d24f5, 7530bec
+with 2b79187), each
 with a regression test in cparse's own tests. Until that branch is merged,
 build avcc against it with -DAVCC_CPARSE='"path/cparse.h"' (tests/run.sh:
 CPARSE_H=path).
@@ -106,3 +107,11 @@ enum { in = 0 };
 if (sizeof(enum { in = 1 })) f();
 _Static_assert(in == 0, "");
 ```
+
+## typeof_unqual of an array keeps its elements' qualifiers
+
+Fixed (7530bec; tests/cases/c23.c). An array type's qualifiers are its
+elements' (C23), so `typeof_unqual(const int[2][3])` is `int[2][3]`; the
+copy is a new type, and a VLA's semantic type now keeps its length
+expression (2b79187), which avcc uses to find the length of either. From
+tcc's tests2/156_typeof_unqual.c.
