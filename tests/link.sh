@@ -234,6 +234,12 @@ for f in -fpie -fno-pie -fPIC; do
 done
 ck "IFUNC in the JIT is an error" sh -c "! $AVCC ifn.o -run ifm.c 2>/dev/null && $AVCC ifn.o -run ifm.c 2>&1 | grep -q 'IFUNC answer is not supported by the JIT'"
 
+# An .eh_frame terminator in the middle (crtend.o) hides no FDE
+echo 'int f2(int x) { return x + 1; }' > f2.c && gcc -c f2.c
+echo 'int f2(int); int main(void) { return f2(-1); }' > fm.c
+ck ".eh_frame terminators" sh -c "$AVCC -o fe fm.c \$(gcc -print-file-name=crtend.o) f2.o && ./fe && $AVCC -o fe2 fm.c f2.o &&
+    [ \"\$(readelf -x .eh_frame_hdr fe | sed -n 3p | awk '{print \$4}')\" = \"\$(readelf -x .eh_frame_hdr fe2 | sed -n 3p | awk '{print \$4}')\" ]"
+
 rm -rf $T
 echo "link tests: $pass passed, $fail failed"
 [ $fail = 0 ]

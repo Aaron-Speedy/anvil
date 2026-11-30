@@ -13180,8 +13180,15 @@ static b32 av_linkprep_(av_image *L)
             } else {
                 while (d->b.len % s->align) av_put1_(m, &d->b, d->flags & SHF_EXECINSTR ? 0xcc : 0);
                 s->outoff = d->b.len;
+                iz len = s->b.len;
+                for (iz k = 0; s->out == LS_EHFRAME && k + 4 <= len;) {
+                    u64 n = av_rd_((u8 *)s->b.data + k, 4);
+                    if (!n) len = k;   // a terminator (crtend.o's) would hide what follows
+                    else if (n > (u64)(len - k - 4)) break;
+                    else k += 4 + (iz)n;
+                }
                 if (s->type == SHT_NOBITS) av_putz_(m, &d->b, s->size);
-                else av_put_(m, &d->b, s->b.data, s->b.len);
+                else av_put_(m, &d->b, s->b.data, len);
             }
             if (pass == 3) {   // the extent of each named section
                 i32 gs = av_findgsym_(L, av_concat_(m, S("__start_"), s->name));
