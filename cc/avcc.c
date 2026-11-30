@@ -4868,6 +4868,7 @@ int main(int argc, char **argv)
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
     char *out = 0;
     int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
+    int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -4910,6 +4911,14 @@ int main(int argc, char **argv)
             if (!found || endswith(found, ".so")) push(&libs, l);
         }
         else if (!strncmp(a, "-L", 2)) push(&ldirs, a[2] ? a + 2 : argv[++i]);
+        else if (!strncmp(a, "-Wl,", 4)) {   // the linker options avcc knows
+            for (char *o = a + 4; *o;) {
+                size_t n = strcspn(o, ",");
+                if (n == 11 && !strncmp(o, "--as-needed", n)) asneeded = 1;
+                if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
+                o += n + (o[n] == ',');
+            }
+        }
         else if (!strncmp(a, "-I", 2) || !strncmp(a, "-D", 2) || !strncmp(a, "-U", 2)) {
             push(&ppargs, a);
             if (!a[2] && i + 1 < argc) push(&ppargs, argv[++i]);
@@ -5150,6 +5159,7 @@ int main(int argc, char **argv)
     }
     av_linkopts lo = {0};
     lo.nodynamic = isstatic;
+    lo.asneeded = asneeded;
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;
     lo.nobjs = nob;

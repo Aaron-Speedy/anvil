@@ -62,6 +62,12 @@ X
 echo 'int x = 42; int *px(void) { return &x; }' > r2.c
 ck "GOTPCRELX relaxed" sh -c "$AVCC -o r r1.c r2.c && ./r && objdump -d r | grep -q 'lea .*<x>' && ! objdump -d r | grep -q 'mov .*<x>'"
 
+# As needed: libm only when something calls into it
+echo 'int main(void) { return 0; }' > e.c
+printf '#include <math.h>\nint main(int c, char **v) { return cos(c - 1.0) != 1; }\n' > m.c
+ck "as needed" sh -c "$AVCC -o e e.c && ! readelf -d e | grep -q libm && $AVCC -o m m.c && ./m && readelf -d m | grep -q libm &&
+    $AVCC -Wl,--no-as-needed -o e e.c && readelf -d e | grep -q libm"
+
 rm -rf $T
 echo "link tests: $pass passed, $fail failed"
 [ $fail = 0 ]

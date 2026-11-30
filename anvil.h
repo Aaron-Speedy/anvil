@@ -473,6 +473,8 @@ typedef struct {
     av_str const *alsobytes;   // more libraries that define symbols (the
     int32_t       nalso;       // dynamic loader, libgcc_s), not DT_NEEDED
     int32_t       nodynamic;   // static only: anything undefined is an error
+    int32_t       asneeded;    // with libbytes: leave out the libs that define
+                               // no import (ld --as-needed)
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -12516,7 +12518,8 @@ struct av_image {
     av_str      interp;
     av_str const *libs; i32 nlibs;
     av_str const *libbytes, *alsobytes; i32 nalso;   // to check imports and find versions
-    b32         nodynamic;
+    b32         nodynamic, asneeded;
+    i32         nneeded;    // DT_NEEDED entries
     i32           nverneed;
     u64         size, textsize, rend, rxend;
     iz          pltfde;
@@ -13124,6 +13127,7 @@ static b32 av_linkprep_(av_image *L)
                 "__divdc3", "__divxc3"};
             for (i32 k = 0; k < countof(h); k++) gcc |= av_eq_(n, av_cstr_(h[k]));
         }
+        i32 nlibs0 = L->nlibs;   // libs given (the ones as-needed applies to)
         if (gcc) {
             av_str *nl = NEW(m, L->nlibs + 2, av_str);
             for (i32 i = 0; i < L->nlibs; i++) nl[i] = L->libs[i];
@@ -13236,11 +13240,21 @@ static b32 av_linkprep_(av_image *L)
         av_putz_(m, &ls[LS_RELADYN].b, 24*(iz)L->ndrel);
         ls[LS_RELADYN].align = 8;
         // .dynamic: filled in after layout, sized now
-        i32 ndyn = (L->nlibs ? L->nlibs : 1) + 20;
+        b32 *used = NEW(m, L->nlibs + 1, b32);
+        for (i32 i = 0; i < L->nlibs; i++) used[i] = !L->asneeded || i >= nlibs0;
+        for (i32 d = 0; d < L->ndyn; d++) {
+            i32 lib = L->g[L->dyns[d]].lib;
+            if (lib >= 0 && lib < L->nlibs) used[lib] = 1;
+        }
+        if (!L->nlibs) used[0] = 1;
+        L->nneeded = 0;
+        for (i32 i = 0; i < (L->nlibs ? L->nlibs : 1); i++) L->nneeded += used[i];
+        i32 ndyn = L->nneeded + 20;
         av_putz_(m, &ls[LS_DYNAMIC].b, 16*(iz)ndyn);
         ls[LS_DYNAMIC].align = 8;
-        for (i32 i = 0; i < (L->nlibs ? L->nlibs : 1); i++) {
-            u8 *e = ls[LS_DYNAMIC].b.data + 16*i;
+        for (i32 i = 0, j = 0; i < (L->nlibs ? L->nlibs : 1); i++) {
+            if (!used[i]) continue;
+            u8 *e = ls[LS_DYNAMIC].b.data + 16*j++;
             e[0] = 1;   // DT_NEEDED
             for (i32 k = 0; k < 4; k++) e[8 + k] = (u8)(needed[i] >> (8*k));
         }
@@ -13530,7 +13544,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
             av_wr_(e + 8, (u64)d->dyn << 32 | d->type, 8);
             av_wr_(e + 16, d->add == 0xffffffff ? 0 : (u64)d->add, 8);
         }
-        u8 *e = ls[LS_DYNAMIC].b.data + 16*(L->nlibs ? L->nlibs : 1);
+        u8 *e = ls[LS_DYNAMIC].b.data + 16*L->nneeded;
         u64 tags[][2] = {
             {4, base + ls[LS_HASH].addr}, {5, base + ls[LS_DYNSTR].addr},
             {6, base + ls[LS_DYNSYM].addr}, {10, (u64)ls[LS_DYNSTR].b.len}, {11, 24},
@@ -14191,6 +14205,7 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         L->alsobytes = opt->alsobytes;
         L->nalso = opt->nalso;
         L->nodynamic = opt->nodynamic != 0;
+        L->asneeded = opt->asneeded && opt->libbytes;
         L->nlibs = opt->nlibs;
         L->interp = opt->interp.len ? opt->interp : S("/lib64/ld-linux-x86-64.so.2");
         L->dynamic = opt->nlibs > 0;
