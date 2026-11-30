@@ -5,7 +5,8 @@ small API and get x86-64 machine code out of it in three ways: run it in
 process, write an ELF object for the system linker, or link an executable
 with its own linker. It targets Linux and the System V ABI, so the code it
 makes calls C and is called by C, structs and varargs included. Give it
-source locations and gdb can step through the result.
+source locations and gdb can step through the result. It also makes
+AArch64 code (AAPCS64), as objects and static executables.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -98,6 +99,15 @@ I/O, and the JIT (mmap, dlsym).
   exceptions cross JIT code, and debug information registered with gdb
   through its JIT interface. Modules compile and load in parallel
   threads, each with its own arena.
+- A second target, AArch64 Linux (`av_target`): the same IR, optimizer
+  and allocator with an AArch64 encoder and code generator behind them.
+  Calls follow AAPCS64 (floats and homogeneous float aggregates in v0-v7,
+  structs over 16 bytes by reference, sret in x8, the static chain in x18,
+  Linux's varargs with their five-field `va_list`); thread-locals by local
+  or initial exec through `tpidr_el0`; atomics as LDAXR/STLXR loops, LDAR,
+  STLR; `.eh_frame` and DWARF for it. `av_object` writes AArch64 objects,
+  and the linker makes static executables of them and of clang's (anvil's
+  `_start` sets up the thread pointer and TLS block itself).
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.
@@ -150,6 +160,12 @@ and leaves out the frame pointer where nothing needs it. See
   inputs kept as regressions.
 - gdb sessions: breakpoints, backtraces, stepping, locals.
 - The linker on gcc's objects and glibc (`tests/link.sh`, through avcc).
+- AArch64 under qemu-aarch64 (`tests/a64.sh`, with clang for the C
+  halves and a tiny freestanding runtime, `tests/a64rt.c`): the random
+  programs at each optimization level must print what the x86-64 build
+  prints, the random ABI tests must agree with clang's AAPCS64 in all four
+  pairings (linked by anvil and by ld.lld), a hand-written module runs the
+  same on both targets, and its code all decodes (llvm-objdump).
 
 ## A C compiler
 
@@ -181,7 +197,13 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
 
 ## Limits
 
-- One target: x86-64 Linux, System V ABI, ELF.
+- Two targets, both Linux ELF: x86-64 (System V ABI) and AArch64
+  (AAPCS64). On AArch64: no JIT (it runs on the host, x86-64), static
+  executables only (no dynamic linking or shared libraries), no inline
+  assembly, no `long double` (`AV_F80` is an error: AArch64's is IEEE
+  quad), no constructors run by anvil's own `_start`, and conditional
+  branches within a function's first megabyte of reach (a larger
+  function is an error).
 - No AVX code generation, so x86 SIMD intrinsics (`__builtin_ia32_*`)
   are not compiled; GNU vector code is, lane by lane.
 - The JIT does not take IFUNCs or general dynamic thread-locals from gcc
