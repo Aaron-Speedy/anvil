@@ -106,8 +106,9 @@ I/O, and the JIT (mmap, dlsym).
   Linux's varargs with their five-field `va_list`); thread-locals by local
   or initial exec through `tpidr_el0`; atomics as LDAXR/STLXR loops, LDAR,
   STLR; `.eh_frame` and DWARF for it. `av_object` writes AArch64 objects,
-  and the linker makes static executables of them and of clang's (anvil's
-  `_start` sets up the thread pointer and TLS block itself).
+  and the linker makes static executables of them and of clang's (TLS
+  descriptors relaxed to local exec; anvil's `_start` sets up the thread
+  pointer and TLS block itself).
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.

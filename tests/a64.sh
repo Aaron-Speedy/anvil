@@ -85,6 +85,10 @@ if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/d
                 cmp -s $T/want $T/got || { note "avcc -target aarch64 -O$o $n: differs"; head -3 $T/lerr; }
         done
     done
+    # clang -fPIC objects reach thread-locals by TLS descriptors: relaxed
+    printf 'int printf(const char *, ...);\nextern _Thread_local int x;\n_Thread_local int y = 3, x = 40;\nint main(void) { x++; printf("%%d\\n", x + y); return 0; }\n' > $T/td.c
+    $CL -O1 -fPIC -c -o $T/td.o $T/td.c && $T/avcc -target aarch64 -o $T/td $T/td.o $T/rt.o &&
+        [ "$(timeout 10 $Q $T/td)" = 44 ] || note "TLS descriptors"
     # gdb through qemu's stub: a breakpoint, the backtrace, arguments
     if command -v gdb > /dev/null && gdb -batch -ex 'set architecture aarch64' > /dev/null 2>&1; then
         printf 'int leaf(int x) { return x * 3; }\nint mid(int a, int b) {\n    return leaf(a) + b;\n}\nint main(void) { return mid(4, 5) != 17; }\n' > $T/g.c
