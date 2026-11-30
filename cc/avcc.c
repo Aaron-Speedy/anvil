@@ -51,6 +51,7 @@
 static cp_unit *U;
 static av_module *M;
 static int optlevel;
+static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
@@ -5062,6 +5063,33 @@ int main(int argc, char **argv)
             depphony = 1;
         } else if (!strncmp(a, "-O", 2)) {
             optlevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : 2;
+        } else if (!strncmp(a, "-march=", 7) || !strncmp(a, "-m", 2)) {
+            // CPU features (code generation only: no __AVX2__ and the like,
+            // which would select intrinsics avcc does not compile)
+            static struct { char const *name; int set; } const fl[] = {
+                {"-march=native", -1},
+                {"-march=x86-64-v2", AV_POPCNT|AV_SSE41},
+                {"-march=x86-64-v3", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=x86-64-v4", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=haswell", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=skylake", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=znver2", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=x86-64", 0},
+                {"-mpopcnt", AV_POPCNT}, {"-msse4.1", AV_SSE41}, {"-msse4.2", AV_SSE41|AV_POPCNT},
+                {"-mlzcnt", AV_LZCNT}, {"-mbmi", AV_LZCNT}, {"-mbmi2", AV_BMI2}, {"-mavx", AV_AVX|AV_SSE41},
+                {"-mavx2", AV_AVX|AV_AVX2|AV_SSE41}, {"-mfma", AV_FMA|AV_AVX|AV_SSE41},
+            };
+            for (int k = 0; k < (int)(sizeof fl / sizeof fl[0]); k++) {
+                if (strcmp(a, fl[k].name)) continue;
+                if (fl[k].set < 0) cpufeat = av_hostcpu();
+                else if (!strncmp(a, "-march=", 7)) cpufeat = fl[k].set;
+                else cpufeat |= fl[k].set;
+            }
+            if (!strncmp(a, "-mno-", 5)) {
+                char b[64];
+                snprintf(b, sizeof b, "-m%s", a + 5);
+                for (int k = 0; k < (int)(sizeof fl / sizeof fl[0]); k++) if (!strcmp(b, fl[k].name)) cpufeat &= ~fl[k].set;
+            }
         } else if (!strcmp(a, "-fno-strict-aliasing")) {
             strictalias = 0;
         } else if (!strcmp(a, "-fstrict-aliasing")) {
@@ -5148,6 +5176,7 @@ int main(int argc, char **argv)
         if (getenv("AVCC_OPTLAST")) av_optlast_ = atoi(getenv("AVCC_OPTLAST"));
         M = av_new(&aa);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
+        av_cpu(M, cpufeat);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
