@@ -12089,6 +12089,249 @@ static void av_taildup_(av_module *m, av_fn *f)
     f->nins = n;
 }
 
+// Live-range splitting around innermost loops: each value a loop uses
+// that lives into it gets a copy of its own for the loop (made before the
+// header; copied back on the way out when the loop sets it), so the
+// allocator can keep the copy in a register for the loop while the
+// long-lived original stays in memory. Copies that land in one register
+// cost nothing (moves to themselves are not emitted).
+static void av_splitloops_(av_cg *g, av_module *m, av_fn *f)
+{
+    i32 n = f->nins, nv0 = f->nvals, nl0 = f->nlbls;
+    // label -> index, or -1 (also for the labels made here: at most two
+    // per instruction)
+    i32 *at = NEW(m, nl0 + 2*n + 8, i32);
+    for (i32 l = 0; l < nl0 + 2*n + 8; l++) at[l] = -1;
+    for (i32 i = 0; i < n; i++) {
+        if (f->ins[i].op == O_LABEL) at[f->ins[i].imm] = i;
+        if (f->ins[i].op == O_ASM) return;
+    }
+    // loops: a jump back to header h from as far as spanend[h]
+    i32 *spanend = NEW(m, n + 1, i32);
+    for (i32 i = 0; i < n; i++) spanend[i] = -1;
+    b32 any = 0;
+    for (i32 i = 0; i < n; i++) {
+        av_ins *in = &f->ins[i];
+        i32 tg[2], nt = 0;
+        if (in->op == O_JMP) tg[nt++] = (i32)in->imm;
+        if (in->op == O_BR) { tg[nt++] = in->b; tg[nt++] = (i32)in->imm; }
+        for (i32 k = 0; k < nt; k++) {
+            i32 h = at[tg[k]];
+            if (h >= 0 && h < i && i > spanend[h]) { spanend[h] = i; any = 1; }
+        }
+    }
+    // loops that are innermost (no header inside) and small
+    any = 0;
+    for (i32 h = 0; h < n && !any; h++) {
+        i32 e = spanend[h];
+        if (e < 0 || e - h > 300) continue;
+        any = 1;
+        for (i32 i = h + 1; i <= e && any; i++) any = spanend[i] < 0;
+    }
+    if (!any || f->nvals < 2*AV_NINTREGS) return;
+    // the live sets, to see where registers may run short
+    if (!av_blocks_(g)) return;
+    av_liveness_(g);
+    // where each label is jumped to from: the first and last jump, and
+    // whether a jump table names it
+    i32 *jlo = NEW(m, nl0 + 1, i32), *jhi = NEW(m, nl0 + 1, i32);
+    u8 *jsw = NEW(m, nl0 + 1, u8);
+    for (i32 l = 0; l < nl0; l++) { jlo[l] = n; jhi[l] = -1; }
+    for (i32 i = 0; i < n; i++) {
+        av_ins *in = &f->ins[i];
+        i32 tg[2], nt = 0;
+        if (in->op == O_JMP) tg[nt++] = (i32)in->imm;
+        if (in->op == O_BR) { tg[nt++] = in->b; tg[nt++] = (i32)in->imm; }
+        if (in->op == O_SWITCH) {
+            i64 nc = f->pool[in->imm];
+            for (i64 c = 0; c < nc; c++) jsw[f->pool[in->imm + 2 + 2*c]] = 1;
+            jsw[in->b] = 1;
+        }
+        for (i32 k = 0; k < nt; k++) {
+            if (i < jlo[tg[k]]) jlo[tg[k]] = i;
+            if (i > jhi[tg[k]]) jhi[tg[k]] = i;
+        }
+    }
+    // values that are floats, as a bitset over the allocator's numbering
+    i32 nw = (g->nrv + 63) / 64;
+    u64 *fl = NEW(m, nw + 1, u64);
+    for (i32 d = 0; d < g->nrv; d++) if (av_isflt_(f->vals[g->rv[d]].type)) fl[d >> 6] |= (u64)1 << (d & 63);
+    typedef struct { i32 v, nv; b32 set; } av_spair;
+    typedef struct { i32 h, pre, p0, p1; } av_sloop;
+    typedef struct { i32 lbl, to, p0, p1; } av_sexit;
+    av_spair *pr = 0; i32 npr = 0, cpr = 0;
+    av_sloop *lp = 0; i32 nlp = 0, clp = 0;
+    av_sexit *ex = 0; i32 nex = 0, cex = 0;
+    i32 *stamp = NEW(m, nv0, i32), *idx = NEW(m, nv0, i32);
+    for (i32 h = 0; h < n; h++) {
+        i32 e = spanend[h];
+        if (e < 0 || e - h > 300 || f->ins[h].op != O_LABEL) continue;
+        // only where registers may run short: many values live into it
+        i32 hb = g->lblk[f->ins[h].imm];
+        if (hb < 0) continue;
+        i32 ni = 0, nx = 0;
+        for (i32 w = 0; w < nw; w++) {
+            u64 x = g->blk[hb].in[w];
+            for (u64 y = x & ~fl[w]; y; y &= y - 1) ni++;
+            for (u64 y = x & fl[w]; y; y &= y - 1) nx++;
+        }
+        if (ni < AV_NINTREGS - 2 && nx < AV_NFLTREGS - 2) continue;
+        b32 ok = !jsw[f->ins[h].imm];
+        for (i32 i = h + 1; i <= e && ok; i++) {
+            av_ins *in = &f->ins[i];
+            ok = spanend[i] < 0 && in->op != O_SWITCH;
+            // no way in but the header
+            if (ok && in->op == O_LABEL) ok = !jsw[in->imm] && jlo[in->imm] >= h && jhi[in->imm] <= e;
+        }
+        // nor through the blocks of copies on earlier loops' ways out
+        for (i32 k = 0; k < nex && ok; k++) ok = at[ex[k].to] <= h || at[ex[k].to] > e;
+        if (!ok) continue;
+        // the values: used in the loop, and either set nowhere in it or used
+        // before they are set (in layout order: they live in)
+        i32 p0 = npr, st = h + 1;
+        for (i32 i = h; i <= e; i++) {
+            av_ins *in = &f->ins[i];
+            av_uslots u;
+            av_uslots_(f, in, &u);
+            for (i32 q = 0; q < u.n + u.np; q++) {
+                i32 v = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
+                if (v <= 0 || v >= nv0 || f->vals[v].kind != V_REG || stamp[v] == st) continue;
+                av_type t = f->vals[v].type;
+                stamp[v] = st;
+                idx[v] = -1;
+                if (t == AV_F80 || t == AV_I128 || av_isagg_(t)) continue;
+                av_spair *x = PUSH(m, pr, npr, cpr);
+                x->v = v;
+                x->nv = av_newval_(f, t, V_REG);
+                x->set = 0;
+                idx[v] = npr - 1;
+            }
+            i32 d = av_odef_(f, in);
+            if (d > 0 && d < nv0) {
+                if (stamp[d] != st) { stamp[d] = st; idx[d] = -1; }   // set before used: a loop temporary
+                else if (idx[d] >= 0) pr[idx[d]].set = 1;
+            }
+        }
+        // a value the loop only reads and that lives on after it would be
+        // live twice in the loop (copy and original): left alone
+        for (i32 k = p0; k < npr; k++) {
+            if (pr[k].set) continue;
+            i32 d = g->dense[pr[k].v];
+            b32 after = d < 0;
+            for (i32 i = h; i <= e && !after; i++) {
+                av_ins *in = &f->ins[i];
+                for (i32 t = 0; t < 2 && !after; t++) {
+                    if (in->op != O_BR && (in->op != O_JMP || t)) continue;
+                    i32 to = in->op == O_BR && !t ? in->b : (i32)in->imm;
+                    if (at[to] >= h && at[to] <= e) continue;
+                    i32 bk = to < f->nlbls && to < nl0 ? g->lblk[to] : -1;
+                    after = bk < 0 || av_bitget_(g->blk[bk].in, d);
+                }
+            }
+            if (after) idx[pr[k].v] = -1;
+        }
+        {   // drop them from the list
+            i32 w = p0;
+            for (i32 k = p0; k < npr; k++) if (idx[pr[k].v] >= 0) { pr[w] = pr[k]; idx[pr[w].v] = w; w++; }
+            npr = w;
+        }
+        if (npr == p0) continue;
+        // rename inside
+        for (i32 i = h; i <= e; i++) {
+            av_ins *in = &f->ins[i];
+            av_uslots u;
+            av_uslots_(f, in, &u);
+            #define REN(x) ((x) > 0 && (x) < nv0 && stamp[x] == st && idx[x] >= 0 ? pr[idx[x]].nv : (x))
+            for (i32 q = 0; q < u.n; q++) *u.v[q] = REN(*u.v[q]);
+            for (i32 q = 0; q < u.np; q++) u.pp[q] = REN((i32)u.pp[q]);
+            i32 d = av_odef_(f, in);
+            if (d) in->dst = REN(d);
+            #undef REN
+        }
+        av_sloop *L = PUSH(m, lp, nlp, clp);
+        L->h = h;
+        L->pre = av_newlbl_(f);
+        L->p0 = p0;
+        L->p1 = npr;
+        // jumps from outside to the header go to the copies before it
+        for (i32 i = 0; i < n; i++) {
+            if (i >= h && i <= e) continue;
+            av_ins *in = &f->ins[i];
+            if (in->op == O_JMP && at[in->imm] == h) in->imm = L->pre;
+            if (in->op == O_BR && at[in->b] == h) in->b = L->pre;
+            if (in->op == O_BR && at[in->imm] == h) in->imm = L->pre;
+        }
+        // jumps out, when the loop sets a value: through a block of copies back
+        b32 sets = 0;
+        for (i32 k = p0; k < npr; k++) sets |= pr[k].set;
+        for (i32 i = h; i <= e && sets; i++) {
+            av_ins *in = &f->ins[i];
+            for (i32 k = 0; k < 2; k++) {
+                if (in->op != O_BR && (in->op != O_JMP || k)) continue;
+                i32 to = in->op == O_BR && !k ? in->b : (i32)in->imm;
+                if (at[to] >= h && at[to] <= e) continue;
+                av_sexit *x = PUSH(m, ex, nex, cex);
+                x->lbl = av_newlbl_(f);
+                x->to = to;
+                x->p0 = p0;
+                x->p1 = npr;
+                if (in->op == O_BR && !k) in->b = x->lbl;
+                else in->imm = x->lbl;
+            }
+        }
+    }
+    if (!nlp) return;
+    i32 total = n + nlp + npr;
+    for (i32 k = 0; k < nex; k++) total += 2 + ex[k].p1 - ex[k].p0;
+    av_ins *ni = NEW(m, total + 1, av_ins);
+    i32 nn = 0, li = 0;
+    for (i32 i = 0; i < n; i++) {
+        if (li < nlp && lp[li].h == i) {   // the copies in, under their label
+            av_sloop *L = &lp[li++];
+            av_zero_(&ni[nn], (iz)sizeof(av_ins));
+            ni[nn].op = O_LABEL;
+            ni[nn].imm = L->pre;
+            nn++;
+            for (i32 k = L->p0; k < L->p1; k++) {
+                av_ins *c = &ni[nn++];
+                av_zero_(c, (iz)sizeof(*c));
+                c->op = O_COPY;
+                c->dst = pr[k].nv;
+                c->a = pr[k].v;
+                c->type = f->vals[pr[k].v].type;
+                c->line = f->ins[i].line;
+                c->file = f->ins[i].file;
+            }
+        }
+        ni[nn++] = f->ins[i];
+    }
+    for (i32 k = 0; k < nex; k++) {   // the exits' blocks, at the end
+        av_zero_(&ni[nn], (iz)sizeof(av_ins));
+        ni[nn].op = O_LABEL;
+        ni[nn].imm = ex[k].lbl;
+        nn++;
+        for (i32 q = ex[k].p0; q < ex[k].p1; q++) {
+            if (!pr[q].set) continue;
+            av_ins *c = &ni[nn++];
+            av_zero_(c, (iz)sizeof(*c));
+            c->op = O_COPY;
+            c->dst = pr[q].v;
+            c->a = pr[q].nv;
+            c->type = f->vals[pr[q].v].type;
+        }
+        av_zero_(&ni[nn], (iz)sizeof(av_ins));
+        ni[nn].op = O_JMP;
+        ni[nn].imm = ex[k].to;
+        for (i32 q = 0; q < nlp; q++) {   // into another split loop: through its copies
+            if (f->ins[lp[q].h].imm == ex[k].to) ni[nn].imm = lp[q].pre;
+        }
+        nn++;
+    }
+    f->ins = ni;
+    f->nins = nn;
+    for (i32 i = 0; i < nn; i++) if (ni[i].op == O_LABEL) f->lbl[ni[i].imm] = i;
+}
+
 // A compare used only by the branch ending its block moves down to the
 // branch, so that the two fuse (the flags, then a jcc), when nothing
 // between redefines its operands and no call or asm lies between.
@@ -12149,6 +12392,7 @@ static void av_genfn_(av_out *out, av_fn *f)
         av_orotate_(m, f);
     }
     if (f->optimized && m->opt >= 2 && !(av_optbits_ & 8192)) av_taildup_(m, f);
+    if (f->optimized && m->opt >= 2 && !(av_optbits_ & 131072)) av_splitloops_(g, m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_sinkcmps_(m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_foldloads_(g);
     // no frame pointer where nothing needs one: rbp is then a register
