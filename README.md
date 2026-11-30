@@ -99,6 +99,18 @@ I/O, and the JIT (mmap, dlsym).
   exceptions cross JIT code, and debug information registered with gdb
   through its JIT interface. Modules compile and load in parallel
   threads, each with its own arena.
+- A disassembler: `av_listing` turns an ELF object (anvil's or gcc's,
+  or the module's own) into GNU assembler source that `as` assembles
+  back to the same object. Sections, symbols and data are directives
+  (`.quad sym+8` for pointers, `.reloc` for other relocations); each
+  instruction is its bytes with its AT&T text, as objdump prints it, in a
+  comment, branch targets and jump table entries by label:
+
+      .byte 0x48,0x8b,0x05,0x00,0x00,0x00,0x00     # mov counter(%rip),%rax
+
+  It decodes the integer, x87, SSE to SSE4.2, FMA and BMI instructions
+  and most of AVX and AVX2; bytes it does not know stay `.byte`, still
+  exact. `avcc -S` writes listings.
 - A second target, AArch64 Linux (`av_target`): the same IR, optimizer
   and allocator with an AArch64 encoder and code generator behind them.
   Calls follow AAPCS64 (floats and homogeneous float aggregates in v0-v7,
@@ -157,6 +169,9 @@ and leaves out the frame pointer where nothing needs it. See
 - Random programs built through the API and as equivalent C, compared
   with gcc -O0 and -O2.
 - The encoder against the GNU assembler, byte for byte.
+- The disassembler (`tests/dis.sh`): listings of anvil's and gcc's
+  objects assembled back by `as` to the same sections, symbols and
+  relocations, and every instruction's text the same as objdump's.
 - An AFL harness for the API and the object reader (`fuzz/`), with crash
   inputs kept as regressions.
 - gdb sessions: breakpoints, backtraces, stepping, locals.
@@ -180,6 +195,7 @@ libraries, or straight into memory with `-run`:
     ./avcc -g -o prog main.c util.c
     ./avcc -shared -o libx.so x.c
     ./avcc -run prog.c arg1 arg2
+    ./avcc -O2 -S prog.c           prog.s: the listing, for as or avcc
 
 It builds real projects and runs their own tests (see `cc/CORPUS.md`:
 SQLite, Lua, QuickJS, zstd, zlib, Wren, LMDB, chibicc and more), runs the
@@ -225,3 +241,7 @@ AArch64 C library that means freestanding programs:
   and pointer variables, labels), not MASM's directives.
 - In optimized code, variables of inlined functions have no debug
   locations (there are no inlined-subroutine entries).
+- A listing assembles back to the same object up to what `as` does by
+  itself: it keeps `.L` local symbols only with `as -L`, may add its own
+  `.note.gnu.property`, and may compress debug sections. Compressed debug
+  sections in the input are left out.
