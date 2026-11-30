@@ -9050,6 +9050,14 @@ static void av_ocopies_(av_opt *o)
     av_fn *f = o->f;
     av_module *m = o->m;
     i32 *map = NEW(m, f->nvals, i32);
+    i32 *dblk = NEW(m, f->nvals, i32);   // each value's defining block (-1 none, -2 several)
+    for (i32 v = 0; v < f->nvals; v++) dblk[v] = -1;
+    for (i32 k = 0; k < o->nb; k++) {
+        for (i32 j = 0; j < o->b[k].n; j++) {
+            i32 d = av_odef_(f, &f->ins[o->b[k].ins[j]]);
+            if (d) dblk[d] = dblk[d] == -1 && !av_omulti_(o, d) ? k : -2;
+        }
+    }
     for (b32 ch = 1; ch;) {
         ch = 0;
         for (i32 i = 0; i < o->nrpo; i++) {
@@ -9071,14 +9079,20 @@ static void av_ocopies_(av_opt *o)
                 } else if (in->op == O_PHI && !(av_optbits_ & 2) && !map[in->dst] && !av_omulti_(o, in->dst)) {
                     i64 n = f->pool[in->imm];
                     i32 same = 0;
-                    b32 ok = 1;
+                    b32 ok = 1, undef = 0;
                     for (i64 q = 0; q < n; q++) {
                         i32 a = (i32)f->pool[in->imm + 1 + q];
-                        if (!a) continue;
+                        if (!a) { undef = 1; continue; }
                         a = av_oresolve_(map, a);
                         if (a == in->dst) continue;
                         if (same && a != same) { ok = 0; break; }
                         same = a;
+                    }
+                    // with an undefined operand the value must be defined
+                    // before the block: a phi of the same block (as in
+                    // last = t; t = t->next in a loop) holds another value
+                    if (ok && same && undef && dblk[same] != -1) {
+                        ok = dblk[same] >= 0 && dblk[same] != o->rpo[i] && av_odominates_(o, dblk[same], o->rpo[i]);
                     }
                     if (ok && same) { map[in->dst] = same; in->op = O_NOP; ch = 1; }
                 }
