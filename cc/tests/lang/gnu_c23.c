@@ -25,6 +25,15 @@ static int locallabel(int n)
     ({ __label__ out; for (int i = 0; i < n; i++) { if (i == 3) goto out; r += i; } out: ; });
     return r;
 }
+// typeof_unqual of a VLA: its elements unqualified, its length kept
+static int unqualvla(int n)
+{
+    const int a[n];
+    typeof_unqual(a) b;
+    b[0] = 1;
+    _Static_assert(__builtin_types_compatible_p(typeof_unqual(const int[2][3]) *, int (*)[2][3]), "unqual");
+    return (int)(sizeof b / sizeof b[0]) + b[0];
+}
 int main(void)
 {
     struct flex *f = malloc(sizeof *f + 4 * sizeof(int));
@@ -48,5 +57,6 @@ two:
     int s = ({ int t = 0; for (int i = 0; i < 5; i++) t += i; t; });
     printf("%d %s %g %d %d %d %d %d %d %d %d %zu %c\n", f->v[3], z->tail, x, y, w, classify('q'), classify('5'),
            locallabel(10), hits, np == nullptr, s, sizeof(struct zero), blob[3]);
+    printf("%d\n", unqualvla(7));
     return 0;
 }

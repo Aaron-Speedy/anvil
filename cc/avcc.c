@@ -670,7 +670,8 @@ static av_val mcvt(av_val v, MT from, MT to)
 typedef struct { int mem; av_val v; } Local;   // mem: v is the address
 static Map locals;       // cp_sym -> Local
 static Map labels;       // label/case statement node -> av_label id
-static Map vlasz;        // VLA semantic type -> I64 variable with its size
+static Map vlasz;        // VLA semantic type (its length expression, which copies share) -> I64 variable with its size
+static void *vlakey(cp_type *t) { return t->expr ? (void *)t->expr : (void *)t; }
 static Map gnames;       // cp_sym -> link name
 static Map addrlabels;   // label statement -> index for computed goto
 static Map asmmem;       // variables named by asm memory operands
@@ -775,7 +776,7 @@ static av_val sizeval(cp_type *t, cp_node *where)
 {
     t = ST(t);
     if (isvla(t)) {
-        void *p = mapget(&vlasz, t);
+        void *p = mapget(&vlasz, vlakey(t));
         if (p) return vh(p);
         // an array of VLAs whose length is known
         if (t->len >= 0 && t->base) return av_mul(F, I64(t->len), sizeval(t->base, where));
@@ -792,12 +793,12 @@ static void evalvla(cp_type *syn)
         if (syn->kind == CP_T_ARRAY) {
             evalvla(syn->base);
             cp_type *sem = ST(syn->sem);
-            if (syn->expr && sem && isvla(sem) && !mapget(&vlasz, sem)) {
+            if (syn->expr && sem && isvla(sem) && !mapget(&vlasz, vlakey(sem))) {
                 av_val n0 = rval(syn->expr);
                 av_val n = isuns(syn->expr->ty) ? av_ucast(F, AV_I64, n0) : av_cast(F, AV_I64, n0);
                 av_val sz = av_var(F, AV_I64);
                 av_set(F, sz, av_mul(F, n, sizeval(sem->base, syn->expr)));
-                mapput(&vlasz, sem, hv(sz));
+                mapput(&vlasz, vlakey(sem), hv(sz));
             }
             return;
         }

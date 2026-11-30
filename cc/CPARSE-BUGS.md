@@ -1,8 +1,11 @@
 # cparse bugs found by avcc
 
 Each entry has a minimal reproduction, its state, and what avcc does about
-it. All of them are fixed in cparse commit 41c6b07 ("Fix bugs found by
-avcc"), each with a regression test in cparse's own tests.
+it. The first ones are fixed in cparse commit 41c6b07 ("Fix bugs found by
+avcc"), the last two on cparse's branch avcc-fixes (a42b2ad, d2d24f5), each
+with a regression test in cparse's own tests. Until that branch is merged,
+build avcc against it with -DAVCC_CPARSE='"path/cparse.h"' (tests/run.sh:
+CPARSE_H=path).
 
 ## Parameters: `func` is the enclosing function, not their own
 
@@ -80,3 +83,26 @@ curl's configure checks `int rand(int n);` after `<stdlib.h>`.
 Fixed (41c6b07; tests/cases/gnu.c). `++(int){1}` was a parse error: the
 operand was read as a unary expression, which in cparse does not include
 compound literals.
+
+## Some libc builtins are typed int
+
+Fixed (a42b2ad; tests/cases/gnu.c). `__builtin_strncat`, `strdup`,
+`memchr`, `strpbrk`, `stpcpy` and others missing from the builtin table
+took the implicit `int` type, truncating the pointer they return. From
+tcc's tests2/117_builtins.c, which crashed:
+
+```c
+char *p = __builtin_strncat(tmp, str, __builtin_strlen(str));
+```
+
+## A tag declared in an if condition outlives the statement
+
+Fixed (d2d24f5; tests/cases/gnu.c). Selection and iteration statements
+and their substatements are blocks (C11 6.8.4p3, 6.8.5p5); cparse gave
+them no scope of their own. From tcc's tests2/129_scopes.c:
+
+```c
+enum { in = 0 };
+if (sizeof(enum { in = 1 })) f();
+_Static_assert(in == 0, "");
+```
