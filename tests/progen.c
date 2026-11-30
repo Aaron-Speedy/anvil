@@ -10,6 +10,10 @@
 //   progen SEED o out.o     anvil half as an object
 //   progen SEED x out C.o   executable linked by anvil
 //   progen SEED j C.o       run in process
+//
+// With ANVIL_TARGET=aarch64 the anvil half is for AArch64 and the C half
+// freestanding (for clang --target=aarch64, with tests/a64rt.c's printf);
+// x links any number of objects.
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -554,6 +558,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; i++) rnd(2);
     av_arena a = av_newarena(1 << 22);
     M = av_new(&a);
+    char const *tgt = getenv("ANVIL_TARGET");
+    int a64 = tgt && !strcmp(tgt, "aarch64");
+    if (a64) av_target(M, AV_AARCH64);
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
     if (getenv("ANVIL_OPTSTOP")) av_optstop_ = atoi(getenv("ANVIL_OPTSTOP"));
     if (getenv("ANVIL_OPTBITS")) av_optbits_ = atoi(getenv("ANVIL_OPTBITS"));
@@ -571,7 +578,9 @@ int main(int argc, char **argv)
     if (mode == 'c') {
         out = fopen(argv[3], "w");
         if (!out) return 1;
-        fprintf(out, "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n");
+        if (a64) fprintf(out, "#include <stdint.h>\nint printf(const char *, ...);\nint puts(const char *);\n"
+                              "void *memcpy(void *, const void *, unsigned long);\n");
+        else fprintf(out, "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n");
         fprintf(out, "static int64_t fbits(double x) { int64_t r; if (x != x) return 1;"
                      " if (x == 0) return 0; memcpy(&r, &x, 8); return r; }\n");
         fprintf(out, "int64_t c_G[16] = {");
@@ -607,8 +616,10 @@ int main(int argc, char **argv)
         return 0;
     }
     if (mode == 'x') {
-        av_str obj = av_readfile(&a, argv[4]);
-        av_linkopts lo = {&obj, 1, 0, 0, {0, 0}, {0, 0}};
+        av_str objs[8];
+        int n = 0;
+        for (int i = 4; i < argc && n < 8; i++) objs[n++] = av_readfile(&a, argv[i]);
+        av_linkopts lo = {objs, n, 0, 0, {0, 0}, {0, 0}};
         av_str x = av_link(&a, M, &lo);
         if (!x.data) return av_printerrors(M), 3;
         return !av_writefile(argv[3], x, 1);

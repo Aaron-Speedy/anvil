@@ -5,7 +5,8 @@ small API and get x86-64 machine code out of it in three ways: run it in
 process, write an ELF object for the system linker, or link an executable
 with its own linker. It targets Linux and the System V ABI, so the code it
 makes calls C and is called by C, structs and varargs included. Give it
-source locations and gdb can step through the result.
+source locations and gdb can step through the result. It also makes
+AArch64 code (AAPCS64), as objects and static executables.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -105,6 +106,16 @@ I/O, and the JIT (mmap, dlsym).
   exceptions cross JIT code, and debug information registered with gdb
   through its JIT interface. Modules compile and load in parallel
   threads, each with its own arena.
+- A second target, AArch64 Linux (`av_target`): the same IR, optimizer
+  and allocator with an AArch64 encoder and code generator behind them.
+  Calls follow AAPCS64 (floats and homogeneous float aggregates in v0-v7,
+  structs over 16 bytes by reference, sret in x8, the static chain in x18,
+  Linux's varargs with their five-field `va_list`); thread-locals by local
+  or initial exec through `tpidr_el0`; atomics as LDAXR/STLXR loops, LDAR,
+  STLR; `.eh_frame` and DWARF for it. `av_object` writes AArch64 objects,
+  and the linker makes static executables of them and of clang's (TLS
+  descriptors relaxed to local exec; anvil's `_start` sets up the thread
+  pointer and TLS block itself).
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.
@@ -157,6 +168,13 @@ and leaves out the frame pointer where nothing needs it. See
   inputs kept as regressions.
 - gdb sessions: breakpoints, backtraces, stepping, locals.
 - The linker on gcc's objects and glibc (`tests/link.sh`, through avcc).
+- AArch64 under qemu-aarch64 (`tests/a64.sh`, with clang for the C
+  halves and a tiny freestanding runtime, `tests/a64rt.c`): the random
+  programs at each optimization level must print what the x86-64 build
+  prints, the random ABI tests must agree with clang's AAPCS64 in all four
+  pairings (linked by anvil and by ld.lld), a hand-written module runs the
+  same on both targets, its code all decodes (llvm-objdump), and avcc
+  `-target aarch64` passes the language tests that need no C library.
 
 ## A C compiler
 
@@ -180,6 +198,13 @@ AVX2 and FMA), inline assembly and asm goto, attributes
 `_BitInt` of any width, Clang blocks, and the MSVC extensions that make
 sense on Linux. `cc/CORPUS.md` has the coverage table.
 
+With `-target aarch64-linux-gnu` (or `--target=aarch64...`, `-march=armv8-a`)
+avcc makes AArch64 objects and static executables, with clang's predefined
+macros for that target (`__aarch64__`, unsigned `char`); without an
+AArch64 C library that means freestanding programs:
+
+    ./avcc -target aarch64-linux-gnu -ffreestanding -o prog prog.c rt.o
+
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
@@ -189,9 +214,17 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
 
 ## Limits
 
-- One target: x86-64 Linux, System V ABI, ELF.
+- Two targets, both Linux ELF: x86-64 (System V ABI) and AArch64
+  (AAPCS64). On AArch64: no JIT (it runs on the host, x86-64), static
+  executables only (no dynamic linking or shared libraries), no inline
+  assembly, no `long double` (`AV_F80` is an error: AArch64's is IEEE
+  quad), no constructors run by anvil's own `_start`, conditional branches
+  within a function's first megabyte of reach (a larger function is an
+  error), and avcc keeps cparse's `sizeof(va_list)` (24, not 32).
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
-  (`__m64` builtins). A 32-byte vector on the stack is aligned to 16.
+  (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
+  AArch64 vectors stay aggregates (GNU vector code lane by lane, no x86
+  intrinsics or `av_x86`).
 - The JIT does not take IFUNCs or general dynamic thread-locals from gcc
   objects, and code that reaches shared library data without the GOT
   (gcc's default objects) only if the data is within 2 GB of the JIT's

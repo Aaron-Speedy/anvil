@@ -84,7 +84,7 @@ static av_val (*bins[])(av_fn *, av_val, av_val) = {
     av_ugt, av_uge,
 };
 
-static void apifuzz(void)
+static void apifuzz(int target)
 {
     static char mem[1 << 22];
     av_arena a = av_newarena(4096);
@@ -94,6 +94,7 @@ static void apifuzz(void)
     av_arena *ar = grow ? &a : &fixed;
     av_module *m = av_new(ar);
     if (!m) return;
+    av_target(m, target);
     nv = nl = nt = nd = nf = 0;
     av_fn *f = 0;
     char name[16];
@@ -259,8 +260,13 @@ static void run(unsigned char const *data, size_t len)
     in = data;
     inlen = len;
     inpos = 0;
-    if (byte() & 1) objfuzz();
-    else apifuzz();
+    if (byte() & 1) {
+        objfuzz();
+        return;
+    }
+    apifuzz(AV_X86_64);
+    inpos = 1;   // the same calls again, for AArch64
+    apifuzz(AV_AARCH64);
 }
 
 #ifdef __AFL_FUZZ_TESTCASE_LEN

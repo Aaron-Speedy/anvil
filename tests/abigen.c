@@ -11,6 +11,10 @@
 //   abigen SEED o out.o      the anvil half as an object
 //   abigen SEED x out C.o    an executable linked by anvil
 //   abigen SEED j C.o        run in process (JIT)
+//
+// With ANVIL_TARGET=aarch64: AArch64 (no long double), the C half
+// freestanding for clang (tests/a64rt.c has printf); x links any number
+// of objects.
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -46,6 +50,7 @@ struct T {
 
 static T types[8192];
 static int ntypes, nstructs;
+static int a64;   // AArch64: no long double
 
 static T *scalar(int sc)
 {
@@ -60,6 +65,7 @@ static T *gentype(int depth, int allowagg)
     if (!allowagg || depth > 2 || rnd(3) == 0) {
         int sc = (int)rnd(NSC);
         if ((sc == LDOUBLE || sc == INT128) && rnd(2)) sc = DOUBLE;   // less often
+        if (sc == LDOUBLE && a64) sc = DOUBLE;
         return scalar(sc);
     }
     T *t = &types[ntypes++];
@@ -200,7 +206,7 @@ static void gensig(void)
         if (i >= nfixed) {
             static const int va[] = {INT, LONG, DOUBLE, PTR, LDOUBLE};
             int k = (int)rnd(7);
-            if (k < 5) params[i] = scalar(va[k]);
+            if (k < 5) params[i] = scalar(a64 && va[k] == LDOUBLE ? DOUBLE : va[k]);
             else {
                 // a record (scalars would be promoted)
                 T *t;
@@ -217,7 +223,8 @@ static void writec(FILE *o)
 {
     av_arena a = av_newarena(1 << 20);
     av_module *m = av_new(&a);   // for layouts
-    fprintf(o, "#include <stdio.h>\n#include <stdarg.h>\n");
+    if (a64) fprintf(o, "#include <stdarg.h>\nint printf(const char *, ...);\nint puts(const char *);\n");
+    else fprintf(o, "#include <stdio.h>\n#include <stdarg.h>\n");
     fprintf(o, "void rec_i(long long x) { printf(\"%%lld\\n\", x); }\n");
     fprintf(o, "void rec_d(double x) { printf(\"%%.17g\\n\", x); }\n");
     static int done[8192];
@@ -429,6 +436,8 @@ int main(int argc, char **argv)
     }
     rng = strtoull(argv[1], 0, 10) * 0x9e3779b97f4a7c15ull + 1;
     for (int i = 0; i < 4; i++) rnd(2);
+    char const *tgt = getenv("ANVIL_TARGET");
+    a64 = tgt && !strcmp(tgt, "aarch64");
     gensig();
     char mode = argv[2][0];
     if (mode == 'c') {
@@ -439,6 +448,7 @@ int main(int argc, char **argv)
     }
     av_arena a = av_newarena(1 << 22);
     av_module *m = av_new(&a);
+    if (a64) av_target(m, AV_AARCH64);
     if (getenv("ANVIL_OPT")) av_optlevel(m, atoi(getenv("ANVIL_OPT")));
     buildav(m);
     if (av_printerrors(m)) return 3;
@@ -454,8 +464,10 @@ int main(int argc, char **argv)
         return !av_writefile(argv[3], o, 0);
     }
     if (mode == 'x') {
-        av_str obj = av_readfile(&a, argv[4]);
-        av_linkopts lo = {&obj, 1, 0, 0, {0, 0}, {0, 0}};
+        av_str objs[8];
+        int n = 0;
+        for (int i = 4; i < argc && n < 8; i++) objs[n++] = av_readfile(&a, argv[i]);
+        av_linkopts lo = {objs, n, 0, 0, {0, 0}, {0, 0}};
         av_str x = av_link(&a, m, &lo);
         if (!x.data) return av_printerrors(m), 3;
         return !av_writefile(argv[3], x, 1);
