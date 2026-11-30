@@ -2785,6 +2785,7 @@ struct InitCtx {
     int nseen;       // the first element's, kept for the others
     cp_node *seen[32];
     av_val seenv[32];
+    cp_node *lead;   // an item whose designator an unbraced initagg takes
 };
 
 static int isstrlit(cp_node *v)
@@ -2889,6 +2890,19 @@ static void initval(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, c
     c->fn(c, t, off, boff, bw, v);
 }
 
+// a designator chain: the rest of it designates inside the subobject t,
+// and the items after it continue there, as far as t goes
+static cp_node *initchain(InitCtx *c, cp_type *t, int64_t off, cp_node *it, cp_node *d)
+{
+    cp_node *first = it, *keep = it->b;
+    first->b = d->next;
+    c->lead = first;
+    it = initagg(c, t, off, it, 0);
+    first->b = keep;
+    if (it == first) it = it->next;   // not taken: never loop on it
+    return it;
+}
+
 static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int braced)
 {
     t = ST(t);
@@ -2898,9 +2912,14 @@ static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int br
         while (it) {
             cp_node *v = it->a, *d = it->b;
             if (d) {
-                if (!braced) return it;
+                if (!braced && it != c->lead) return it;
                 if (d->kind != CP_E_DINDEX) { error(d, "bad designator"); return 0; }
                 int64_t lo = constof(d->a), hi = d->b ? constof(d->b) : lo;
+                if (d->next && hi == lo && isagg(et)) {   // [1].x = v, w: w follows v inside
+                    it = initchain(c, et, off + lo*es, it, d);
+                    idx = lo + 1;
+                    continue;
+                }
                 int outer = c->inrange;
                 if (hi > lo && !outer) { c->inrange = 1; c->nseen = 0; }
                 for (int64_t k = lo; k <= hi; k++) designated(c, et, off + k*es, -1, 0, d->next, v);
@@ -2930,12 +2949,17 @@ static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int br
     while (it) {
         cp_node *v = it->a, *d = it->b;
         if (d) {
-            if (!braced) return it;
+            if (!braced && it != c->lead) return it;
             if (d->kind != CP_E_DFIELD) { error(d, "bad designator"); return 0; }
             int direct = 1;
             int j = findmem(ms, d->text, &direct);
             if (j < 0) { error(d, "no member '%.*s'", (int)d->text.len, d->text.data); return 0; }
             Mem *m = &ms->m[j];
+            if (direct && d->next && isagg(m->t)) {   // .s.c = v, w: w follows v inside
+                it = initchain(c, m->t, off + m->off, it, d);
+                i = j + 1;
+                continue;
+            }
             if (!direct) designated(c, m->t, off + m->off, -1, 0, d, v);
             else designated(c, m->t, off + m->off, m->boff >= 0 ? off*8 + m->boff : -1, m->bw, d->next, v);
             i = j + 1;
@@ -3275,12 +3299,12 @@ static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *n
     Mems *ms = init && isrec(t) ? members(t) : 0;
     if (ms && ms->n && isarr(ms->m[ms->n - 1].t) && ST(ms->m[ms->n - 1].t)->size <= 0) {
         // a flexible array member initialized (GNU C): the object grows
-        InitCtx m = {mfn, AV_NONE, 0, size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
+        InitCtx m = {mfn, AV_NONE, 0, size, 0, 0, 0, 1, 0, 0, {0}, {{0}}, 0};
         initval(&m, t, 0, -1, 0, init);
         size = m.size;
     }
     if (!name) name = fmt(".Lc%d", nanon++);
-    InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
+    InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1, 0, 0, {0}, {{0}}, 0};
     if (init) initval(&c, t, 0, -1, 0, init);
     if (c.nr) flags &= ~AV_RDONLY;
     av_data *d = av_global(M, avs(name), flags);
@@ -3359,7 +3383,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
 static void initlocal(av_val base, cp_type *t, cp_node *init)
 {
     t = ST(t);
-    InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
+    InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1, 0, 0, {0}, {{0}}, 0};
     if (init->kind == CP_E_INITLIST || (isagg(t) && !fits(init, t))
             || (isarr(t) && isstrlit(init))) {
         zerofill(base, t->size);
