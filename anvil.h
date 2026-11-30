@@ -11788,7 +11788,10 @@ static void av_opromote_(av_module *m, av_fn *f)
             if (f->vals[in.b].type != t) in.b = av_cast_(f, K_SIGNED, t, in.b);   // what the store keeps
             if (whole) r = t == vt ? in.b : av_cast_(f, K_BITS, vt, in.b);
             else {
-                i32 v = t == it ? in.b : av_cast_(f, K_BITS, it, in.b);
+                // widened from the unsigned type of its size (a small
+                // type extends by its own signedness)
+                av_type ut = it == AV_I8 ? AV_U8 : it == AV_I16 ? AV_U16 : it;
+                i32 v = t == ut ? in.b : av_cast_(f, K_BITS, ut, in.b);
                 v = av_cast_(f, K_UNSIGNED, vt, v);
                 if (sh) v = av_bin_(f, B_SHL, v, av_intval_(f, vt, sh));
                 u64 mask = ~((((u64)1 << (m->types[t].size * 8)) - 1) << sh);

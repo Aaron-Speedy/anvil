@@ -1,9 +1,21 @@
 // memcpy, memmove and memset of constant small sizes become loads and
 // stores; every size from 0 to 64, overlapping moves, arrays, results,
-// and locals promoted to registers after inlining (&x passed to a helper)
+// and locals promoted to registers after inlining (&x passed to a helper);
+// bytes of 0x80 and up stored into a promoted integer (Redis's intrev64)
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+static void memrev64(void *p)
+{
+    unsigned char *x = p, t;
+    t = x[0]; x[0] = x[7]; x[7] = t;
+    t = x[1]; x[1] = x[6]; x[6] = t;
+    t = x[2]; x[2] = x[5]; x[5] = t;
+    t = x[3]; x[3] = x[4]; x[4] = t;
+}
+static void memrev16(void *p) { unsigned char *x = p, t = x[0]; x[0] = x[1]; x[1] = t; }
+__attribute__((noinline)) static uint64_t intrev64(uint64_t v) { memrev64(&v); return v; }
+__attribute__((noinline)) static uint32_t rev16of32(uint32_t v) { memrev16((char *)&v + 1); return v; }
 
 static unsigned char buf[160];
 static void fill(void) { for (int i = 0; i < 160; i++) buf[i] = (unsigned char)(i * 7 + 3); }
@@ -24,6 +36,7 @@ static float bits2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
 int main(int argc, char **argv)
 {
+    printf("%016llx %08x\n", (unsigned long long)intrev64(0x81828384858687f8ull), rev16of32(0x8192a3b4u));
     (void)argv;
     void *r;
     int c = 0x1ff + argc;   // only the low byte counts
