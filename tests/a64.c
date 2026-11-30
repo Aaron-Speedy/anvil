@@ -7,6 +7,8 @@
 //   a64 x86              build for x86-64 and run in the JIT
 //   a64 a64 OUT RT.o     link an AArch64 executable (RT.o: tests/a64rt.c)
 //   a64 a64 OUT          or write an object
+//   a64 win OUT RT.o ... the same for Windows (tests/win.sh: RT.o and the
+//                        import libraries; an object with OUT alone)
 // ANVIL_OPT sets the optimization level, ANVIL_PIC=1 makes it position-
 // independent.
 #define ANVIL_IMPLEMENTATION
@@ -420,10 +422,10 @@ static void build_misc(void)
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
-    int a64 = !strcmp(argv[1], "a64");
+    int win = !strcmp(argv[1], "win"), a64 = !strcmp(argv[1], "a64") || win;
     av_arena a = av_newarena(1 << 22);
     M = av_new(&a);
-    if (a64) av_target(M, AV_AARCH64);
+    if (a64) av_target(M, win ? AV_X86_64_WIN : AV_AARCH64);
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
     if (getenv("ANVIL_PIC")) av_pic(M, 1);   // globals through the GOT
     build_switch();
@@ -507,8 +509,10 @@ int main(int argc, char **argv)
         if (!o.data) return av_printerrors(M), 3;
         return !av_writefile(argv[2], o, 0);
     }
-    av_str rt = av_readfile(&a, argv[3]);
-    av_linkopts lo = {&rt, 1, 0, 0, {0, 0}, {0, 0}};
+    av_str rt[8];
+    int nrt = 0;
+    for (int k = 3; k < argc && nrt < 8; k++) rt[nrt++] = av_readfile(&a, argv[k]);
+    av_linkopts lo = {rt, nrt, 0, 0, {0, 0}, {0, 0}};
     av_str x = av_link(&a, M, &lo);
     if (!x.data) return av_printerrors(M), 3;
     return !av_writefile(argv[2], x, 1);
