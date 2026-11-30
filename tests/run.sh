@@ -35,6 +35,8 @@ S=100; P=100; A=5; F=300
 tests/abi.sh 1 $S > $T/abi 2>&1; r=$(last $T/abi); case "$r" in *" 0 failed") note "ABI vs gcc ($S seeds)" ok;; *) note "ABI vs gcc" "$r";; esac
 tests/prog.sh 1 $P > $T/prog 2>&1; r=$(last $T/prog); case "$r" in *" 0 failed") note "random programs vs gcc ($P)" ok;; *) note "random programs" "$r";; esac
 fuzz/asm.sh $A 2000 > $T/asm 2>&1 && note "assembler vs GNU as ($A x 2000)" ok || note "assembler vs GNU as" "$(last $T/asm)"
+N=40; [ $full = 1 ] && N=300
+tests/a64.sh 1 $N > $T/a64 2>&1; r=$(last $T/a64); case "$r" in *" 0 failed") note "aarch64: programs, ABI vs clang ($N)" ok;; *skipped*) note "aarch64" skipped;; *) note "aarch64" "$r"; head -10 $T/a64;; esac
 tests/gdb.sh > $T/gdb 2>&1; r=$(last $T/gdb); case "$r" in *ok) note "gdb" ok;; *skipped*) note "gdb" skipped;; *) note "gdb" FAIL; head -20 $T/gdb;; esac
 
 # API features in the JIT, from parallel threads, under TSan when it is there
