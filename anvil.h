@@ -590,6 +590,14 @@ av_str av_dump(av_arena *, av_module *);
 // An ELF relocatable object (.o), or a null string on error.
 av_str av_object(av_arena *, av_module *);
 
+// GNU assembler source for an ELF relocatable object: obj (from anvil or
+// gcc), or the module's own object when obj is a null string. Sections,
+// symbols and data as directives; each instruction as its bytes (.byte)
+// with its AT&T text in a comment, and relocations as .reloc directives,
+// so "as" assembles it back to the same object. x86-64 only. A null
+// string on error (a bad object: see av_errors).
+av_str av_listing(av_arena *, av_module *, av_str obj);
+
 // An executable. Inputs are the module plus any ELF relocatable objects
 // given (from gcc, say). Symbols still undefined after that are imported
 // from shared libraries: libc.so.6 unless libs are given. With no
@@ -18517,6 +18525,1378 @@ static b32 av_readobj_(av_module *m, av_str in, av_obj *o, av_str name)
         }
     }
     return 1;
+}
+
+// ----------------------------------------------------------------------
+// Disassembler
+// ----------------------------------------------------------------------
+//
+// av_dis1_ decodes one instruction from tables of templates: a mnemonic
+// and its operands in Intel order, as the opcode maps list them. An
+// operand is two letters, how it is addressed and its size:
+//   E G   ModRM r/m and reg (integer)        M  r/m, memory only
+//   V W U ModRM reg, r/m, r/m register only (xmm, ymm)
+//   H     VEX vvvv (xmm, ymm; Hm: only when r/m is a register), absent
+//         without VEX           B  VEX vvvv, integer      L  imm8[7:4], xmm
+//   I     immediate (Is: a byte sign-extended)   J  branch displacement
+//   Z     register in the opcode's low bits      S  segment register
+//   A     fixed: Ab %al, Av %rax by size, Ac %cl, Ad %dx, A1 $1, A0 %xmm0
+//   X Y   string source and destination: (%rsi), (%rdi)
+//   F     x87: Ft %st, Fi %st(i)
+// Sizes: b w d q, v the operand size (16, 32, 64), y 32 or 64 by REX.W, z
+// 16 or 32, x 128 or 256 by VEX.L, s an xmm register (scalars).
+// In a mnemonic, % is the operand size's letter (w l q), & is d or q by
+// REX.W, and a trailing * adds the letter of the r/m operand's size when
+// no register gives it (addl $1,(%rax)). A leading ^ makes the operand
+// size 64 by default (push, call); @ marks a VEX-only template, named in
+// full. Alternatives by mandatory prefix (none, 66, f3, f2) are separated
+// by |. Text is AT&T syntax as objdump prints it.
+
+enum { DK_REG = 1, DK_MEM, DK_IMM, DK_ONE, DK_REL, DK_ST };
+
+typedef struct {
+    u8  kind;
+    u8  size;        // registers: 1 2 4 8, 16 xmm, 32 ymm, 3 segment; immediates
+    i8  reg;         // register (16+: ah..bh); memory: the base, NOREG or RIP
+    i8  index;       // memory: NOREG, or 16 for %riz
+    u8  scale, seg, a32, sized, nodisp;
+    u8  foff, fsz;   // the field holding v, in the instruction's bytes
+    i64 v;           // immediate, displacement, branch target, st(i)
+} av_dop;
+
+typedef struct {
+    i32    len, nop, star;   // star: an indirect call or jump
+    char   mn[24], pfx[32];
+    av_dop op[5];            // Intel order
+} av_dins;
+
+static char const *const av_ccn_[16] = {"o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns",
+                                        "p", "np", "l", "ge", "le", "g"};
+
+static char const *const av_grp_[] = {
+    "add* or* adc* sbb* and* sub* xor* cmp*", "^pop - - - - - - -",
+    "rol* ror* rcl* rcr* shl* shr* shl* sar*", "test* test* not* neg* mul* imul* div* idiv*",
+    "mov* - - - - - - -", "inc* dec* - - - - - -", "inc* dec* ^call ^lcall ^jmp ^ljmp ^push -",
+    "- - - - bt* bts* btr* btc*", "nop% nop% nop% nop% nop% nop% nop% nop%",
+    "prefetchnta prefetcht0 prefetcht1 prefetcht2 - - - -", "- - psrlw - psraw - psllw -",
+    "- - psrld - psrad - pslld -", "- - psrlq psrldq - - psllq pslldq",
+    "- blsr blsmsk blsi - - - -",
+};
+
+static char const *const av_map1_[256] = {
+    [0x63] = "movslq Gv,Ed", [0x68] = "^push Iz", [0x69] = "imul Gv,Ev,Iz", [0x6a] = "^push Is",
+    [0x6b] = "imul Gv,Ev,Is", [0x80] = "#0 Eb,Ib", [0x81] = "#0 Ev,Iz", [0x83] = "#0 Ev,Is",
+    [0x84] = "test Eb,Gb", [0x85] = "test Ev,Gv", [0x86] = "xchg Eb,Gb", [0x87] = "xchg Ev,Gv",
+    [0x88] = "mov Eb,Gb", [0x89] = "mov Ev,Gv", [0x8a] = "mov Gb,Eb", [0x8b] = "mov Gv,Ev",
+    [0x8c] = "mov Ev,Sw", [0x8d] = "lea Gv,Mv", [0x8e] = "mov Sw,Ev", [0x8f] = "#1 Ev",
+    [0x9b] = "fwait", [0x9c] = "^pushf", [0x9d] = "^popf", [0x9e] = "sahf", [0x9f] = "lahf",
+    [0xa4] = "movsb Yb,Xb", [0xa5] = "movs% Yv,Xv", [0xa6] = "cmpsb Xb,Yb", [0xa7] = "cmps% Xv,Yv",
+    [0xa8] = "test Ab,Ib", [0xa9] = "test Av,Iz", [0xaa] = "stos Yb,Ab", [0xab] = "stos Yv,Av",
+    [0xac] = "lods Ab,Xb", [0xad] = "lods Av,Xv", [0xae] = "scas Ab,Yb", [0xaf] = "scas Av,Yv",
+    [0xc0] = "#2 Eb,Ib", [0xc1] = "#2 Ev,Ib", [0xc2] = "^ret Iw", [0xc3] = "^ret",
+    [0xc6] = "#4 Eb,Ib", [0xc7] = "#4 Ev,Iz", [0xc8] = "^enter Iw,Ib", [0xc9] = "^leave",
+    [0xcc] = "int3", [0xcd] = "int Ib", [0xd0] = "#2 Eb,A1", [0xd1] = "#2 Ev,A1",
+    [0xd2] = "#2 Eb,Ac", [0xd3] = "#2 Ev,Ac", [0xe0] = "loopne Jb", [0xe1] = "loope Jb",
+    [0xe2] = "loop Jb", [0xe3] = "jrcxz Jb", [0xe8] = "^call Jz", [0xe9] = "^jmp Jz",
+    [0xeb] = "jmp Jb", [0xf4] = "hlt", [0xf5] = "cmc", [0xf6] = "#3 Eb", [0xf7] = "#3 Ev",
+    [0xf8] = "clc", [0xf9] = "stc", [0xfa] = "cli", [0xfb] = "sti", [0xfc] = "cld", [0xfd] = "std",
+    [0xfe] = "#5 Eb", [0xff] = "#6 Ev",
+};
+
+static char const *const av_map2_[256] = {
+    [0x05] = "syscall", [0x0b] = "ud2", [0x31] = "rdtsc", [0xa2] = "cpuid",
+    [0x10] = "movups Vx,Wx|movupd Vx,Wx|movss Vs,Hm,Ws|movsd Vs,Hm,Ws",
+    [0x11] = "movups Wx,Vx|movupd Wx,Vx|movss Ws,Hm,Vs|movsd Ws,Hm,Vs",
+    [0x12] = "movlps Vs,Hs,Mq|movlpd Vs,Hs,Mq|movsldup Vx,Wx|movddup Vx,Wx",
+    [0x13] = "movlps Mq,Vs|movlpd Mq,Vs", [0x14] = "unpcklps Vx,Hx,Wx|unpcklpd Vx,Hx,Wx",
+    [0x15] = "unpckhps Vx,Hx,Wx|unpckhpd Vx,Hx,Wx",
+    [0x16] = "movhps Vs,Hs,Mq|movhpd Vs,Hs,Mq|movshdup Vx,Wx", [0x17] = "movhps Mq,Vs|movhpd Mq,Vs",
+    [0x18] = "#9 Mb", [0x1f] = "#8 Ev", [0x28] = "movaps Vx,Wx|movapd Vx,Wx",
+    [0x29] = "movaps Wx,Vx|movapd Wx,Vx", [0x2a] = "||cvtsi2ss* Vs,Hs,Ey|cvtsi2sd* Vs,Hs,Ey",
+    [0x2b] = "movntps Mx,Vx|movntpd Mx,Vx", [0x2c] = "||cvttss2si Gy,Ws|cvttsd2si Gy,Ws",
+    [0x2d] = "||cvtss2si Gy,Ws|cvtsd2si Gy,Ws", [0x2e] = "ucomiss Vs,Ws|ucomisd Vs,Ws",
+    [0x2f] = "comiss Vs,Ws|comisd Vs,Ws", [0x50] = "movmskps Gy,Ux|movmskpd Gy,Ux",
+    [0x51] = "sqrtps Vx,Wx|sqrtpd Vx,Wx|sqrtss Vs,Hs,Ws|sqrtsd Vs,Hs,Ws",
+    [0x52] = "rsqrtps Vx,Wx||rsqrtss Vs,Hs,Ws", [0x53] = "rcpps Vx,Wx||rcpss Vs,Hs,Ws",
+    [0x54] = "andps Vx,Hx,Wx|andpd Vx,Hx,Wx", [0x55] = "andnps Vx,Hx,Wx|andnpd Vx,Hx,Wx",
+    [0x56] = "orps Vx,Hx,Wx|orpd Vx,Hx,Wx", [0x57] = "xorps Vx,Hx,Wx|xorpd Vx,Hx,Wx",
+    [0x58] = "addps Vx,Hx,Wx|addpd Vx,Hx,Wx|addss Vs,Hs,Ws|addsd Vs,Hs,Ws",
+    [0x59] = "mulps Vx,Hx,Wx|mulpd Vx,Hx,Wx|mulss Vs,Hs,Ws|mulsd Vs,Hs,Ws",
+    [0x5a] = "cvtps2pd Vx,Ws|cvtpd2ps Vs,Wx|cvtss2sd Vs,Hs,Ws|cvtsd2ss Vs,Hs,Ws",
+    [0x5b] = "cvtdq2ps Vx,Wx|cvtps2dq Vx,Wx|cvttps2dq Vx,Wx",
+    [0x5c] = "subps Vx,Hx,Wx|subpd Vx,Hx,Wx|subss Vs,Hs,Ws|subsd Vs,Hs,Ws",
+    [0x5d] = "minps Vx,Hx,Wx|minpd Vx,Hx,Wx|minss Vs,Hs,Ws|minsd Vs,Hs,Ws",
+    [0x5e] = "divps Vx,Hx,Wx|divpd Vx,Hx,Wx|divss Vs,Hs,Ws|divsd Vs,Hs,Ws",
+    [0x5f] = "maxps Vx,Hx,Wx|maxpd Vx,Hx,Wx|maxss Vs,Hs,Ws|maxsd Vs,Hs,Ws",
+    [0x6e] = "|mov& Vs,Ey", [0x6f] = "|movdqa Vx,Wx|movdqu Vx,Wx",
+    [0x70] = "|pshufd Vx,Wx,Ib|pshufhw Vx,Wx,Ib|pshuflw Vx,Wx,Ib",
+    [0x71] = "|#10 Hx,Ux,Ib", [0x72] = "|#11 Hx,Ux,Ib", [0x73] = "|#12 Hx,Ux,Ib",
+    [0x7e] = "|mov& Ey,Vs|movq Vs,Ws", [0x7f] = "|movdqa Wx,Vx|movdqu Wx,Vx",
+    [0xa3] = "bt Ev,Gv", [0xa4] = "shld Ev,Gv,Ib", [0xa5] = "shld Ev,Gv,Ac", [0xab] = "bts Ev,Gv",
+    [0xac] = "shrd Ev,Gv,Ib", [0xad] = "shrd Ev,Gv,Ac", [0xaf] = "imul Gv,Ev",
+    [0xb0] = "cmpxchg Eb,Gb", [0xb1] = "cmpxchg Ev,Gv", [0xb3] = "btr Ev,Gv",
+    [0xb6] = "movzb% Gv,Eb", [0xb7] = "movzw% Gv,Ew", [0xb8] = "||popcnt Gv,Ev", [0xba] = "#7 Ev,Ib",
+    [0xbb] = "btc Ev,Gv", [0xbc] = "bsf Gv,Ev||tzcnt Gv,Ev", [0xbd] = "bsr Gv,Ev||lzcnt Gv,Ev",
+    [0xbe] = "movsb% Gv,Eb", [0xbf] = "movsw% Gv,Ew", [0xc0] = "xadd Eb,Gb", [0xc1] = "xadd Ev,Gv",
+    [0xc2] = "cmpps Vx,Hx,Wx,Ib|cmppd Vx,Hx,Wx,Ib|cmpss Vs,Hs,Ws,Ib|cmpsd Vs,Hs,Ws,Ib",
+    [0xc3] = "movnti My,Gy", [0xc4] = "|pinsrw Vs,Hs,Ed,Ib", [0xc5] = "|pextrw Gd,Us,Ib",
+    [0xc6] = "shufps Vx,Hx,Wx,Ib|shufpd Vx,Hx,Wx,Ib", [0xd0] = "|addsubpd Vx,Hx,Wx||addsubps Vx,Hx,Wx",
+    [0xd6] = "|movq Ws,Vs", [0xd7] = "|pmovmskb Gd,Ux",
+    [0xe6] = "|cvttpd2dq Vs,Wx|cvtdq2pd Vx,Ws|cvtpd2dq Vs,Wx", [0xe7] = "|movntdq Mx,Vx",
+    [0xf0] = "|||lddqu Vx,Mx", [0xf7] = "|maskmovdqu Vx,Ux",
+};
+
+// SSE2 integer operations of the 0f map: 66, Vx,Hx,Wx
+static char const *av_p66_(u8 op)
+{
+    static char const *const lo[] = {"punpcklbw", "punpcklwd", "punpckldq", "packsswb", "pcmpgtb",
+        "pcmpgtw", "pcmpgtd", "packuswb", "punpckhbw", "punpckhwd", "punpckhdq", "packssdw",
+        "punpcklqdq", "punpckhqdq"};
+    static char const *const hi[] = {0, "psrlw", "psrld", "psrlq", "paddq", "pmullw", 0, 0,
+        "psubusb", "psubusw", "pminub", "pand", "paddusb", "paddusw", "pmaxub", "pandn", "pavgb",
+        "psraw", "psrad", "pavgw", "pmulhuw", "pmulhw", 0, 0, "psubsb", "psubsw", "pminsw", "por",
+        "paddsb", "paddsw", "pmaxsw", "pxor", 0, "psllw", "pslld", "psllq", "pmuludq", "pmaddwd",
+        "psadbw", 0, "psubb", "psubw", "psubd", "psubq", "paddb", "paddw", "paddd", 0};
+    if (op >= 0x60 && op <= 0x6d) return lo[op - 0x60];
+    if (op >= 0x74 && op <= 0x76) return op == 0x74 ? "pcmpeqb" : op == 0x75 ? "pcmpeqw" : "pcmpeqd";
+    if (op >= 0xd0) return hi[op - 0xd0];
+    return 0;
+}
+
+// The 0f38 and 0f3a maps: key map << 12 | prefix << 8 | opcode (prefix:
+// 0 none, 1 66, 2 f3, 3 f2).
+static const struct { u16 key; char const *t; } av_map3_[] = {
+    {0x2100, "pshufb Vx,Hx,Wx"}, {0x2101, "phaddw Vx,Hx,Wx"}, {0x2102, "phaddd Vx,Hx,Wx"},
+    {0x2103, "phaddsw Vx,Hx,Wx"}, {0x2104, "pmaddubsw Vx,Hx,Wx"}, {0x2105, "phsubw Vx,Hx,Wx"},
+    {0x2106, "phsubd Vx,Hx,Wx"}, {0x2107, "phsubsw Vx,Hx,Wx"}, {0x2108, "psignb Vx,Hx,Wx"},
+    {0x2109, "psignw Vx,Hx,Wx"}, {0x210a, "psignd Vx,Hx,Wx"}, {0x210b, "pmulhrsw Vx,Hx,Wx"},
+    {0x210c, "@vpermilps Vx,Hx,Wx"}, {0x210d, "@vpermilpd Vx,Hx,Wx"}, {0x2110, "pblendvb Vx,Wx,A0"},
+    {0x2113, "@vcvtph2ps Vx,Ws"}, {0x2114, "blendvps Vx,Wx,A0"}, {0x2115, "blendvpd Vx,Wx,A0"},
+    {0x2116, "@vpermps Vx,Hx,Wx"}, {0x2117, "ptest Vx,Wx"}, {0x2118, "@vbroadcastss Vx,Ws"},
+    {0x2119, "@vbroadcastsd Vx,Ws"}, {0x211a, "@vbroadcastf128 Vx,Mx"}, {0x211c, "pabsb Vx,Wx"},
+    {0x211d, "pabsw Vx,Wx"}, {0x211e, "pabsd Vx,Wx"}, {0x2120, "pmovsxbw Vx,Ws"},
+    {0x2121, "pmovsxbd Vx,Ws"}, {0x2122, "pmovsxbq Vx,Ws"}, {0x2123, "pmovsxwd Vx,Ws"},
+    {0x2124, "pmovsxwq Vx,Ws"}, {0x2125, "pmovsxdq Vx,Ws"}, {0x2128, "pmuldq Vx,Hx,Wx"},
+    {0x2129, "pcmpeqq Vx,Hx,Wx"}, {0x212a, "movntdqa Vx,Mx"}, {0x212b, "packusdw Vx,Hx,Wx"},
+    {0x212c, "@vmaskmovps Vx,Hx,Mx"}, {0x212e, "@vmaskmovps Mx,Hx,Vx"},
+    {0x2130, "pmovzxbw Vx,Ws"}, {0x2131, "pmovzxbd Vx,Ws"}, {0x2132, "pmovzxbq Vx,Ws"},
+    {0x2133, "pmovzxwd Vx,Ws"}, {0x2134, "pmovzxwq Vx,Ws"}, {0x2135, "pmovzxdq Vx,Ws"},
+    {0x2136, "@vpermd Vx,Hx,Wx"}, {0x2137, "pcmpgtq Vx,Hx,Wx"}, {0x2138, "pminsb Vx,Hx,Wx"},
+    {0x2139, "pminsd Vx,Hx,Wx"}, {0x213a, "pminuw Vx,Hx,Wx"}, {0x213b, "pminud Vx,Hx,Wx"},
+    {0x213c, "pmaxsb Vx,Hx,Wx"}, {0x213d, "pmaxsd Vx,Hx,Wx"}, {0x213e, "pmaxuw Vx,Hx,Wx"},
+    {0x213f, "pmaxud Vx,Hx,Wx"}, {0x2140, "pmulld Vx,Hx,Wx"}, {0x2141, "phminposuw Vx,Wx"},
+    {0x2145, "@vpsrlv& Vx,Hx,Wx"}, {0x2146, "@vpsravd Vx,Hx,Wx"}, {0x2147, "@vpsllv& Vx,Hx,Wx"},
+    {0x2158, "@vpbroadcastd Vx,Ws"}, {0x2159, "@vpbroadcastq Vx,Ws"},
+    {0x215a, "@vbroadcasti128 Vx,Mx"}, {0x2178, "@vpbroadcastb Vx,Ws"},
+    {0x2179, "@vpbroadcastw Vx,Ws"}, {0x218c, "@vpmaskmov& Vx,Hx,Mx"},
+    {0x218e, "@vpmaskmov& Mx,Hx,Vx"}, {0x20f0, "movbe Gv,Mv"}, {0x20f1, "movbe Mv,Gv"},
+    {0x23f0, "crc32* Ky,Eb"}, {0x23f1, "crc32* Ky,Ev"}, {0x20f2, "@andn Gy,By,Ey"},
+    {0x20f3, "@#13 By,Ey"}, {0x20f5, "@bzhi Gy,Ey,By"}, {0x22f5, "@pext Gy,By,Ey"},
+    {0x23f5, "@pdep Gy,By,Ey"}, {0x23f6, "@mulx Gy,By,Ey"}, {0x20f7, "@bextr Gy,Ey,By"},
+    {0x21f7, "@shlx Gy,Ey,By"}, {0x22f7, "@sarx Gy,Ey,By"}, {0x23f7, "@shrx Gy,Ey,By"},
+    {0x3100, "@vpermq Vx,Wx,Ib"}, {0x3101, "@vpermpd Vx,Wx,Ib"}, {0x3102, "@vpblendd Vx,Hx,Wx,Ib"},
+    {0x3104, "@vpermilps Vx,Wx,Ib"}, {0x3105, "@vpermilpd Vx,Wx,Ib"},
+    {0x3106, "@vperm2f128 Vx,Hx,Wx,Ib"}, {0x3108, "roundps Vx,Wx,Ib"}, {0x3109, "roundpd Vx,Wx,Ib"},
+    {0x310a, "roundss Vs,Hs,Ws,Ib"}, {0x310b, "roundsd Vs,Hs,Ws,Ib"},
+    {0x310c, "blendps Vx,Hx,Wx,Ib"}, {0x310d, "blendpd Vx,Hx,Wx,Ib"},
+    {0x310e, "pblendw Vx,Hx,Wx,Ib"}, {0x310f, "palignr Vx,Hx,Wx,Ib"}, {0x3114, "pextrb Ed,Vs,Ib"},
+    {0x3115, "pextrw Ed,Vs,Ib"}, {0x3116, "pextr& Ey,Vs,Ib"}, {0x3117, "extractps Ed,Vs,Ib"},
+    {0x3118, "@vinsertf128 Vx,Hx,Ws,Ib"}, {0x3119, "@vextractf128 Ws,Vx,Ib"},
+    {0x311d, "@vcvtps2ph Ws,Vx,Ib"}, {0x3120, "pinsrb Vs,Hs,Ed,Ib"},
+    {0x3121, "insertps Vs,Hs,Ws,Ib"}, {0x3122, "pinsr& Vs,Hs,Ey,Ib"},
+    {0x3138, "@vinserti128 Vx,Hx,Ws,Ib"}, {0x3139, "@vextracti128 Ws,Vx,Ib"},
+    {0x3140, "dpps Vx,Hx,Wx,Ib"}, {0x3141, "dppd Vx,Hx,Wx,Ib"}, {0x3142, "mpsadbw Vx,Hx,Wx,Ib"},
+    {0x3144, "pclmulqdq Vx,Hx,Wx,Ib"}, {0x3146, "@vperm2i128 Vx,Hx,Wx,Ib"},
+    {0x314a, "@vblendvps Vx,Hx,Wx,Lx"}, {0x314b, "@vblendvpd Vx,Hx,Wx,Lx"},
+    {0x314c, "@vpblendvb Vx,Hx,Wx,Lx"}, {0x3160, "pcmpestrm Vs,Ws,Ib"},
+    {0x3161, "pcmpestri Vs,Ws,Ib"}, {0x3162, "pcmpistrm Vs,Ws,Ib"}, {0x3163, "pcmpistri Vs,Ws,Ib"},
+    {0x33f0, "@rorx Gy,Ey,Ib"},
+};
+
+static char const *const av_x87m_[8] = {   // memory forms, by opcode d8..df then reg
+    "fadds fmuls fcoms fcomps fsubs fsubrs fdivs fdivrs", "flds - fsts fstps fldenv fldcw fnstenv fnstcw",
+    "fiaddl fimull ficoml ficompl fisubl fisubrl fidivl fidivrl", "fildl fisttpl fistl fistpl - fldt - fstpt",
+    "faddl fmull fcoml fcompl fsubl fsubrl fdivl fdivrl", "fldl fisttpll fstl fstpl frstor - fnsave fnstsw",
+    "fiadds fimuls ficoms ficomps fisubs fisubrs fidivs fidivrs", "filds fisttps fists fistps fbld fildll fbstp fistpll",
+};
+static char const *const av_x87r_[8] = {   // register forms: t %st,%st(i); i %st(i),%st; 1 %st(i)
+    "fadd:t fmul:t fcom:1 fcomp:1 fsub:t fsubr:t fdiv:t fdivr:t", "fld:1 fxch:1 - - - - - -",
+    "fcmovb:t fcmove:t fcmovbe:t fcmovu:t - - - -", "fcmovnb:t fcmovne:t fcmovnbe:t fcmovnu:t - fucomi:t fcomi:t -",
+    "fadd:i fmul:i - - fsub:i fsubr:i fdiv:i fdivr:i", "ffree:1 - fst:1 fstp:1 fucom:1 fucomp:1 - -",
+    "faddp:i fmulp:i - - fsubp:i fsubrp:i fdivp:i fdivrp:i", "- - - - - fucomip:t fcomip:t -",
+};
+
+// Word k (from 0) of a space-separated list; its length in *n, 0 if none.
+static char const *av_dword_(char const *s, i32 k, i32 *n)
+{
+    for (; k > 0 && *s; s++) if (*s == ' ') k--;
+    *n = 0;
+    while (s[*n] && s[*n] != ' ' && s[*n] != '|') ++*n;
+    return *n && !(*n == 1 && *s == '-') ? s : 0;
+}
+
+typedef struct {
+    u8 const *p;
+    iz  n;
+    i32 i, mod, reg, rm, osz, vex, vl, vw, vvvv, vused, rex, bad;
+    av_dop mem;
+} av_dst;
+
+static u64 av_dimm_(av_dst *S, i32 n)
+{
+    if (S->i + n > S->n) { S->bad = 1; return 0; }
+    u64 v = av_rd_(S->p + S->i, n);
+    S->i += n;
+    return v;
+}
+
+static i64 av_dsx_(u64 v, i32 bytes)
+{
+    i32 s = 64 - 8*bytes;
+    return s ? (i64)(v << s) >> s : (i64)v;
+}
+
+// ModRM and the memory operand it names
+static void av_dmodrm_(av_dst *S, b32 a32)
+{
+    u8 b = (u8)av_dimm_(S, 1);
+    S->mod = b >> 6;
+    S->reg = (b >> 3 & 7) | (S->rex & 4 ? 8 : 0);
+    S->rm  = (b & 7) | (S->rex & 1 ? 8 : 0);
+    if (S->bad || S->mod == 3) return;
+    av_dop *x = &S->mem;
+    x->kind = DK_MEM;
+    x->index = NOREG;
+    x->scale = 1;
+    x->a32 = (u8)a32;
+    i32 dl = S->mod == 1 ? 1 : S->mod == 2 ? 4 : 0;
+    if ((b & 7) == 4) {
+        u8 sib = (u8)av_dimm_(S, 1);
+        i32 ix = (sib >> 3 & 7) | (S->rex & 2 ? 8 : 0);
+        x->scale = (u8)(1 << (sib >> 6));
+        x->reg = (i8)((sib & 7) | (S->rex & 1 ? 8 : 0));
+        if ((sib & 7) == 5 && S->mod == 0) { x->reg = NOREG; dl = 4; }
+        if (ix != 4) x->index = (i8)ix;
+        else if (x->reg == NOREG ? x->scale != 1 : ((x->reg & 7) != 4 || x->scale != 1)) x->index = 16;
+    } else if ((b & 7) == 5 && S->mod == 0) {
+        x->reg = RIP;
+        dl = 4;
+    } else {
+        x->reg = (i8)S->rm;
+    }
+    x->nodisp = (u8)(dl == 0);
+    x->foff = (u8)S->i;
+    x->fsz = (u8)dl;
+    x->v = dl ? av_dsx_(av_dimm_(S, dl), dl) : 0;
+}
+
+static av_dop av_dopreg_(i32 r, i32 size)
+{
+    av_dop o = {0};
+    o.kind = DK_REG;
+    o.reg = (i8)r;
+    o.size = (u8)size;
+    return o;
+}
+
+// One instruction at p (n bytes there), at offset at (for branch
+// targets). Its length, or 0 if it is not one av_dis1_ knows.
+static i32 av_dis1_(u8 const *p, iz n, iz at, av_dins *d)
+{
+    av_dst S = {0};
+    S.p = p;
+    S.n = n < 15 ? n : 15;
+    av_zero_(d, (iz)sizeof(*d));
+    u8 pf[16];
+    i32 npf = 0, o66 = 0, a32 = 0, rep = 0, seg = 0;
+    while (S.i < S.n) {
+        u8 c = p[S.i];
+        if (c == 0x66) o66 = 1;
+        else if (c == 0x67) a32 = 1;
+        else if (c == 0xf2 || c == 0xf3) rep = c;
+        else if (c == 0x2e || c == 0x36 || c == 0x3e || c == 0x26 || c == 0x64 || c == 0x65) seg = c;
+        else if (c != 0xf0) break;
+        pf[npf++] = c;
+        S.i++;
+    }
+    if (S.i < S.n && (p[S.i] & 0xf0) == 0x40) S.rex = p[S.i++];
+    i32 op = (i32)av_dimm_(&S, 1), map = 0, mp = rep == 0xf3 ? 2 : rep == 0xf2 ? 3 : o66;
+    if ((op == 0xc4 || op == 0xc5) && !S.rex && !o66 && !rep) {
+        u32 b1 = (u32)av_dimm_(&S, 1), b2 = op == 0xc4 ? (u32)av_dimm_(&S, 1) : b1;
+        S.vex = 1;
+        S.rex = (b1 & 0x80 ? 0 : 4) | (op == 0xc5 ? 0 : (b1 & 0x40 ? 0 : 2) | (b1 & 0x20 ? 0 : 1));
+        map = op == 0xc5 ? 1 : (i32)(b1 & 31);
+        S.vw = op == 0xc4 && (b2 & 0x80);
+        if (S.vw) S.rex |= 8;
+        S.vvvv = (i32)(~b2 >> 3 & 15);
+        S.vl = (b2 >> 2) & 1;
+        mp = (i32)(b2 & 3);
+        op = (i32)av_dimm_(&S, 1);
+        if (map < 1 || map > 3) return 0;
+    } else if (op == 0x0f) {
+        op = (i32)av_dimm_(&S, 1);
+        map = 1;
+        if (op == 0x38 || op == 0x3a) {
+            map = op == 0x38 ? 2 : 3;
+            op = (i32)av_dimm_(&S, 1);
+        }
+    }
+    if (S.bad) return 0;
+    i32 w = (S.rex & 8) != 0;
+    b32 used66 = 0, usedrep = 0, usedseg = 0;
+    char buf[48];
+    char const *t = 0;
+    // the template
+    if (map == 0) {
+        static char const *const alu[] = {"add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"};
+        static char const *const form[] = {"* Eb,Gb", "* Ev,Gv", " Gb,Eb", " Gv,Ev", " Ab,Ib", " Av,Iz"};
+        char const *f = 0, *mn = 0;
+        if (op < 0x40 && (op & 7) < 6) { mn = alu[op >> 3]; f = form[op & 7]; }
+        else if (op >= 0x50 && op < 0x58) t = "^push Zv";
+        else if (op >= 0x58 && op < 0x60) t = "^pop Zv";
+        else if (op >= 0x70 && op < 0x80) { mn = av_ccn_[op & 15]; f = " Jb"; }
+        else if (op >= 0x91 && op < 0x98) t = "xchg Zv,Av";
+        else if (op >= 0xb0 && op < 0xb8) t = "mov Zb,Ib";
+        else if (op >= 0xb8 && op < 0xc0) t = w ? "movabs Zv,Iv" : "mov Zv,Iv";
+        else if (op == 0x90) {
+            if (S.rex & 1) t = "xchg Zv,Av";
+            else if (rep == 0xf3) { t = "pause"; usedrep = 1; }
+            else t = o66 ? "xchg Zv,Av" : "nop";
+        }
+        else if (op == 0x98 || op == 0x99) {
+            i32 k = w ? 2 : o66 ? 0 : 1;
+            t = op == 0x98 ? (char const *const[]){"cbtw", "cwtl", "cltq"}[k]
+                           : (char const *const[]){"cwtd", "cltd", "cqto"}[k];
+            used66 = o66;
+        }
+        else if (op >= 0xd8 && op <= 0xdf) t = "x87";
+        else t = av_map1_[op];
+        if (mn) {
+            i32 k = 0;
+            if (f[1] == 'J') buf[k++] = 'j';
+            for (char const *s = mn; *s; s++) buf[k++] = *s;
+            for (char const *s = f; *s; s++) buf[k++] = *s;
+            buf[k] = 0;
+            t = buf;
+        }
+    } else if (map == 1) {
+        char const *cf = op >= 0x40 && op < 0x50 ? "cmov" : op >= 0x80 && op < 0x90 ? "j"
+                       : op >= 0x90 && op < 0xa0 ? "set" : 0;
+        if (cf && !S.vex) {
+            i32 k = 0;
+            for (char const *s = cf; *s; s++) buf[k++] = *s;
+            for (char const *s = av_ccn_[op & 15]; *s; s++) buf[k++] = *s;
+            char const *f = cf[0] == 'c' ? " Gv,Ev" : cf[0] == 'j' ? " Jz" : " Eb";
+            for (char const *s = f; *s; s++) buf[k++] = *s;
+            buf[k] = 0;
+            t = buf;
+        } else if (op >= 0xc8 && op < 0xd0 && !S.vex) {
+            t = "bswap Zv";
+        } else if (op == 0x01 && !S.vex && S.i < S.n) {
+            u8 c = p[S.i];
+            t = c == 0xd0 ? "xgetbv" : c == 0xd1 ? "xsetbv" : c == 0xf9 ? "rdtscp" : 0;
+            if (t) S.i++;
+        } else if (op == 0x1e && rep == 0xf3 && S.i < S.n && (p[S.i] == 0xfa || p[S.i] == 0xfb)) {
+            t = p[S.i++] == 0xfa ? "endbr64" : "endbr32";
+            usedrep = 1;
+        } else if (op == 0x77) {
+            t = !S.vex ? "emms" : S.vl ? "@vzeroall" : "@vzeroupper";
+        } else if (op == 0xae || op == 0xc7) {
+            t = "special";
+        } else if (av_map2_[op]) {
+            t = av_map2_[op];
+        } else if (mp == 1 && av_p66_((u8)op)) {
+            i32 k = 0;
+            for (char const *s = av_p66_((u8)op); *s; s++) buf[k++] = *s;
+            b32 sh = op == 0xd1 || op == 0xd2 || op == 0xd3 || op == 0xe1 || op == 0xe2 || op == 0xf1 || op == 0xf2
+                  || op == 0xf3;   // shifts: the count is an xmm register at any size
+            for (char const *s = sh ? " Vx,Hx,Ws" : " Vx,Hx,Wx"; *s; s++) buf[k++] = *s;
+            buf[k] = 0;
+            t = buf;
+            used66 = 1;
+        }
+        if (t && t != buf) {   // the alternative for the mandatory prefix
+            i32 nb = 0;
+            for (char const *s = t; *s; s++) nb += *s == '|';
+            if (nb) {
+                i32 k = mp;
+                char const *s = t;
+                for (i32 j = 0; j < k && *s; s++) if (*s == '|') j++;
+                if (!*s || *s == '|') {   // none for it: 66 is the operand size
+                    if (mp != 1 || S.vex || t[0] == '|') return 0;
+                    s = t;
+                    k = 0;
+                } else if (k) {
+                    if (k == 1) used66 = 1; else usedrep = 1;
+                }
+                i32 j = 0;
+                while (s[j] && s[j] != '|' && j < 47) { buf[j] = s[j]; j++; }
+                buf[j] = 0;
+                t = buf;
+            }
+        }
+    } else if (S.vex && map == 2 && mp == 1 && ((op >= 0x96 && op <= 0x9f) || (op >= 0xa6 && op <= 0xaf)
+                                               || (op >= 0xb6 && op <= 0xbf))) {
+        static char const *const fn[] = {"fmaddsub", "fmsubadd", "fmadd", "fmadd", "fmsub", "fmsub",
+                                         "fnmadd", "fnmadd", "fnmsub", "fnmsub"};
+        i32 lo = op & 15, k = 0;
+        b32 sc = lo >= 9 && (lo & 1);
+        buf[k++] = '@';
+        buf[k++] = 'v';
+        for (char const *s = fn[lo - 6]; *s; s++) buf[k++] = *s;
+        for (char const *s = op < 0xa0 ? "132" : op < 0xb0 ? "213" : "231"; *s; s++) buf[k++] = *s;
+        buf[k++] = sc ? 's' : 'p';
+        buf[k++] = S.vw ? 'd' : 's';
+        for (char const *s = sc ? " Vs,Hs,Ws" : " Vx,Hx,Wx"; *s; s++) buf[k++] = *s;
+        buf[k] = 0;
+        t = buf;
+    } else {
+        for (i32 pass = 0; pass < 2 && !t; pass++) {   // then 66 as the operand size (movbe)
+            u32 key = (u32)map << 12 | (u32)(pass ? 0 : mp) << 8 | (u32)op;
+            for (i32 k = 0; k < countof(av_map3_); k++) if (av_map3_[k].key == key) t = av_map3_[k].t;
+            if (t && !pass && mp == 1) used66 = 1;
+            else if (t && !pass && mp) usedrep = 1;
+            if (mp != 1 || S.vex) break;
+        }
+    }
+    if (!t) return 0;
+    // flags and the mnemonic
+    b32 d64 = 0, vonly = 0, sfx = 0;
+    i32 grp = -1, x87 = t[0] == 'x' && t[1] == '8';
+    if (*t == '@') { vonly = 1; t++; }
+    if (*t == '^') { d64 = 1; t++; }
+    if (*t == '#') {
+        grp = 0;
+        for (t++; *t >= '0' && *t <= '9'; t++) grp = grp*10 + *t - '0';
+    }
+    char const *mn = t;
+    while (*t && *t != ' ') t++;
+    i32 mnl = (i32)(t - mn);
+    if (*t == ' ') t++;
+    char const *ops = t;
+    if (vonly && !S.vex) return 0;
+    b32 xmm = 0, needm = grp >= 0 || x87 || (map == 1 && (op == 0xae || op == 0xc7));
+    for (char const *s = ops; *s; s++) {
+        if (s == ops || s[-1] == ',') {
+            if (*s == 'V' || *s == 'W' || *s == 'U' || *s == 'H') xmm = 1;
+            if (*s == 'E' || *s == 'G' || *s == 'K' || *s == 'M' || *s == 'V' || *s == 'W' || *s == 'U' || *s == 'S') needm = 1;
+        }
+    }
+    if (S.vex && !xmm && !vonly && !(map == 1 && op == 0xae)) return 0;
+    if (needm) av_dmodrm_(&S, a32);
+    if (S.bad) return 0;
+    if (grp >= 0) {
+        i32 gl;
+        mn = av_dword_(av_grp_[grp], S.reg & 7, &gl);
+        if (!mn) return 0;
+        mnl = gl;
+        if (*mn == '^') { d64 = 1; mn++; mnl--; }
+        if (grp == 6 && (S.reg & 7) >= 2 && (S.reg & 7) <= 5) d->star = 1;
+        if (grp == 3 && (S.reg & 7) < 2) ops = op == 0xf6 ? "Eb,Ib" : "Ev,Iz";   // test $imm
+        if (grp == 6 && ((S.reg & 7) == 3 || (S.reg & 7) == 5) && S.mod == 3) return 0;
+        if (grp == 8 && S.mod == 3) mnl = 3;   // nop %eax
+    }
+    if (x87) {
+        i32 k = op - 0xd8, r = S.reg & 7, l;
+        if (S.mod != 3) {
+            mn = av_dword_(av_x87m_[k], r, &l);
+            if (!mn) return 0;
+            mnl = l;
+            ops = "Mb";
+        } else {
+            static char const *const d9[] = {"fchs", "fabs", 0, 0, "ftst", "fxam", 0, 0, "fld1", "fldl2t",
+                "fldl2e", "fldpi", "fldlg2", "fldln2", "fldz", 0, "f2xm1", "fyl2x", "fptan", "fpatan",
+                "fxtract", "fprem1", "fdecstp", "fincstp", "fprem", "fyl2xp1", "fsqrt", "fsincos",
+                "frndint", "fscale", "fsin", "fcos"};
+            i32 rm = S.rm & 7, c = 0xc0 | r << 3 | rm;
+            ops = "";
+            mn = 0;
+            if (k == 1 && c >= 0xe0) mn = d9[c - 0xe0];
+            else if (k == 1 && c == 0xd0) mn = "fnop";
+            else if (k == 2 && c == 0xe9) mn = "fucompp";
+            else if (k == 3 && c == 0xe2) mn = "fnclex";
+            else if (k == 3 && c == 0xe3) mn = "fninit";
+            else if (k == 6 && c == 0xd9) mn = "fcompp";
+            else if (k == 7 && c == 0xe0) { mn = "fnstsw"; ops = "Aw"; }
+            if (mn) {
+                mnl = 0;
+                while (mn[mnl]) mnl++;
+            } else {
+                mn = av_dword_(av_x87r_[k], r, &l);
+                if (!mn) return 0;
+                mnl = l - 2;
+                char f = mn[l - 1];
+                ops = f == 't' ? "Ft,Fi" : f == 'i' ? "Fi,Ft" : "Fi";
+            }
+        }
+    }
+    if (map == 1 && op == 0xae) {   // fences, mxcsr, fxsave
+        static char const *const mem[] = {"fxsave", "fxrstor", "ldmxcsr", "stmxcsr", "xsave", "xrstor",
+                                          "xsaveopt", "clflush"};
+        i32 r = S.reg & 7;
+        mn = S.mod == 3 ? (r == 5 ? "lfence" : r == 6 ? "mfence" : r == 7 ? "sfence" : 0) : mem[r];
+        if (!mn || (S.vex && (S.mod == 3 || (r != 2 && r != 3))) || rep || o66) return 0;
+        if (S.vex) mn = r == 2 ? "vldmxcsr" : "vstmxcsr";
+        vonly = S.vex;
+        mnl = 0;
+        while (mn[mnl]) mnl++;
+        ops = S.mod == 3 ? "" : "Mb";
+    }
+    if (map == 1 && op == 0xc7) {
+        i32 r = S.reg & 7;
+        if (S.vex || (r != 1 && r != 6 && r != 7) || (r == 1) != (S.mod != 3)) return 0;
+        mn = r == 1 ? (w ? "cmpxchg16b" : "cmpxchg8b") : r == 6 ? "rdrand" : rep == 0xf3 ? "rdpid" : "rdseed";
+        if (rep == 0xf3 && r == 7) usedrep = 1, w = 1;
+        mnl = 0;
+        while (mn[mnl]) mnl++;
+        ops = r == 1 ? "Mq" : "Ev";
+    }
+    if (map == 1 && (op == 0x12 || op == 0x16) && mp == 0 && S.mod == 3) {
+        mn = op == 0x12 ? "movhlps" : "movlhps";
+        mnl = 7;
+        ops = "Vs,Hs,Us";
+    }
+    S.osz = w ? 8 : o66 && !used66 ? 2 : d64 ? 8 : 4;
+    if (o66 && !used66 && !xmm) used66 = 1;
+    // operands
+    i32 esz = 0, sized = 0, vh = 0;
+    for (char const *s = ops; *s && d->nop < 5;) {
+        char c0 = s[0], c1 = s[1];
+        if (!c1) return 0;
+        s += 2;
+        if (*s == ',') s++;
+        av_dop *o = &d->op[d->nop];
+        i32 sz = c1 == 'b' ? 1 : c1 == 'w' ? 2 : c1 == 'd' ? 4 : c1 == 'q' ? 8 : c1 == 'v' ? S.osz
+               : c1 == 'y' ? (w ? 8 : 4) : c1 == 'z' ? (S.osz == 2 ? 2 : 4) : c1 == 'x' ? (S.vl ? 32 : 16)
+               : c1 == 's' ? 16 : S.osz;
+        switch (c0) {
+        case 'E': case 'M': case 'W': case 'U':
+            if (S.mod == 3) {
+                if (c0 == 'M') return 0;
+                *o = av_dopreg_(S.rm, c0 == 'E' ? sz : sz < 16 ? 16 : sz);
+                if (c0 == 'E') { o->sized = 1; sized = 1; }
+            } else {
+                if (c0 == 'U') return 0;
+                *o = S.mem;
+                usedseg = 1;
+                if (c0 == 'E' && !esz) esz = sz;
+            }
+            break;
+        case 'G': case 'K':   // K: not a size (crc32)
+            *o = av_dopreg_(S.reg, sz);
+            o->sized = c0 == 'G';
+            sized |= c0 == 'G';
+            break;
+        case 'V':
+            *o = av_dopreg_(S.reg, sz);
+            break;
+        case 'H':
+            if (!S.vex || (c1 == 'm' && S.mod != 3)) continue;
+            *o = av_dopreg_(S.vvvv, c1 == 'm' ? 16 : sz);
+            vh = 1;
+            break;
+        case 'B':
+            *o = av_dopreg_(S.vvvv, sz);
+            o->sized = 1;
+            vh = 1;
+            break;
+        case 'L':
+            *o = av_dopreg_((i32)(av_dimm_(&S, 1) >> 4), sz);
+            break;
+        case 'Z':
+            *o = av_dopreg_((op & 7) | (S.rex & 1 ? 8 : 0), sz);
+            o->sized = 1;
+            sized = 1;
+            break;
+        case 'S':
+            if ((S.reg & 7) > 5) return 0;
+            *o = av_dopreg_(S.reg & 7, 3);
+            break;
+        case 'F':
+            o->kind = DK_ST;
+            o->v = c1 == 'i' ? S.rm & 7 : -1;
+            break;
+        case 'X': case 'Y':
+            o->kind = DK_MEM;
+            o->reg = c0 == 'X' ? RSI : RDI;
+            o->index = NOREG;
+            o->scale = 1;
+            o->nodisp = 1;
+            o->a32 = (u8)a32;
+            if (c0 == 'X') usedseg = 1;
+            else o->seg = 1;   // never a segment
+            break;
+        case 'A':
+            if (c1 == '1') o->kind = DK_ONE;
+            else if (c1 == '0') *o = av_dopreg_(0, 16);
+            else {
+                *o = av_dopreg_(c1 == 'c' ? RCX : c1 == 'd' ? RDX : RAX,
+                              c1 == 'b' || c1 == 'c' ? 1 : c1 == 'v' ? S.osz : 2);
+                if (c1 == 'v' || c1 == 'b') { o->sized = 1; sized = 1; }
+                if (c1 == 'd') o->size = 5;   // (%dx)
+            }
+            break;
+        case 'I': {
+            i32 n = c1 == 'b' || c1 == 's' ? 1 : c1 == 'w' ? 2 : c1 == 'v' ? (w ? 8 : 4) : (S.osz == 2 ? 2 : 4);
+            o->kind = DK_IMM;
+            o->foff = (u8)S.i;
+            o->fsz = (u8)n;
+            u64 v = av_dimm_(&S, n);
+            o->size = (u8)(c1 == 'b' || c1 == 'w' ? n : S.osz);
+            o->v = c1 == 'b' || c1 == 'w' ? (i64)v : av_dsx_(v, n);
+            break;
+        }
+        case 'J': {
+            i32 n = c1 == 'b' ? 1 : S.osz == 2 ? 2 : 4;   // objdump's 16 bits with 66
+            o->kind = DK_REL;
+            o->foff = (u8)S.i;
+            o->fsz = (u8)n;
+            o->v = av_dsx_(av_dimm_(&S, n), n);
+            break;
+        }
+        default:
+            return 0;
+        }
+        if (o->kind == DK_REG && o->size == 1 && o->reg >= 4 && o->reg < 8 && !S.rex && !S.vex) o->reg += 12;
+        d->nop++;
+    }
+    if (S.bad || (S.vex && !vh && S.vvvv)) return 0;
+    d->len = S.i;
+    for (i32 k = 0; k < d->nop; k++) if (d->op[k].kind == DK_REL) d->op[k].v += at + d->len;
+    // the mnemonic's text
+    i32 k = 0;
+    if (S.vex && !vonly) d->mn[k++] = 'v';
+    char sl = S.osz == 1 ? 'b' : S.osz == 2 ? 'w' : S.osz == 4 ? 'l' : 'q';
+    for (i32 j = 0; j < mnl && k < 20; j++) {
+        char c = mn[j];
+        if (c == '%') d->mn[k++] = sl;
+        else if (c == '&') d->mn[k++] = w ? 'q' : 'd';
+        else if (c == '*') sfx = 1;
+        else d->mn[k++] = c;
+    }
+    if (sfx && !sized && esz) d->mn[k++] = esz == 1 ? 'b' : esz == 2 ? 'w' : esz == 4 ? 'l' : 'q';
+    b32 rel = d->nop && d->op[0].kind == DK_REL;
+    if ((d64 || (rel && d->op[0].fsz > 1)) && S.osz == 2 && !sized) d->mn[k++] = 'w';   // objdump's pushw, jnew
+    if (rel && S.osz == 2) d->op[0].v &= 0xffff;
+    if (S.vex && S.mod != 3 && mp && ((op == 0x5a && mp == 1) || (op == 0xe6 && mp != 2))) d->mn[k++] = S.vl ? 'y' : 'x';
+    b32 jcc = rel && ((map == 0 && ((op >= 0x70 && op < 0x80) || (op >= 0xe0 && op < 0xe4)))
+                      || (map == 1 && op >= 0x80 && op < 0x90));
+    if (jcc && (seg == 0x2e || seg == 0x3e)) {   // branch hints
+        d->mn[k++] = ',';
+        d->mn[k++] = 'p';
+        d->mn[k++] = seg == 0x2e ? 'n' : 't';
+    }
+    d->mn[k] = 0;
+    if (map == 0 && op == 0x63 && !w) av_cpy_(d->mn, "movsxd", 7);
+    if (map == 1 && op == 0xae && S.mod != 3 && w && ((S.reg & 7) < 2 || ((S.reg & 7) > 3 && (S.reg & 7) < 7))) {
+        av_cpy_(d->mn + k, "64", 3);
+    }
+    if (map == 1 && op == 0xc2) {   // cmpps $k: cmpltps and the like
+        static char const *const pr[] = {"eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord", "eq_uq",
+            "nge", "ngt", "false", "neq_oq", "ge", "gt", "true", "eq_os", "lt_oq", "le_oq", "unord_s",
+            "neq_us", "nlt_uq", "nle_uq", "ord_s", "eq_us", "nge_uq", "ngt_uq", "false_os", "neq_os",
+            "ge_oq", "gt_oq", "true_us"};
+        i64 v = d->op[d->nop - 1].v;
+        if (v < (S.vex ? 32 : 8)) {
+            char s0 = d->mn[k - 2], s1 = d->mn[k - 1];
+            k = S.vex;
+            d->mn[0] = 'v';
+            for (char const *s = "cmp"; *s; s++) d->mn[k++] = *s;
+            for (char const *s = pr[v]; *s; s++) d->mn[k++] = *s;
+            d->mn[k++] = s0;
+            d->mn[k++] = s1;
+            d->mn[k] = 0;
+            d->nop--;
+        }
+    }
+    // prefixes nothing used, by name
+    b32 hasmem = 0, str = map == 0 && ((op >= 0xa4 && op <= 0xa7) || (op >= 0xaa && op <= 0xaf));
+    for (i32 j = 0; j < d->nop; j++) hasmem |= d->op[j].kind == DK_MEM;
+    i32 pl = 0, last66 = -1, lastrep = -1, lastseg = -1;
+    for (i32 j = 0; j < npf; j++) {
+        if (pf[j] == 0x66) last66 = j;
+        if (pf[j] == 0xf2 || pf[j] == 0xf3) lastrep = j;
+        if (pf[j] != 0x66 && pf[j] != 0x67 && pf[j] != 0xf0 && pf[j] != 0xf2 && pf[j] != 0xf3) lastseg = j;
+    }
+    if (jcc && (seg == 0x2e || seg == 0x3e)) {
+        // a branch hint: in the mnemonic
+    } else if ((seg == 0x64 || seg == 0x65) && hasmem && usedseg) {
+        for (i32 j = 0; j < d->nop; j++) if (d->op[j].kind == DK_MEM && !d->op[j].seg) d->op[j].seg = (u8)seg;
+    } else {
+        lastseg = -1;
+    }
+    for (i32 j = 0; j < npf; j++) {
+        u8 c = pf[j];
+        char const *s = 0;
+        if (c == 0x66) s = j == last66 && used66 ? 0 : "data16 ";
+        else if (c == 0x67) s = hasmem ? 0 : "addr32 ";
+        else if (c == 0xf0) s = "lock ";
+        else if (c == 0xf2 || c == 0xf3) {
+            if (j == lastrep && usedrep) s = 0;
+            else if (str && c == 0xf3) s = op == 0xa6 || op == 0xa7 || op == 0xae || op == 0xaf ? "repz " : "rep ";
+            else s = c == 0xf3 ? "repz " : (rel && !(map == 0 && op >= 0xe0 && op < 0xe4)) || (map == 0 && (op == 0xc3 || op == 0xc2))
+                                 || d->star ? "bnd " : "repnz ";
+        } else if (j != lastseg) {
+            s = c == 0x2e ? "cs " : c == 0x36 ? "ss " : c == 0x26 ? "es " : c == 0x64 ? "fs " : c == 0x65 ? "gs "
+              : d->star ? "notrack " : "ds ";
+        }
+        for (; s && *s && pl < 30; s++) d->pfx[pl++] = *s;
+    }
+    d->pfx[pl] = 0;
+    return d->len;
+}
+
+// The listing: GNU as source for an object. Each instruction is its
+// bytes, with its text as a comment; relocations are .reloc directives
+// (.quad in data), so the source assembles back to the same object.
+typedef struct {
+    av_module *m;
+    av_obj    *o;
+    av_buf     b;
+    i32        sec, nr, ns;
+    i32       *ri, *si;   // the section's relocations by offset, symbols by value
+    u8        *kind;      // code: per byte, below
+} av_lst;
+
+enum { LK_INSN = 1, LK_RAW = 2, LK_TAB = 3, LK_SYM = 0x40, LK_LBL = 0x80 };
+
+static i32 av_relsize_(u32 t)
+{
+    switch (t) {
+    case R_X86_64_64: case R_X86_64_DTPMOD64: case R_X86_64_DTPOFF64: case R_X86_64_TPOFF64:
+    case R_X86_64_PC64: case 25: case 27: case 28: case 29: case 30: case 31: case R_X86_64_SIZE64:
+    case 38: return 8;
+    case R_X86_64_16: case R_X86_64_PC16: return 2;
+    case R_X86_64_8: case R_X86_64_PC8: return 1;
+    case R_X86_64_NONE: case 35: return 0;
+    default: return 4;
+    }
+}
+
+static char const *av_relname_(u32 t)
+{
+    static char const *const n[] = {"NONE", "64", "PC32", "GOT32", "PLT32", "COPY", "GLOB_DAT",
+        "JUMP_SLOT", "RELATIVE", "GOTPCREL", "32", "32S", "16", "PC16", "8", "PC8", "DTPMOD64",
+        "DTPOFF64", "TPOFF64", "TLSGD", "TLSLD", "DTPOFF32", "GOTTPOFF", "TPOFF32", "PC64",
+        "GOTOFF64", "GOTPC32", "GOT64", "GOTPCREL64", "GOTPC64", "GOTPLT64", "PLTOFF64", "SIZE32",
+        "SIZE64", "GOTPC32_TLSDESC", "TLSDESC_CALL", "TLSDESC", "IRELATIVE", "RELATIVE64", "", "",
+        "GOTPCRELX", "REX_GOTPCRELX"};
+    return t < (u32)countof(n) && n[t][0] ? n[t] : 0;
+}
+
+static void av_lsthex2_(av_lst *L, u8 c)
+{
+    av_putstr_(L->m, &L->b, S("0x"));
+    av_put1_(L->m, &L->b, "0123456789abcdef"[c >> 4]);
+    av_put1_(L->m, &L->b, "0123456789abcdef"[c & 15]);
+}
+
+// A name, quoted when as would not take it bare (sec: in .section, where
+// it may have a '-')
+static void av_lstname_(av_module *m, av_buf *b, av_str s, b32 sec)
+{
+    b32 q = !s.len || (s.data[0] >= '0' && s.data[0] <= '9');
+    for (iz i = 0; i < s.len; i++) {
+        char c = s.data[i];
+        if (!((c | 32) >= 'a' && (c | 32) <= 'z') && !(c >= '0' && c <= '9') && c != '_' && c != '.' && c != '$'
+                && !(sec && c == '-')) q = 1;
+    }
+    if (!q) { av_putstr_(m, b, s); return; }
+    av_put1_(m, b, '"');
+    for (iz i = 0; i < s.len; i++) {
+        if (s.data[i] == '"' || s.data[i] == '\\') av_put1_(m, b, '\\');
+        av_put1_(m, b, s.data[i]);
+    }
+    av_put1_(m, b, '"');
+}
+
+static void av_lstsym_(av_lst *L, av_buf *b, i32 sym)
+{
+    av_osym *s = &L->o->syms[sym];
+    av_lstname_(L->m, b, s->type == STT_SECTION && s->sec > 0 ? L->o->secs[s->sec].name : s->name, 0);
+}
+
+// A relocation's target: sym@KIND+addend, the addend moved by adj
+static void av_lstexpr_(av_lst *L, av_buf *b, av_orel *r, i64 adj, b32 kind)
+{
+    static const struct { u8 t; char const *s; } k[] = {
+        {R_X86_64_PLT32, "@PLT"}, {R_X86_64_GOTPCREL, "@GOTPCREL"}, {R_X86_64_GOTPCRELX, "@GOTPCREL"},
+        {R_X86_64_REX_GOTPCRELX, "@GOTPCREL"}, {R_X86_64_TLSGD, "@TLSGD"}, {R_X86_64_TLSLD, "@TLSLD"},
+        {R_X86_64_DTPOFF32, "@DTPOFF"}, {R_X86_64_GOTTPOFF, "@GOTTPOFF"}, {R_X86_64_TPOFF32, "@TPOFF"},
+        {R_X86_64_SIZE32, "@SIZE"}, {3, "@GOT"}, {25, "@GOTOFF"}, {34, "@TLSDESC"},
+    };
+    if (r->sym) av_lstsym_(L, b, r->sym);
+    for (i32 i = 0; kind && i < countof(k); i++) if (k[i].t == r->type) av_putstr_(L->m, b, av_cstr_(k[i].s));
+    i64 a = (i64)((u64)r->add + (u64)adj);
+    if (a > 0 && r->sym) av_put1_(L->m, b, '+');
+    if (a || !r->sym) av_putdec_(L->m, b, a);
+}
+
+// The relocation at off in the section, or null
+static av_orel *av_lstrel_(av_lst *L, i64 off)
+{
+    av_osec *s = &L->o->secs[L->sec];
+    i32 lo = 0, hi = L->nr;
+    while (lo < hi) {
+        i32 mid = (lo + hi) / 2;
+        if (s->rels[L->ri[mid]].off < off) lo = mid + 1; else hi = mid;
+    }
+    return lo < L->nr && s->rels[L->ri[lo]].off == off ? &s->rels[L->ri[lo]] : 0;
+}
+
+// The first symbol at off in the section, or -1
+static i32 av_lstsymat_(av_lst *L, i64 off)
+{
+    i32 lo = 0, hi = L->ns;
+    while (lo < hi) {
+        i32 mid = (lo + hi) / 2;
+        if (L->o->syms[L->si[mid]].value < off) lo = mid + 1; else hi = mid;
+    }
+    return lo < L->ns && L->o->syms[L->si[lo]].value == off ? L->si[lo] : -1;
+}
+
+static void av_lstlabel_(av_lst *L, av_buf *b, i64 off)
+{
+    i32 s = av_lstsymat_(L, off);
+    if (s >= 0) { av_lstsym_(L, b, s); return; }
+    av_fmt_(L->m, b, ".L%d_", L->sec);
+    i32 k = 0;
+    char h[16];
+    do h[k++] = "0123456789abcdef"[off & 15]; while (off >>= 4);
+    while (k) av_put1_(L->m, b, h[--k]);
+}
+
+static b32 av_haslabel_(av_lst *L, i64 off)
+{
+    return off >= 0 && off < L->o->secs[L->sec].b.len && (L->kind[off] & LK_LBL) && (L->kind[off] & 3) != LK_RAW;
+}
+
+static void av_putshex_(av_module *m, av_buf *b, i64 v)
+{
+    if (v < 0) av_put1_(m, b, '-');
+    av_puthex_(m, b, v < 0 ? -(u64)v : (u64)v);
+}
+
+// One operand in AT&T syntax; with L, relocated fields and branch targets
+// by name.
+static void av_dopfmt_(av_module *m, av_buf *b, av_dins *d, av_dop *o, av_lst *L, i64 at)
+{
+    static char const *const hb[] = {"ah", "ch", "dh", "bh"}, *const sr[] = {"es", "cs", "ss", "ds", "fs", "gs"};
+    av_orel *r = L && o->fsz ? av_lstrel_(L, at + o->foff) : 0;
+    u32 t = r ? r->type : 0;
+    b32 pc = t == R_X86_64_PC32 || t == R_X86_64_PLT32 || t == R_X86_64_GOTPCREL || t == R_X86_64_PC16
+          || t == R_X86_64_PC8 || t == R_X86_64_TLSGD || t == R_X86_64_TLSLD || t == R_X86_64_GOTTPOFF
+          || t == R_X86_64_GOTPC32 || t == R_X86_64_GOTPCRELX || t == R_X86_64_REX_GOTPCRELX || t == 34;
+    i64 adj = pc ? d->len - o->foff : 0;
+    switch (o->kind) {
+    case DK_REG:
+        av_put1_(m, b, '%');
+        if (o->size >= 16) av_fmt_(m, b, o->size == 16 ? "xmm%d" : "ymm%d", o->reg);
+        else if (o->size == 3) av_putstr_(m, b, av_cstr_(sr[o->reg]));
+        else if (o->size == 5) { b->len--; av_putstr_(m, b, S("(%dx)")); }
+        else if (o->reg >= 16) av_putstr_(m, b, av_cstr_(hb[o->reg - 16]));
+        else {
+            char const *const *n = o->size == 8 ? av_r64_ : o->size == 4 ? av_r32_ : o->size == 2 ? av_r16_ : av_r8_;
+            av_putstr_(m, b, av_cstr_(n[o->reg]));
+        }
+        break;
+    case DK_ST:
+        av_putstr_(m, b, S("%st"));
+        if (o->v >= 0) av_fmt_(m, b, "(%D)", o->v);
+        break;
+    case DK_ONE:
+        av_putstr_(m, b, S("$1"));
+        break;
+    case DK_IMM:
+        av_put1_(m, b, '$');
+        if (r) av_lstexpr_(L, b, r, adj, 1);
+        else av_puthex_(m, b, o->size >= 8 ? (u64)o->v : (u64)o->v & (((u64)1 << 8*o->size) - 1));
+        break;
+    case DK_REL:
+        if (r) av_lstexpr_(L, b, r, adj, 1);
+        else if (L && av_haslabel_(L, o->v)) av_lstlabel_(L, b, o->v);
+        else av_puthex_(m, b, (u64)o->v);
+        break;
+    case DK_MEM:
+        if (o->seg > 1) av_putstr_(m, b, o->seg == 0x64 ? S("%fs:") : S("%gs:"));
+        if (r) av_lstexpr_(L, b, r, adj, 1);
+        else if (o->reg == NOREG && o->index == NOREG) av_puthex_(m, b, o->a32 ? (u64)o->v & 0xffffffff : (u64)o->v);
+        else if (!o->nodisp || o->reg == NOREG) av_putshex_(m, b, o->v);
+        if (o->reg == NOREG && o->index == NOREG) break;
+        av_put1_(m, b, '(');
+        char const *const *n = o->a32 ? av_r32_ : av_r64_;
+        if (o->reg == RIP) av_putstr_(m, b, o->a32 ? S("%eip") : S("%rip"));
+        else if (o->reg != NOREG) av_fmt_(m, b, "%%%s", n[o->reg]);
+        if (o->index != NOREG) {
+            av_fmt_(m, b, ",%%%s,%d", o->index == 16 ? (o->a32 ? "eiz" : "riz") : n[o->index], o->scale);
+        }
+        av_put1_(m, b, ')');
+        break;
+    }
+}
+
+// The instruction in AT&T syntax: operands reversed (not enter's)
+static void av_disfmt_(av_module *m, av_buf *b, av_dins *d, av_lst *L, i64 at)
+{
+    av_putstr_(m, b, av_cstr_(d->pfx));
+    av_putstr_(m, b, av_cstr_(d->mn));
+    b32 rev = !(d->nop == 2 && d->op[0].kind == DK_IMM && d->op[1].kind == DK_IMM);
+    for (i32 i = 0; i < d->nop; i++) {
+        av_put1_(m, b, i ? ',' : ' ');
+        av_dop *o = &d->op[rev ? d->nop - 1 - i : i];
+        if (d->star && o->kind != DK_REL) av_put1_(m, b, '*');
+        av_dopfmt_(m, b, d, o, L, at);
+    }
+}
+
+// Sort ix[0..n) by key (shell sort: the input is nearly sorted)
+static void av_lstsort_(i32 *ix, i64 const *key, i32 n)
+{
+    for (i32 gap = n / 2; gap > 0; gap = gap == 2 ? 1 : gap * 5 / 11) {
+        for (i32 i = gap; i < n; i++) {
+            i32 x = ix[i], j = i;
+            for (; j >= gap && key[ix[j - gap]] > key[x]; j -= gap) ix[j] = ix[j - gap];
+            ix[j] = x;
+        }
+    }
+}
+
+// Code: which bytes start instructions, which are jump tables (anvil's:
+// lea of a table after the code, then movslq through it; its size from
+// the cmp before) and which are only bytes; branch targets get labels.
+static void av_lstscan_(av_lst *L)
+{
+    av_osec *s = &L->o->secs[L->sec];
+    iz n = s->b.len;
+    u8 const *p = s->b.data;
+    u8 *k = L->kind = NEW(L->m, n + 1, u8), *rs = NEW(L->m, n + 1, u8);
+    for (i32 i = 0; i < L->ns; i++) {
+        i64 v = L->o->syms[L->si[i]].value;
+        if (v >= 0 && v < n) k[v] |= LK_SYM;
+    }
+    for (i32 i = 0; i < L->nr; i++) {
+        av_orel *r = &s->rels[L->ri[i]];
+        rs[r->off] = (u8)(av_relsize_(r->type) | 0x80);
+    }
+    struct { i64 at, n; } *tab = 0;
+    i32 ntab = 0, ctab = 0, age = 99;
+    i64 cmpv = 0;
+    for (iz pos = 0; pos < n;) {
+        i32 t = -1;
+        for (i32 i = 0; i < ntab; i++) if (tab[i].at == pos) t = i;
+        if (t >= 0) {
+            iz q = pos;
+            for (i64 e = 0; e < tab[t].n && q + 4 <= n; e++, q += 4) {
+                if (rs[q] || rs[q + 1] || rs[q + 2] || rs[q + 3] || (k[q + 1] | k[q + 2] | k[q + 3]) & LK_SYM) break;
+                if (q > pos && k[q] & LK_SYM) break;
+                k[q] |= LK_TAB;
+                i64 to = pos + av_dsx_(av_rd_(p + q, 4), 4);
+                if (to >= 0 && to < n) k[to] |= LK_LBL;
+            }
+            if (q > pos) { pos = q; age = 99; continue; }
+        }
+        av_dins d;
+        i32 len = av_dis1_(p + pos, n - pos, pos, &d);
+        b32 ok = len > 0 && !rs[pos];
+        for (i32 j = 1; ok && j < len; j++) {
+            if (k[pos + j] & LK_SYM) ok = 0;
+            for (i32 i = 0; i < ntab; i++) if (tab[i].at == pos + j) ok = 0;
+            if (rs[pos + j]) {
+                b32 f = 0;
+                for (i32 o = 0; o < d.nop; o++) f |= d.op[o].foff == j && d.op[o].fsz == (rs[pos + j] & 0x7f);
+                ok = f;
+            }
+        }
+        if (!ok) {
+            k[pos++] |= LK_RAW;
+            age = 99;
+            continue;
+        }
+        k[pos] |= LK_INSN;
+        for (i32 o = 0; o < d.nop; o++) {
+            if (d.op[o].kind == DK_REL && !rs[pos + d.op[o].foff] && d.op[o].v >= 0 && d.op[o].v < n) k[d.op[o].v] |= LK_LBL;
+        }
+        age++;
+        if (d.mn[0] == 'c' && d.mn[1] == 'm' && d.mn[2] == 'p' && d.nop == 2 && d.op[1].kind == DK_IMM
+                && d.op[0].kind == DK_REG && d.op[0].reg == RAX) {
+            cmpv = d.op[1].v;
+            age = 0;
+        }
+        av_dop *x = &d.op[1];
+        if (age <= 4 && d.mn[0] == 'l' && d.mn[1] == 'e' && d.nop == 2 && x->kind == DK_MEM && x->reg == RIP
+                && !rs[pos + x->foff]) {
+            i64 to = pos + len + x->v;
+            av_dins e;
+            if (to > pos + len && to < n && av_dis1_(p + pos + len, n - pos - len, pos + len, &e) && e.nop == 2
+                    && e.mn[0] == 'm' && e.mn[3] == 's' && e.mn[4] == 'l' && e.op[1].kind == DK_MEM
+                    && e.op[1].reg == d.op[0].reg && e.op[1].scale == 4 && cmpv >= 0 && cmpv < (n - to) / 4) {
+                PUSH(L->m, tab, ntab, ctab);
+                tab[ntab - 1].at = to;
+                tab[ntab - 1].n = cmpv + 1;
+                k[to] |= LK_LBL;
+            }
+        }
+        pos += len;
+    }
+}
+
+// Bytes [from, to) of data: zeros as .zero, text as .ascii or .string
+static void av_lstbytes_(av_lst *L, u8 const *p, i64 from, i64 to, b32 code)
+{
+    av_module *m = L->m;
+    while (from < to) {
+        i64 z = 0, t = 0;
+        while (!code && from + z < to && !p[from + z]) z++;
+        while (!code && from + t < to && p[from + t] >= 0x20 && p[from + t] < 0x7f) t++;
+        if (z >= 8) {
+            av_fmt_(m, &L->b, "\t.zero %D\n", z);
+            from += z;
+        } else if (t >= 4) {
+            if (t > 64) t = 64;
+            b32 nul = from + t < to && !p[from + t];
+            av_putstr_(m, &L->b, nul ? S("\t.string \"") : S("\t.ascii \""));
+            for (i64 i = 0; i < t; i++) {
+                if (p[from + i] == '"' || p[from + i] == '\\') av_put1_(m, &L->b, '\\');
+                av_put1_(m, &L->b, p[from + i]);
+            }
+            av_putstr_(m, &L->b, S("\"\n"));
+            from += t + nul;
+        } else {
+            av_putstr_(m, &L->b, S("\t.byte "));
+            for (i64 i = 0; i < 16 && from < to; i++, from++) {
+                if (i && !code) {   // a run worth its own line next?
+                    i64 zz = 0, tt = 0;
+                    while (from + zz < to && zz < 8 && !p[from + zz]) zz++;
+                    while (from + tt < to && tt < 4 && p[from + tt] >= 0x20 && p[from + tt] < 0x7f) tt++;
+                    if (zz >= 8 || tt >= 4) break;
+                }
+                if (i) av_put1_(m, &L->b, ',');
+                av_lsthex2_(L, p[from]);
+            }
+            av_put1_(m, &L->b, '\n');
+        }
+    }
+}
+
+static void av_lstreloc_(av_lst *L, av_orel *r, i64 k)
+{
+    av_putstr_(L->m, &L->b, S("\t.reloc ."));
+    if (k) av_fmt_(L->m, &L->b, "+%D", k);
+    av_fmt_(L->m, &L->b, ", R_X86_64_%s, ", av_relname_(r->type));
+    av_lstexpr_(L, &L->b, r, 0, 0);
+    av_put1_(L->m, &L->b, '\n');
+}
+
+// A symbol's directives and its label
+static void av_lstdef_(av_lst *L, i32 si, b32 label)
+{
+    av_module *m = L->m;
+    av_osym *s = &L->o->syms[si];
+    static char const *const vis[] = {0, "internal", "hidden", "protected"};
+    static char const *const ty[] = {0, "object", "function", 0, 0, 0, "tls_object", 0, 0, 0, "gnu_indirect_function"};
+    if (s->bind == STB_GLOBAL || s->bind == STB_WEAK) {
+        av_putstr_(m, &L->b, s->bind == STB_WEAK ? S("\t.weak ") : S("\t.globl "));
+        av_lstname_(m, &L->b, s->name, 0);
+        av_put1_(m, &L->b, '\n');
+    }
+    if (vis[s->vis]) {
+        av_fmt_(m, &L->b, "\t.%s ", vis[s->vis]);
+        av_lstname_(m, &L->b, s->name, 0);
+        av_put1_(m, &L->b, '\n');
+    }
+    if (s->type < countof(ty) && ty[s->type]) {
+        av_putstr_(m, &L->b, S("\t.type "));
+        av_lstname_(m, &L->b, s->name, 0);
+        av_fmt_(m, &L->b, ", @%s\n", ty[s->type]);
+    }
+    if (s->size && s->sec != SEC_COMMON) {
+        av_putstr_(m, &L->b, S("\t.size "));
+        av_lstname_(m, &L->b, s->name, 0);
+        av_fmt_(m, &L->b, ", %D\n", s->size);
+    }
+    if (label) {
+        av_lstname_(m, &L->b, s->name, 0);
+        av_putstr_(m, &L->b, S(":\n"));
+    }
+}
+
+static void av_lstsecdir_(av_lst *L, i32 i, i32 const *grp)
+{
+    av_module *m = L->m;
+    av_osec *s = &L->o->secs[i];
+    static const struct { u32 f; char c; } fl[] = {
+        {SHF_ALLOC, 'a'}, {SHF_WRITE, 'w'}, {SHF_EXECINSTR, 'x'}, {SHF_MERGE, 'M'}, {SHF_STRINGS, 'S'},
+        {SHF_TLS, 'T'}, {SHF_GROUP, 'G'}, {0x80000000u, 'e'}, {0x200000, 'R'},
+    };
+    av_putstr_(m, &L->b, S("\t.section "));
+    av_lstname_(m, &L->b, s->name, 1);
+    av_putstr_(m, &L->b, S(",\""));
+    for (i32 k = 0; k < countof(fl); k++) {
+        if ((s->flags & fl[k].f) && (fl[k].c != 'G' || grp[i] > 0)) av_put1_(m, &L->b, fl[k].c);
+    }
+    av_put1_(m, &L->b, '"');
+    switch (s->type) {
+    case SHT_PROGBITS: av_putstr_(m, &L->b, S(",@progbits")); break;
+    case SHT_NOBITS: av_putstr_(m, &L->b, S(",@nobits")); break;
+    case SHT_NOTE: av_putstr_(m, &L->b, S(",@note")); break;
+    case SHT_INIT_ARRAY: av_putstr_(m, &L->b, S(",@init_array")); break;
+    case SHT_FINI_ARRAY: av_putstr_(m, &L->b, S(",@fini_array")); break;
+    case SHT_PREINIT_ARRAY: av_putstr_(m, &L->b, S(",@preinit_array")); break;
+    case SHT_X86_64_UNWIND: av_putstr_(m, &L->b, S(",@unwind")); break;
+    default: av_putstr_(m, &L->b, S(",@")); av_puthex_(m, &L->b, s->type); break;
+    }
+    if (s->flags & SHF_MERGE) av_fmt_(m, &L->b, ",%D", s->entsize);
+    if ((s->flags & SHF_GROUP) && grp[i] > 0) {
+        av_osec *g = &L->o->secs[grp[i]];
+        av_put1_(m, &L->b, ',');
+        if (g->info > 0 && g->info < L->o->nsyms) av_lstname_(m, &L->b, L->o->syms[g->info].name, 0);
+        if (g->b.len >= 4 && (av_rd_(g->b.data, 4) & 1)) av_putstr_(m, &L->b, S(",comdat"));
+    }
+    av_put1_(m, &L->b, '\n');
+}
+
+// One section's contents
+static void av_lstsec_(av_lst *L)
+{
+    av_module *m = L->m;
+    av_obj *o = L->o;
+    av_osec *s = &o->secs[L->sec];
+    b32 code = (s->flags & SHF_EXECINSTR) && s->type != SHT_NOBITS;
+    i64 n = s->type == SHT_NOBITS ? s->size : s->b.len;
+    u8 const *p = s->b.data;
+    if (!n && !L->ns && s->align <= 1) return;   // as warns when .note.GNU-stack is entered again
+    av_putstr_(m, &L->b, S("\n\t.section "));
+    av_lstname_(m, &L->b, s->name, 1);
+    av_put1_(m, &L->b, '\n');
+    if (s->align > 1) av_fmt_(m, &L->b, "\t.balign %D\n", s->align);
+    if (code) av_lstscan_(L);
+    i32 si = 0, ri = 0;
+    i64 pos = 0;
+    for (;;) {
+        b32 named = 0;
+        for (; si < L->ns && o->syms[L->si[si]].value <= pos; si++) {
+            av_osym *y = &o->syms[L->si[si]];
+            if (y->value == pos) {
+                av_lstdef_(L, L->si[si], 1);
+                named = 1;
+            } else {   // inside an instruction or relocation before: by its distance
+                av_lstdef_(L, L->si[si], 0);
+                av_putstr_(m, &L->b, S("\t.set "));
+                av_lstname_(m, &L->b, y->name, 0);
+                av_fmt_(m, &L->b, ", .-%D\n", pos - y->value);
+            }
+        }
+        if (pos >= n) break;
+        i32 kd = code ? L->kind[pos] & 3 : 0;
+        if (code && (L->kind[pos] & LK_LBL) && kd != LK_RAW && !named) {
+            av_lstlabel_(L, &L->b, pos);
+            av_putstr_(m, &L->b, S(":\n"));
+        }
+        if (kd == LK_INSN) {
+            av_dins d;
+            i32 len = av_dis1_(p + pos, n - pos, pos, &d);
+            for (; ri < L->nr && s->rels[L->ri[ri]].off < pos + len; ri++) {
+                av_lstreloc_(L, &s->rels[L->ri[ri]], s->rels[L->ri[ri]].off - pos);
+            }
+            iz at = L->b.len;
+            av_putstr_(m, &L->b, S("\t.byte "));
+            for (i32 i = 0; i < len; i++) {
+                if (i) av_put1_(m, &L->b, ',');
+                av_lsthex2_(L, p[pos + i]);
+            }
+            do av_put1_(m, &L->b, ' '); while (L->b.len - at < 48);
+            av_putstr_(m, &L->b, S("# "));
+            av_disfmt_(m, &L->b, &d, L, pos);
+            av_put1_(m, &L->b, '\n');
+            pos += len;
+            continue;
+        }
+        if (kd == LK_TAB) {
+            i64 base = pos;   // the table's start: labeled
+            while (base > 0 && (L->kind[base] & 3) == LK_TAB && !(L->kind[base] & LK_LBL)) base -= 4;
+            i64 to = base + av_dsx_(av_rd_(p + pos, 4), 4);
+            if (av_haslabel_(L, to) && (L->kind[base] & LK_LBL) && (ri >= L->nr || s->rels[L->ri[ri]].off >= pos + 4)) {
+                av_putstr_(m, &L->b, S("\t.long "));
+                av_lstlabel_(L, &L->b, to);
+                av_put1_(m, &L->b, '-');
+                av_lstlabel_(L, &L->b, base);
+                av_put1_(m, &L->b, '\n');
+                pos += 4;
+                continue;
+            }
+        }
+        i64 end = n;
+        if (ri < L->nr && s->rels[L->ri[ri]].off == pos) {
+            av_orel *r = &s->rels[L->ri[ri++]];
+            b32 zero = pos + 8 <= n && r->type == R_X86_64_64 && !code;
+            for (i32 i = 0; zero && i < 8; i++) zero = !p[pos + i];
+            if (zero && (si >= L->ns || o->syms[L->si[si]].value >= pos + 8)
+                    && (ri >= L->nr || s->rels[L->ri[ri]].off >= pos + 8)) {
+                av_putstr_(m, &L->b, S("\t.quad "));
+                av_lstexpr_(L, &L->b, r, 0, 0);
+                av_put1_(m, &L->b, '\n');
+                pos += 8;
+                continue;
+            }
+            av_lstreloc_(L, r, 0);
+            i32 rl = av_relsize_(r->type);
+            if (pos + rl < end && rl) end = pos + rl;   // its field on a line of its own
+        }
+        if (si < L->ns && o->syms[L->si[si]].value < end) end = o->syms[L->si[si]].value;
+        if (ri < L->nr && s->rels[L->ri[ri]].off < end) end = s->rels[L->ri[ri]].off;
+        if (code) {
+            i64 e = pos + 1;
+            if (kd == LK_TAB) e = pos + 4;
+            else while (e < end && (L->kind[e] & 3) == LK_RAW && !(L->kind[e] & LK_LBL)) e++;
+            if (e < end) end = e;
+        }
+        if (end <= pos) end = pos + 1;
+        if (end > n) end = n;
+        if (s->type == SHT_NOBITS) av_fmt_(m, &L->b, "\t.zero %D\n", end - pos);
+        else av_lstbytes_(L, p, pos, end, code);
+        pos = end;
+    }
+    for (; si < L->ns; si++) {   // beyond the end
+        av_osym *y = &o->syms[L->si[si]];
+        av_lstdef_(L, L->si[si], 0);
+        av_putstr_(m, &L->b, S("\t.set "));
+        av_lstname_(m, &L->b, y->name, 0);
+        av_fmt_(m, &L->b, ", .+%D\n", y->value - n);
+    }
+}
+
+// Set L up for section i: its symbols and relocations in order. 0 (after
+// an error) for relocations the listing cannot write.
+static b32 av_lstprep_(av_lst *L, i32 i, i64 const *key)
+{
+    av_module *m = L->m;
+    av_obj *o = L->o;
+    av_osec *s = &o->secs[i];
+    L->sec = i;
+    L->si = NEW(m, o->nsyms + 1, i32);
+    L->ns = 0;
+    for (i32 k = 1; k < o->nsyms; k++) {
+        av_osym *y = &o->syms[k];
+        if (y->sec == i && y->type != STT_SECTION && y->type != STT_FILE) L->si[L->ns++] = k;
+    }
+    av_lstsort_(L->si, key, L->ns);
+    L->ri = NEW(m, s->nrels + 1, i32);
+    L->nr = s->nrels;
+    i64 *rk = NEW(m, s->nrels + 1, i64);
+    i64 size = s->type == SHT_NOBITS ? s->size : s->b.len;
+    for (i32 k = 0; k < s->nrels; k++) {
+        L->ri[k] = k;
+        rk[k] = s->rels[k].off;
+        if (!av_relname_(s->rels[k].type) || s->rels[k].off + av_relsize_(s->rels[k].type) > size) {
+            av_merr_(m, "listing: unsupported relocation %d in %S", (i32)s->rels[k].type, s->name);
+            return 0;
+        }
+    }
+    av_lstsort_(L->ri, rk, L->nr);
+    for (i32 k = 1; k < L->nr; k++) {
+        if (s->rels[L->ri[k]].off < s->rels[L->ri[k - 1]].off + av_relsize_(s->rels[L->ri[k - 1]].type)) {
+            av_merr_(m, "listing: overlapping relocations in %S", s->name);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static av_str av_list_(av_module *m, av_obj *o)
+{
+    av_lst L = {0};
+    L.m = m;
+    L.o = o;
+    i32 *grp = NEW(m, o->nsecs + 1, i32);
+    for (i32 i = 0; i < o->nsecs; i++) {
+        av_osec *g = &o->secs[i];
+        if (g->type != SHT_GROUP) continue;
+        for (iz k = 4; k + 4 <= g->b.len; k += 4) {
+            u64 x = av_rd_(g->b.data + k, 4);
+            if (x < (u64)o->nsecs) grp[x] = i;
+        }
+    }
+    for (i32 i = 0; i < o->nsyms; i++) {
+        av_osym *s = &o->syms[i];
+        if (s->type == STT_FILE) {
+            av_putstr_(m, &L.b, S("\t.file \""));
+            av_putstr_(m, &L.b, s->name);
+            av_putstr_(m, &L.b, S("\"\n"));
+            break;
+        }
+    }
+    b32 *keep = NEW(m, o->nsecs + 1, b32);
+    for (i32 i = 1; i < o->nsecs; i++) {
+        u32 t = o->secs[i].type;
+        keep[i] = t != SHT_NULL && t != SHT_SYMTAB && t != SHT_STRTAB && t != SHT_RELA && t != SHT_GROUP && t != 9;
+    }
+    // gcc's .comment: as wants it made by .ident
+    for (i32 i = 1; i < o->nsecs; i++) {
+        av_osec *s = &o->secs[i];
+        if (!keep[i] || !av_eq_(s->name, S(".comment")) || s->flags != (SHF_MERGE | SHF_STRINGS) || s->entsize != 1
+                || s->nrels || s->b.len < 2 || s->b.data[0] || s->b.data[s->b.len - 1]) continue;
+        b32 ok = 1;
+        for (iz k = 1; k < s->b.len; k++) ok &= s->b.data[k] == 0 ? s->b.data[k - 1] != 0 : s->b.data[k] >= 0x20 && s->b.data[k] < 0x7f && s->b.data[k] != '"' && s->b.data[k] != '\\';
+        for (i32 k = 1; k < o->nsyms; k++) ok &= o->syms[k].sec != i || o->syms[k].type == STT_SECTION;
+        for (iz k = 1; ok && k < s->b.len; k += av_cstrat_((av_str){(char *)s->b.data, s->b.len}, (u64)k).len + 1) {
+            av_putstr_(m, &L.b, S("\t.ident \""));
+            av_putstr_(m, &L.b, av_cstrat_((av_str){(char *)s->b.data, s->b.len}, (u64)k));
+            av_putstr_(m, &L.b, S("\"\n"));
+        }
+        keep[i] = !ok;
+    }
+    for (i32 i = 1; i < o->nsecs; i++) if (keep[i]) av_lstsecdir_(&L, i, grp);   // all first, in order: all known
+    // symbols defined nowhere in a section: undefined, absolute, common
+    for (i32 i = 1; i < o->nsyms; i++) {
+        av_osym *s = &o->syms[i];
+        if (s->type == STT_SECTION || s->type == STT_FILE) continue;
+        if (s->sec == SEC_UNDEF && s->bind != STB_LOCAL) {
+            av_lstdef_(&L, i, 0);
+        } else if (s->sec == SEC_ABS) {
+            av_lstdef_(&L, i, 0);
+            av_putstr_(m, &L.b, S("\t.set "));
+            av_lstname_(m, &L.b, s->name, 0);
+            av_fmt_(m, &L.b, ", %D\n", s->value);
+        } else if (s->sec == SEC_COMMON) {
+            av_lstdef_(&L, i, 0);
+            av_putstr_(m, &L.b, S("\t.comm "));
+            av_lstname_(m, &L.b, s->name, 0);
+            av_fmt_(m, &L.b, ", %D, %D\n", s->size, s->value);
+        }
+    }
+    i64 *key = NEW(m, (o->nsyms > 0 ? o->nsyms : 1), i64);
+    for (i32 i = 0; i < o->nsyms; i++) key[i] = o->syms[i].value;
+    for (i32 i = 1; i < o->nsecs; i++) {
+        if (!keep[i]) continue;
+        if (!av_lstprep_(&L, i, key)) return (av_str){0, 0};
+        av_lstsec_(&L);
+    }
+    return av_bufstr_(m, &L.b);
+}
+
+av_str av_listing(av_arena *a, av_module *m, av_str obj)
+{
+    av_str none = {0, 0};
+    if (!m || m->oom || !a || (!obj.data && m->errors)) return none;
+    av_errstate es = av_errsave_(m);
+    av_arena *save = m->arena;
+    m->arena = a;
+    if (setjmp(m->jb)) {
+        m->arena = save;
+        av_outfail_(m, es, 1);
+        return none;
+    }
+    av_str r = none;
+    av_obj o = {0};
+    if (m->target != AV_X86_64) {   // the reader would take the target's objects
+        av_merr_(m, "av_listing: x86-64 objects only");
+        m->arena = save;
+        return none;
+    }
+    if (!obj.data) obj = av_object_(m);
+    if (obj.data && av_readobj_(m, obj, &o, S("listing"))) r = av_list_(m, &o);
+    m->arena = save;
+    return r;
 }
 
 // ----------------------------------------------------------------------
