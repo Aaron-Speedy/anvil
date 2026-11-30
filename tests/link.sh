@@ -1,0 +1,59 @@
+#!/bin/sh
+# The linker on what gcc's objects and glibc ask of it: tests/link.sh AVCC
+# Each check builds with avcc (anvil's linker) and compares with gcc.
+AVCC=$(realpath "$1")
+T=${TMPDIR:-/tmp}/anvil-link.$$
+mkdir -p $T && cd $T || exit 1
+pass=0 fail=0
+ck() { n=$1; shift; if "$@" > $T/out 2>&1; then pass=$((pass+1)); else echo "$n: FAIL"; head -5 $T/out; fail=$((fail+1)); fi; }
+same() { [ "$($1)" = "$($2)" ]; }   # two programs print the same
+
+# Copy relocations and canonical PLT entries: gcc objects (PIE and not)
+# take libc's data and functions without the GOT
+cat > lib.c <<'X'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+extern char **environ;
+void *fp_puts(void) { return (void *)puts; }
+int g1(void *other)
+{
+    int n = 0;
+    for (char **e = environ; *e; e++) n += !strcmp(*e, "LINKT=1");
+    fprintf(stderr, "stderr %d\n", n);
+    fprintf(stdout, "stdout %d %d %d\n", n, fp_puts() == other, fp_puts() == dlsym(RTLD_DEFAULT, "puts"));
+    return 0;
+}
+X
+cat > main.c <<'X'
+#include <stdio.h>
+#include <stdlib.h>
+int g1(void *);
+int main(void) { setenv("LINKT", "1", 1); return g1((void *)puts); }
+X
+gcc -O1 -fno-pie -c -o np.o lib.c && gcc -O1 -fpie -c -o pie.o lib.c
+for o in np pie; do
+    ck "copy relocations ($o)" sh -c "$AVCC -o $o main.c $o.o && [ \"\$(./$o 2>&1)\" = 'stderr 1
+stdout 1 1 1' ]"
+done
+ck "JIT: data out of reach is an error" sh -c "! $AVCC pie.o -run main.c 2>&1 && $AVCC pie.o -run main.c 2>&1 | grep -q 'stderr out of range.*-fPIC'"
+
+# Symbol versions: the default one (pthread_cond_init@@GLIBC_2.3.2), not the
+# first in the library (@GLIBC_2.2.5)
+cat > ver.c <<'X'
+#include <stdio.h>
+#include <pthread.h>
+int main(void)
+{
+    pthread_condattr_t a; pthread_cond_t c;
+    pthread_condattr_init(&a);
+    pthread_condattr_setpshared(&a, PTHREAD_PROCESS_SHARED);
+    puts(pthread_cond_init(&c, &a) ? "fail" : "ok");
+}
+X
+ck "symbol versions" sh -c "$AVCC -o ver ver.c && [ \"\$(./ver)\" = ok ]"
+
+rm -rf $T
+echo "link tests: $pass passed, $fail failed"
+[ $fail = 0 ]

@@ -79,8 +79,10 @@ I/O, and the JIT (mmap, dlsym).
 - An x86-64 encoder, a linear-scan register allocator, and a linker for
   executables: static, or dynamic with an interpreter, GOT, PLT and
   DT_NEEDED. It links objects made by gcc and pulls members from `.a`
-  archives, checks imports against the shared libraries, and writes
-  `.eh_frame_hdr`.
+  archives, checks imports against the shared libraries (given their
+  contents: then data that gcc's code reaches without the GOT is copied
+  into the executable, and function addresses are PLT entries, as ld
+  does), and writes `.eh_frame_hdr`.
 - A JIT with thread-local storage and unwind information registered, so
   backtraces and exceptions cross JIT code.
 - DWARF line tables, functions, variables and types (a small optional API
@@ -133,6 +135,7 @@ and leaves out the frame pointer where nothing needs it. See
 - An AFL harness for the API and the object reader (`fuzz/`), with crash
   inputs kept as regressions.
 - gdb sessions: breakpoints, backtraces, stepping, locals.
+- The linker on gcc's objects and glibc (`tests/link.sh`, through avcc).
 
 ## A C compiler
 

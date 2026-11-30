@@ -66,6 +66,7 @@ fi
 if [ -f ../cparse/cparse.h ]; then
     cc -std=c99 -O2 -w -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
     cc/tests/gdb.sh $T/avcc > $T/cgdb 2>&1; note "avcc: gdb" "$(last $T/cgdb | sed 's/avcc gdb tests: //')"
+    tests/link.sh $T/avcc > $T/link 2>&1; r=$(last $T/link); case "$r" in *" 0 failed") note "linker (avcc, gcc objects)" ok;; *) note "linker" "$r"; head -20 $T/link;; esac
     if [ -n "$CTS" ]; then cc/tests/ctestsuite.sh $T/avcc $CTS > $T/cts 2>&1; note "avcc: c-testsuite" "ok: $(last $T/cts)"; fi
     if [ -n "$TCC" ]; then cc/tests/tcctests.sh $T/avcc $TCC > $T/tcc 2>&1; note "avcc: tcc tests2" "ok: $(last $T/tcc)"; fi
     if [ -n "$CSMITH" ]; then

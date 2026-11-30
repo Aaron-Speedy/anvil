@@ -12475,6 +12475,14 @@ typedef struct {
     i32    got, plt, dyn;
     u64    addr;
     u8     type;
+    // from the shared library that defines an import (with libbytes)
+    u8     libtype;   // its symbol type there
+    i32    lib;       // the first of libs defining it, -1 if none
+    i64    libsize;
+    u64    libvalue;
+    b32    copy;      // data copied into .bss (R_X86_64_COPY): 1 wanted,
+    i32    copyof;    // 2 placed at addr, 3 an alias sharing copyof's
+    b32    canon;     // a function whose address is its PLT entry
 } av_gsym;
 
 typedef struct { i32 obj, sym; } av_gotent;
@@ -12528,7 +12536,7 @@ static i32 av_gsym_(av_image *L, av_str name)
     av_zero_(g, (iz)sizeof(*g));
     g->name = name;
     g->obj = -1;
-    g->got = g->plt = g->dyn = -1;
+    g->got = g->plt = g->dyn = g->lib = -1;
     (*t)->name = name;
     (*t)->sym = L->ng - 1;
     return L->ng - 1;
@@ -12675,7 +12683,21 @@ static av_str av_concat_(av_module *m, av_str a, av_str b)
 }
 
 static void av_libsyms_(av_image *L, av_str lib, i32 libi);
+static void av_libaliases_(av_image *L, av_str lib, i32 libi);
 static void av_wr_(u8 *p, u64 v, i32 n);
+
+// The SysV ELF hash of a name.
+static u32 av_elfhash_(av_str s)
+{
+    u32 h = 0;
+    for (iz c = 0; c < s.len; c++) {
+        h = (h << 4) + (u8)s.data[c];
+        u32 x = h & 0xf0000000u;
+        if (x) h ^= x >> 24;
+        h &= ~x;
+    }
+    return h;
+}
 
 // Resolve symbols, assign sections, lay everything out.
 static void av_pullarchives_(av_image *L);
@@ -12798,7 +12820,14 @@ static b32 av_linkprep_(av_image *L)
             if (L->g[gi].obj < 0 && !L->g[gi].synth) L->g[gi].import = 1;
         }
     }
-    // GOT, PLT and dynamic relocations
+    // what the libraries define: types, sizes, versions
+    if (L->dynamic && !L->jit && L->libbytes) {
+        for (i32 i = 0; i < L->nlibs; i++) av_libsyms_(L, L->libbytes[i], i);
+        for (i32 i = 0; i < L->nalso; i++) av_libsyms_(L, L->alsobytes[i], -1);
+    }
+    // GOT, PLT and copies: calls to imports go through the PLT; the
+    // address of an import taken without the GOT is its PLT entry for a
+    // function and a copy in .bss for data, as ld does
     for (i32 oi = 0; oi < L->nobjs; oi++) {
         av_obj *o = &L->objs[oi];
         for (i32 i = 1; i < o->nsecs; i++) {
@@ -12809,15 +12838,45 @@ static b32 av_linkprep_(av_image *L)
                 av_osym *sym = &o->syms[r->sym];
                 av_gsym *g = sym->glob >= 0 ? &L->g[sym->glob] : 0;
                 if (av_gotneed_(r->type)) av_gotslot_(L, oi, r->sym, 1);
-                if (g && g->import && (r->type == R_X86_64_PLT32 || r->type == R_X86_64_PC32)
-                        && g->plt < 0) {
+                if (!g || !g->import || !(s->flags & SHF_ALLOC)) continue;
+                b32 call = r->type == R_X86_64_PLT32;
+                b32 addr = r->type == R_X86_64_PC32 || r->type == R_X86_64_32
+                        || r->type == R_X86_64_32S
+                        || (r->type == R_X86_64_64 && !(s->flags & SHF_WRITE));
+                if (L->jit || (!call && !addr)) {
+                    // the JIT reaches imports directly, or calls them by the PLT
+                    if (L->jit && call && g->plt < 0) {
+                        *PUSH(m, L->plt, L->nplt, L->cplt) = sym->glob;
+                        g->plt = L->nplt - 1;
+                    }
+                    continue;
+                }
+                if (!call && !g->found && !g->strong && L->libbytes) continue;   // 0
+                if (!call && (!g->found || !L->libbytes)) {
+                    av_lerr_(L, "%S: %S is taken from a shared library without the GOT in %S:"
+                             " give the library's contents (libbytes) or compile with -fPIC",
+                             o->name, sym->name, s->name);
+                    continue;
+                }
+                if (!call && g->libtype != STT_FUNC && g->libtype != STT_GNU_IFUNC) {
+                    if (g->libtype == STT_TLS || g->libtype == STT_SECTION || g->libsize <= 0) {
+                        av_lerr_(L, "%S: cannot copy %S from its shared library (in %S)",
+                                 o->name, sym->name, s->name);
+                    } else if (!g->copy) {
+                        g->copy = 1;
+                    }
+                    continue;
+                }
+                if (!call) g->canon = 1;
+                if (g->plt < 0) {
                     *PUSH(m, L->plt, L->nplt, L->cplt) = sym->glob;
                     g->plt = L->nplt - 1;
-                    av_gotslot_(L, oi, r->sym, 1);
                 }
             }
         }
     }
+    if (m->errors) return 0;
+    for (i32 i = 0; i < L->nlibs && L->libbytes && !L->jit; i++) av_libaliases_(L, L->libbytes[i], i);
     if (L->jit && L->g) {   // the JIT reaches only the host's thread-locals by the GOT
         for (i32 i = 0; i < L->ngot; i++) {
             av_osym *s = &L->objs[L->got[i].obj].syms[L->got[i].sym];
@@ -12962,6 +13021,17 @@ static b32 av_linkprep_(av_image *L)
         g->addr = (u64)ls[LS_BSS].size;   // offset for now
         ls[LS_BSS].size += s->size;
     }
+    for (i32 gi = 0; gi < L->ng; gi++) {   // copies of shared library data
+        av_gsym *g = &L->g[gi];
+        if (g->copy != 1) continue;
+        i64 al = 1;
+        while (al < 64 && !(g->libvalue & (u64)al)) al <<= 1;
+        if (al > ls[LS_BSS].align) ls[LS_BSS].align = al;
+        ls[LS_BSS].size = (i64)av_align_((u64)ls[LS_BSS].size, (u64)al);
+        g->addr = (u64)ls[LS_BSS].size;
+        g->copy = 2;
+        ls[LS_BSS].size += g->libsize;
+    }
     if (L->nplt) {
         // unwind info for the PLT: the CIE's initial rules (CFA = rsp+8)
         static const u8 cie[24] = {
@@ -12997,7 +13067,7 @@ static b32 av_linkprep_(av_image *L)
     }
     // PLT and GOT contents are filled when relocating
     av_putz_(m, &ls[LS_PLT].b, 8*(iz)L->nplt);
-    av_putz_(m, &ls[LS_GOT].b, 8*(iz)L->ngot);
+    av_putz_(m, &ls[LS_GOT].b, 8*(iz)(L->ngot + L->nplt));   // the PLT's slots last
     ls[LS_PLT].align = ls[LS_GOT].align = 8;
     if (ls[LS_TDATA].b.len || ls[LS_TBSS].size) {
         if (L->jit && !m->jittlsfn) {
@@ -13010,10 +13080,6 @@ static b32 av_linkprep_(av_image *L)
         }
     }
     // dynamic linking sections
-    if (L->dynamic && !L->jit && L->libbytes) {
-        for (i32 i = 0; i < L->nlibs; i++) av_libsyms_(L, L->libbytes[i], i);
-        for (i32 i = 0; i < L->nalso; i++) av_libsyms_(L, L->alsobytes[i], -1);
-    }
     if (L->dynamic && !L->jit) {
         av_buf *ds = &ls[LS_DYNSTR].b;
         av_put1_(m, ds, 0);
@@ -13025,14 +13091,23 @@ static b32 av_linkprep_(av_image *L)
             g->dyn = L->ndyn + 1;
             *PUSH(m, L->dyns, L->ndyn, L->cdyn) = gi;
             av_putle_(m, &ls[LS_DYNSYM].b, av_strtab_(m, ds, g->name), 4);
-            u8 type = g->plt >= 0 ? STT_FUNC : g->type == STT_TLS ? STT_TLS : STT_NOTYPE;
+            u8 type = g->plt >= 0 || g->libtype == STT_FUNC || g->libtype == STT_GNU_IFUNC ? STT_FUNC
+                    : g->type == STT_TLS ? STT_TLS : g->copy ? STT_OBJECT : STT_NOTYPE;
             av_put1_(m, &ls[LS_DYNSYM].b, (g->strong ? STB_GLOBAL : STB_WEAK) << 4 | type);
             av_putz_(m, &ls[LS_DYNSYM].b, 19);
         }
-        i32 nd = L->ndyn + 1;
-        av_putle_(m, &ls[LS_HASH].b, 1, 4);
-        av_putle_(m, &ls[LS_HASH].b, (u64)nd, 4);
-        av_putz_(m, &ls[LS_HASH].b, 4 + 4*(iz)nd);
+        // the SysV hash table, so that the loader finds what is defined here
+        u32 nd = (u32)L->ndyn + 1, nb = nd / 2 + 1;
+        av_buf *hb = &ls[LS_HASH].b;
+        av_putle_(m, hb, nb, 4);
+        av_putle_(m, hb, nd, 4);
+        av_putz_(m, hb, 4*(iz)(nb + nd));
+        for (u32 d = nd - 1; d >= 1; d--) {   // chains in dynsym order
+            u32 h = av_elfhash_(L->g[L->dyns[d - 1]].name) % nb;
+            u8 *bk = hb->data + 8 + 4*h;
+            av_wr_(hb->data + 8 + 4*nb + 4*d, av_rd_(bk, 4), 4);
+            av_wr_(bk, d, 4);
+        }
         ls[LS_HASH].align = 8;
         av_putstr_(m, &ls[LS_INTERP].b, L->interp);
         av_put1_(m, &ls[LS_INTERP].b, 0);
@@ -13100,14 +13175,7 @@ static b32 av_linkprep_(av_image *L)
                     while (d < L->ndyn && vidx[d] != v) d++;
                     av_gsym *g = &L->g[L->dyns[d]];
                     if (g->verlib != lib) continue;
-                    u32 h = 0;   // the ELF hash of the version name
-                    for (iz c = 0; c < g->ver.len; c++) {
-                        h = (h << 4) + (u8)g->ver.data[c];
-                        u32 x = h & 0xf0000000u;
-                        if (x) h ^= x >> 24;
-                        h &= ~x;
-                    }
-                    av_putle_(m, vn, h, 4);
+                    av_putle_(m, vn, av_elfhash_(g->ver), 4);
                     av_putle_(m, vn, 0, 2);             // vna_flags
                     av_putle_(m, vn, (u64)v, 2);        // vna_other: the index
                     av_putle_(m, vn, av_strtab_(m, ds, g->ver), 4);
@@ -13122,15 +13190,30 @@ static b32 av_linkprep_(av_image *L)
             L->nverneed = nfile;
         }
         // dynamic relocations: GOT entries of imports, absolute data words
-        for (i32 i = 0; i < L->ngot; i++) {
-            av_osym *s = &L->objs[L->got[i].obj].syms[L->got[i].sym];
-            av_gsym *g = s->glob >= 0 ? &L->g[s->glob] : 0;
-            if (!g || !g->import) continue;
+        for (i32 i = 0; i < L->ngot + L->nplt; i++) {
+            av_gsym *g;
+            if (i < L->ngot) {
+                av_osym *s = &L->objs[L->got[i].obj].syms[L->got[i].sym];
+                g = s->glob >= 0 ? &L->g[s->glob] : 0;
+            } else {
+                g = &L->g[L->plt[i - L->ngot]];
+            }
+            if (!g || !g->import || g->copy) continue;
             av_drel *d = PUSH(m, L->drel, L->ndrel, L->cdrel);
             d->off  = (u64)i * 8;
-            d->type = g->type == STT_TLS ? R_X86_64_TPOFF64 : R_X86_64_GLOB_DAT;
+            d->type = i >= L->ngot ? R_X86_64_JUMP_SLOT : g->type == STT_TLS ? R_X86_64_TPOFF64
+                    : R_X86_64_GLOB_DAT;
             d->dyn  = g->dyn;
             d->add  = 0xffffffff;   // marks a GOT offset
+        }
+        for (i32 gi = 0; gi < L->ng; gi++) {
+            av_gsym *g = &L->g[gi];
+            if (g->copy != 2) continue;
+            av_drel *d = PUSH(m, L->drel, L->ndrel, L->cdrel);
+            d->off  = (u64)LS_BSS << 48 | g->addr;
+            d->type = R_X86_64_COPY;
+            d->dyn  = g->dyn;
+            d->add  = 0;
         }
         for (i32 oi = 0; oi < L->nobjs; oi++) {
             av_obj *o = &L->objs[oi];
@@ -13141,11 +13224,7 @@ static b32 av_linkprep_(av_image *L)
                     av_orel *r = &s->rels[k];
                     av_osym *sym = &o->syms[r->sym];
                     if (r->type != R_X86_64_64 || sym->glob < 0 || !L->g[sym->glob].import) continue;
-                    if (!(s->flags & SHF_WRITE)) {
-                        av_lerr_(L, "%S: address of shared library symbol %S in read-only %S",
-                                 o->name, sym->name, s->name);
-                        continue;
-                    }
+                    if (L->g[sym->glob].copy || !(s->flags & SHF_WRITE)) continue;   // done above
                     av_drel *d = PUSH(m, L->drel, L->ndrel, L->cdrel);
                     d->off  = (u64)s->out << 48 | (u64)(s->outoff + r->off);
                     d->type = R_X86_64_64;
@@ -13219,11 +13298,18 @@ static b32 av_linkprep_(av_image *L)
                                             : (u64)g->synoff);
         } else if (g->synth) {
             g->addr = ls[LS_GOT].addr;
+        } else if (g->copy == 2) {
+            g->addr += ls[LS_BSS].addr;
+        } else if (g->copy) {
+            continue;
         } else if (g->obj < 0 && g->plt >= 0) {
             g->addr = ls[LS_PLT].addr + 8*(u64)g->plt;   // calls go through the PLT
         } else if (g->obj < 0 && !L->jit) {
             g->addr = 0;
         }
+    }
+    for (i32 gi = 0; gi < L->ng; gi++) {
+        if (L->g[gi].copy == 3) L->g[gi].addr = L->g[L->g[gi].copyof].addr;
     }
     return 1;
 }
@@ -13231,6 +13317,17 @@ static b32 av_linkprep_(av_image *L)
 static void av_wr_(u8 *p, u64 v, i32 n)
 {
     for (i32 i = 0; i < n; i++) p[i] = (u8)(v >> (8*i));
+}
+
+// Output section header numbers (0 for sections left out).
+static void av_shidx_(av_image *L)
+{
+    i32 nsh = 1;
+    for (i32 k = 0; k < L->nsecs; k++) {
+        av_lsec *s = &L->secs[k];
+        b32 nobits = s->type == SHT_NOBITS;
+        s->shidx = k != LS_TEXT && (nobits ? !s->size : !s->b.len) ? 0 : nsh++;
+    }
 }
 
 // Apply relocations for loading at base; fill PLT, GOT and dynamic data.
@@ -13243,9 +13340,8 @@ static b32 av_linkapply_(av_image *L, u64 base)
     #define AV_ABSADDR(g) ((g)->obj < 0 && L->jit && (g)->plt < 0)
     for (i32 i = 0; i < L->nplt; i++) {
         u8 *p = ls[LS_PLT].b.data + 8*i;
-        av_gsym *g = &L->g[L->plt[i]];
         u64 at = ls[LS_PLT].addr + 8*(u64)i;
-        u64 slot = ls[LS_GOT].addr + 8*(u64)g->got;
+        u64 slot = ls[LS_GOT].addr + 8*(u64)(L->ngot + i);
         p[0] = 0xff;
         p[1] = 0x25;
         av_wr_(p + 2, slot - (at + 6), 4);
@@ -13256,12 +13352,20 @@ static b32 av_linkapply_(av_image *L, u64 base)
         u64 at = base + ls[LS_EHFRAME].addr + (u64)L->pltfde + 8;
         av_wr_(ls[LS_EHFRAME].b.data + L->pltfde + 8, base + ls[LS_PLT].addr - at, 4);
     }
+    for (i32 i = 0; i < L->nplt; i++) {   // the PLT's slots: the loader fills them
+        av_gsym *g = &L->g[L->plt[i]];
+        u64 v = L->jit && L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
+        if (L->jit && !v && g->strong) av_lerr_(L, "undefined symbol %S", g->name);
+        av_wr_(ls[LS_GOT].b.data + 8*(L->ngot + i), v, 8);
+    }
     for (i32 i = 0; i < L->ngot; i++) {
         av_gotent *e = &L->got[i];
         av_osym *s = &L->objs[e->obj].syms[e->sym];
         av_gsym *g = s->glob >= 0 ? &L->g[s->glob] : 0;
         u64 v;
-        if (g && g->import) {
+        if (g && g->copy) {
+            v = base + g->addr;
+        } else if (g && g->import) {
             v = L->jit && L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
             if (L->jit && !v && g->strong) {
                 av_lerr_(L, "undefined symbol %S", g->name);
@@ -13278,6 +13382,8 @@ static b32 av_linkapply_(av_image *L, u64 base)
             }
         } else if (av_istls_(L, e->obj, e->sym)) {
             v = av_symaddr2_(L, e->obj, e->sym) - L->tlsaddr - L->tlsend;
+        } else if (g && g->obj < 0 && !g->synth) {
+            v = 0;   // undefined weak
         } else {
             v = base + av_symaddr2_(L, e->obj, e->sym);
             if (s->sec == SEC_ABS || (g && g->obj >= 0
@@ -13305,13 +13411,13 @@ static b32 av_linkapply_(av_image *L, u64 base)
                 u64 S = av_symaddr2_(L, oi, r->sym);
                 b32 isabs = sym->sec == SEC_ABS || (g && g->obj >= 0
                          && L->objs[g->obj].syms[g->sym].sec == SEC_ABS);
-                b32 undef = g && g->obj < 0 && !g->synth;
+                b32 undef = g && g->obj < 0 && !g->synth && !g->copy;
                 if (!alloc) {
                     // debug sections: addresses are absolute, offsets plain
                 } else if (isabs) {
                     S = (u64)(sym->sec == SEC_ABS ? sym->value
                               : L->objs[g->obj].syms[g->sym].value);
-                } else if (undef && L->jit && g->plt < 0) {
+                } else if (undef && L->jit && (g->plt < 0 || r->type != R_X86_64_PLT32)) {
                     S = L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
                 } else if (undef && !L->jit && g->plt < 0) {
                     S = 0;
@@ -13334,7 +13440,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
                 switch (r->type) {
                 case R_X86_64_NONE: continue;
                 case R_X86_64_64:
-                    if (undef && L->dynamic && !L->jit) {
+                    if (undef && L->dynamic && !L->jit && (s->flags & SHF_WRITE)) {
                         v = 0;   // filled by the dynamic linker
                     } else {
                         v = S + (u64)A;
@@ -13373,8 +13479,8 @@ static b32 av_linkapply_(av_image *L, u64 base)
                     continue;
                 }
                 if (n == 4 && (pcrel || sgn) && ((i64)v < INT32_MIN || (i64)v > INT32_MAX)) {
-                    av_lerr_(L, "%S: relocation to %S out of range in %S", o->name,
-                             sym->name, s->name);
+                    av_lerr_(L, "%S: relocation to %S out of range in %S%s", o->name,
+                             sym->name, s->name, undef && L->jit ? ": compile with -fPIC" : "");
                     continue;
                 }
                 if (n == 4 && !pcrel && !sgn && v > UINT32_MAX && alloc) {
@@ -13387,6 +13493,18 @@ static b32 av_linkapply_(av_image *L, u64 base)
         }
     }
     if (L->dynamic && !L->jit) {
+        av_shidx_(L);
+        for (i32 d = 0; d < L->ndyn; d++) {   // what this executable defines
+            av_gsym *g = &L->g[L->dyns[d]];
+            u8 *e = ls[LS_DYNSYM].b.data + 24*(d + 1);
+            if (g->copy) {
+                av_wr_(e + 6, (u64)ls[LS_BSS].shidx, 2);
+                av_wr_(e + 8, base + g->addr, 8);
+                av_wr_(e + 16, (u64)g->libsize, 8);
+            } else if (g->canon) {
+                av_wr_(e + 8, base + g->addr, 8);   // its PLT entry, still undefined
+            }
+        }
         for (i32 i = 0; i < L->ndrel; i++) {
             av_drel *d = &L->drel[i];
             u64 off;
@@ -13728,13 +13846,8 @@ static av_str av_writeexe_(av_image *L, u64 entry)
     av_put1_(m, &shstr, 0);
     av_put1_(m, &strtab, 0);
     av_putz_(m, &sh, 64);
+    av_shidx_(L);
     i32 nsh = 1;
-    for (i32 k = 0; k < L->nsecs; k++) {
-        av_lsec *s = &ls[k];
-        b32 nobits = s->type == SHT_NOBITS;
-        s->shidx = k != LS_TEXT && (nobits ? !s->size : !s->b.len) ? 0 : nsh++;
-    }
-    nsh = 1;
     for (i32 k = 0; k < L->nsecs; k++) {
         av_lsec *s = &ls[k];
         b32 nobits = s->type == SHT_NOBITS;
@@ -13923,56 +14036,127 @@ static void av_ehhdr_(av_image *L, u64 base)
 }
 
 
-// Mark the imports a shared library (ELF bytes) defines.
-static void av_libsyms_(av_image *L, av_str lib, i32 libi)
+// A shared library's dynamic symbols (ELF bytes), for reading.
+typedef struct {
+    u8 const *p;
+    u64       n;
+    u8 const *sym;              // .dynsym
+    u64       nsym;
+    av_str    str;              // .dynstr
+    u8 const *versym, *verdef;  // .gnu.version, .gnu.version_d
+    u64       verdefend;
+} av_dynlib;
+
+static b32 av_dynlib_(av_str lib, av_dynlib *d)
 {
+    av_zero_(d, (iz)sizeof(*d));
     u8 const *p = (u8 const *)lib.data;
-    iz n = lib.len;
-    if (n < 64 || p[0] != 0x7f || p[1] != 'E' || p[4] != 2) return;
+    u64 n = (u64)lib.len;
+    if (n < 64 || p[0] != 0x7f || p[1] != 'E' || p[4] != 2) return 0;
     u64 shoff = av_rd_(p + 40, 8), shnum = av_rd_(p + 60, 2);
-    if (shoff > (u64)n || shnum > ((u64)n - shoff) / 64) return;
+    if (shoff > n || shnum > (n - shoff) / 64) return 0;
+    d->p = p;
+    d->n = n;
     for (u64 i = 0; i < shnum; i++) {
         u8 const *h = p + shoff + 64*i;
-        if (av_rd_(h + 4, 4) != 11) continue;   // SHT_DYNSYM
+        if (av_rd_(h + 4, 4) != SHT_DYNSYM) continue;
         u64 off = av_rd_(h + 24, 8), size = av_rd_(h + 32, 8), link = av_rd_(h + 40, 4);
-        if (link >= shnum || off > (u64)n || size > (u64)n - off) return;
+        if (link >= shnum || off > n || size > n - off) return 0;
         u8 const *sh = p + shoff + 64*link;
         u64 soff = av_rd_(sh + 24, 8), ssize = av_rd_(sh + 32, 8);
-        if (soff > (u64)n || ssize > (u64)n - soff) return;
-        av_str strtab = {(char *)p + soff, (iz)ssize};
-        // symbol versions: .gnu.version and the names in .gnu.version_d
-        u8 const *versym = 0, *verdef = 0;
-        u64 verdefend = 0;
+        if (soff > n || ssize > n - soff) return 0;
+        d->sym = p + off;
+        d->nsym = size / 24;
+        d->str = (av_str){(char *)p + soff, (iz)ssize};
         for (u64 j = 0; j < shnum; j++) {
             u8 const *vh = p + shoff + 64*j;
             u64 t = av_rd_(vh + 4, 4), vo = av_rd_(vh + 24, 8), vs = av_rd_(vh + 32, 8);
-            if (vo > (u64)n || vs > (u64)n - vo) continue;
-            if (t == 0x6fffffff && vs >= 2*(size / 24)) versym = p + vo;
-            if (t == 0x6ffffffd) { verdef = p + vo; verdefend = vo + vs; }
+            if (vo > n || vs > n - vo) continue;
+            if (t == 0x6fffffff && vs >= 2*d->nsym) d->versym = p + vo;
+            if (t == 0x6ffffffd) { d->verdef = p + vo; d->verdefend = vo + vs; }
         }
-        for (u64 k = 1; k < size / 24; k++) {
-            u8 const *e = p + off + 24*k;
-            if (!av_rd_(e + 6, 2)) continue;   // undefined here
-            i32 gi = av_findgsym_(L, av_cstrat_(strtab, av_rd_(e, 4)));
-            if (gi < 0) continue;
-            av_gsym *g = &L->g[gi];
-            g->found = 1;
-            if (!versym || !verdef || libi < 0 || g->ver.len) continue;
-            u64 vi = av_rd_(versym + 2*k, 2);
-            if (vi & 0x8000 || (vi & 0x7fff) < 2) continue;   // hidden, or unversioned
-            for (u8 const *d = verdef; (u64)(d - p) + 20 <= verdefend;) {
-                if (av_rd_(d + 4, 2) == vi) {   // vd_ndx: the first aux names it
-                    u8 const *aux = d + av_rd_(d + 12, 4);
-                    if ((u64)(aux - p) + 8 <= (u64)n) {
-                        g->ver = av_cstrat_(strtab, av_rd_(aux, 4));
-                        g->verlib = libi;
-                    }
-                    break;
-                }
-                u64 next = av_rd_(d + 16, 4);
-                if (!next) break;
-                d += next;
+        return 1;
+    }
+    return 0;
+}
+
+// The default version of dynamic symbol k (GLIBC_2.33, say), or none.
+static av_str av_dynver_(av_dynlib *d, u64 k)
+{
+    av_str none = {0, 0};
+    if (!d->versym || !d->verdef) return none;
+    u64 vi = av_rd_(d->versym + 2*k, 2);
+    if (vi & 0x8000 || (vi & 0x7fff) < 2) return none;   // hidden, or unversioned
+    for (u8 const *v = d->verdef; (u64)(v - d->p) + 20 <= d->verdefend;) {
+        if (av_rd_(v + 4, 2) == vi) {   // vd_ndx: the first aux names it
+            u8 const *aux = v + av_rd_(v + 12, 4);
+            if ((u64)(aux - d->p) + 8 <= d->n) return av_cstrat_(d->str, av_rd_(aux, 4));
+            return none;
+        }
+        u64 next = av_rd_(v + 16, 4);
+        if (!next) break;
+        v += next;
+    }
+    return none;
+}
+
+// Mark the imports a shared library (ELF bytes) defines: the first
+// library defining a name gives its type, size and version.
+static void av_libsyms_(av_image *L, av_str lib, i32 libi)
+{
+    av_dynlib d;
+    if (!av_dynlib_(lib, &d)) return;
+    for (u64 k = 1; k < d.nsym; k++) {
+        u8 const *e = d.sym + 24*k;
+        if (!av_rd_(e + 6, 2)) continue;   // undefined here
+        i32 gi = av_findgsym_(L, av_cstrat_(d.str, av_rd_(e, 4)));
+        if (gi < 0) continue;
+        av_gsym *g = &L->g[gi];
+        // an old version (hidden) counts only until the default one is seen
+        b32 old = d.versym && (av_rd_(d.versym + 2*k, 2) & 0x8000);
+        if (g->found && (old || g->lib != libi || g->ver.len || libi < 0)) continue;
+        g->found = 1;
+        g->lib = libi;
+        g->libtype = e[4] & 15;
+        g->libvalue = av_rd_(e + 8, 8);
+        g->libsize = (i64)av_rd_(e + 16, 8);
+        if (libi < 0) continue;
+        g->ver = av_dynver_(&d, k);
+        g->verlib = libi;
+    }
+}
+
+// Other names of the data copied from library libi (environ and
+// __environ, say) are defined at the copy too, so that the library's own
+// references reach it; aliases share one copy.
+static void av_libaliases_(av_image *L, av_str lib, i32 libi)
+{
+    av_dynlib d;
+    if (!av_dynlib_(lib, &d)) return;
+    i32 ng = L->ng;
+    for (i32 gi = 0; gi < ng; gi++) {
+        if (L->g[gi].copy != 1 || L->g[gi].lib != libi) continue;
+        u64 v = L->g[gi].libvalue;
+        for (u64 k = 1; k < d.nsym; k++) {
+            u8 const *e = d.sym + 24*k;
+            if (!av_rd_(e + 6, 2) || av_rd_(e + 8, 8) != v || (e[4] & 15) == STT_TLS) continue;
+            av_str nm = av_cstrat_(d.str, av_rd_(e, 4));
+            i32 ai = av_gsym_(L, nm);
+            av_gsym *a = &L->g[ai];
+            if (ai == gi || a->obj >= 0 || a->synth) continue;
+            if (!a->found) {
+                a->found = 1;
+                a->lib = libi;
+                a->libtype = e[4] & 15;
+                a->libvalue = v;
+                a->libsize = (i64)av_rd_(e + 16, 8);
+                a->ver = av_dynver_(&d, k);
+                a->verlib = libi;
             }
+            a->import = 1;
+            a->strong |= L->g[gi].strong;
+            a->copy = 3;      // an alias: no space or relocation of its own
+            a->copyof = gi;
         }
     }
 }
