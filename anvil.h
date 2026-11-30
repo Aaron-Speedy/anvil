@@ -472,6 +472,11 @@ void av_continueif(av_fn *, av_val cond);
 void av_srcfile(av_module *, av_str path);
 void av_loc(av_fn *, int32_t line, int32_t col);
 
+// The code from here to the next label rarely runs (an error path, say):
+// optimized code lays it out after the function's other code, with what
+// only it leads to.
+void av_cold(av_fn *);
+
 // ----------------------------------------------------------------------
 // Debug types (optional)
 // ----------------------------------------------------------------------
@@ -866,6 +871,7 @@ struct av_fn {
     b32        hasframe;   // frame or alloca addresses in use: no tail calls
     b32        has128;     // uses I128 (lowered before code generation)
     b32        hascpuops;  // uses operations a CPU may lack (lowered by av_cpu)
+    u8        *cold;   i32 ncold;   // labels that start cold code (av_cold)
     b32        optimized;
     b32        rotated;    // loops rotated, after all inlining
     av_ins     scratch;                      // target for unreachable code
@@ -3065,6 +3071,26 @@ static void av_place_(av_fn *f, i32 l)
     f->block = l;
 }
 
+static b32 av_iscold_(av_fn *f, i32 l) { return l >= 0 && l < f->ncold && f->cold[l]; }
+
+static void av_setcold_(av_fn *f, i32 l)
+{
+    if (l >= f->ncold) {
+        i32 n = f->nlbls > l + 1 ? f->nlbls : l + 1;
+        u8 *c = NEW(f->m, n, u8);
+        if (f->ncold) av_cpy_(c, f->cold, f->ncold);
+        f->cold = c;
+        f->ncold = n;
+    }
+    f->cold[l] = 1;
+}
+
+void av_cold(av_fn *f)
+{
+    FGUARD(f, );
+    if (!f->dead && f->block) av_setcold_(f, f->block);
+}
+
 static void av_jmp_(av_fn *f, i32 l)
 {
     av_ins *in = av_emit_(f, O_JMP);
@@ -4693,6 +4719,8 @@ static void av_regalloc_(av_cg *g)
     for (i32 k = 0; k < g->nblk; k++) {
         av_blk *b = &g->blk[k];
         if (!b->reach) continue;
+        av_ins *lb = &f->ins[b->first];
+        if (lb->op == O_LABEL && av_iscold_(f, (i32)lb->imm)) continue;   // laid out last: not a loop
         for (i32 j = 0; j < b->nsucc; j++) {
             i32 t = b->succ[j];
             if (g->blk[t].first > b->first) continue;
@@ -8398,6 +8426,7 @@ static void av_inline_(av_module *m, av_fn *f)
             vmap[v] = nv;
         }
         for (i32 l = 0; l < g->nlbls; l++) lmap[l] = av_newlbl_(f);
+        for (i32 l = 0; l < g->nlbls; l++) if (av_iscold_(g, l)) av_setcold_(f, lmap[l]);
         i32 cont = av_newlbl_(f);
         av_ins base = call;   // location of the call
         // parameters from the arguments
@@ -9759,6 +9788,15 @@ static void av_opeep_(av_opt *o)
                     in->a = d->a;
                     continue;
                 }
+                // on x == 0: on x, the other way (!x, !!x)
+                if (d->op == O_CMP && d->sub == AV_EQ && av_isint_(f->vals[d->a].type)
+                        && f->vals[d->a].type != AV_I128 && f->vals[d->b].kind == V_INT && !f->vals[d->b].imm) {
+                    in->a = d->a;
+                    i32 t = in->b;
+                    in->b = (i32)in->imm;
+                    in->imm = t;
+                    continue;
+                }
                 break;
             }
         }
@@ -10885,9 +10923,30 @@ static void av_olayout_(av_opt *o)
     for (i32 k = 0; k < o->nb; k++) total += o->b[k].n + 1;
     av_ins *ni = NEW(m, total + 1, av_ins);
     i32 n = 0;
+    // cold code (av_cold) goes last, with the blocks only it leads to
+    u8 *cold = NEW(m, o->nb, u8);
+    b32 anycold = 0;
+    for (i32 k = 1; k < o->nb; k++) anycold |= cold[k] = (u8)av_iscold_(f, o->b[k].lbl);
+    if (anycold) av_oedges_(o);   // merging left the edges stale
+    for (b32 more = anycold; more;) {
+        more = 0;
+        for (i32 k = 1; k < o->nb; k++) {
+            av_ob *b = &o->b[k];
+            if (cold[k] || !b->np) continue;
+            b32 all = 1;
+            for (i32 q = 0; q < b->np && all; q++) all = cold[b->pred[q]] || o->b[b->pred[q]].rpo < 0;
+            if (all) {
+                cold[k] = 1;
+                av_setcold_(f, b->lbl);
+                more = 1;
+            }
+        }
+    }
+    for (i32 pass = 0; pass < 2; pass++)
     for (i32 k = 0; k < o->nb; k++) {
         av_ob *b = &o->b[k];
         if (b->rpo < 0 && k) continue;
+        if (cold[k] != pass) continue;
         if (k) {
             av_zero_(&ni[n], (iz)sizeof(av_ins));
             ni[n].op = O_LABEL;

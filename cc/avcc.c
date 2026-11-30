@@ -819,6 +819,42 @@ static cp_attr *symattr(cp_sym *s, char const *name)
     return 0;
 }
 
+// a function whose calls are rare: cold or noreturn (abort, exit, assert)
+static int coldfn(cp_sym *s)
+{
+    static char const *const names[] = {"abort", "exit", "_exit", "_Exit", "quick_exit", "__assert_fail",
+        "__assert_perror_fail", "__stack_chk_fail", "longjmp", "siglongjmp", "_longjmp", "err", "errx",
+        "verr", "verrx", "__builtin_trap", 0};
+    if (!s || s->kind != CP_SYM_FUNC) return 0;
+    for (int i = 0; names[i]; i++) {
+        if ((size_t)s->name.len == strlen(names[i]) && !memcmp(s->name.data, names[i], (size_t)s->name.len)) return 1;
+    }
+    if (symattr(s, "cold") || symattr(s, "noreturn") || symattr(s, "__noreturn__") || symattr(s, "__cold__")) return 1;
+    for (cp_symref *r = s->decls; r; r = r->next) {
+        cp_node *d = r->node ? cp_ancestor(r->node, CP_D_DECL) : 0;
+        if (!d && r->node) d = cp_ancestor(r->node, CP_D_FUNC);
+        if (d && (d->flags & CP_SC_NORETURN)) return 1;
+    }
+    return 0;
+}
+
+// what __builtin_expect says of a condition: 0 or 1, or -1 nothing
+static int expectof(cp_node *e)
+{
+    if (!e) return -1;
+    if (e->kind == CP_E_UNARY && e->op == CP_NOT) {
+        int x = expectof(e->a);
+        return x < 0 ? -1 : !x;
+    }
+    if (e->kind != CP_E_CALL || !e->a || e->a->kind != CP_E_IDENT) return -1;
+    cp_str n = e->a->text;
+    if (!(n.len == 16 && !memcmp(n.data, "__builtin_expect", 16))) return -1;
+    cp_node *k = e->list ? e->list->next : 0;
+    int64_t v;
+    if (!k || !k->isconst || !cp_constint(k, &v)) return -1;
+    return v != 0;
+}
+
 // the first string, number or identifier in an attribute's arguments
 static char *attrstr(cp_attr *a)
 {
@@ -1811,6 +1847,7 @@ static av_val call(cp_node *e)
         n++;
     }
     r = chain.id ? av_callc(F, callee, chain, art, n, args) : av_call(F, callee, art, n, args);
+    if (cs && coldfn(cs)) av_cold(F);
     free(args);
     if (isrec(rt)) return av_addrof(F, r);
     if (isvoid(rt)) return av_int(F, AV_I32, 0);
@@ -3776,11 +3813,14 @@ static void stmt(cp_node *s)
             return;
         }
         av_label t = av_newlabel(F), f = av_newlabel(F), done = av_newlabel(F);
+        int ex = expectof(s->a);
         cond(s->a, t, f);
         av_place(F, t);
+        if (ex == 0) av_cold(F);
         stmt(s->b);
         av_jmp(F, done);
         av_place(F, f);
+        if (ex == 1 && s->c) av_cold(F);
         stmt(s->c);
         av_place(F, done);
         return;
