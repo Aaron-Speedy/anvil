@@ -8462,10 +8462,11 @@ static void av_lower128_(av_fn *f)
 static b32 av_inlinable_(av_module *m, av_fn *g, i32 force)   // force: 1 called once, 2 AV_INLINE
 {
     if (g->variadic || g->hasasm || g->hasasmgoto || g->has128) return 0;
-    if (g->ret != AV_VOID && (av_isagg_(g->ret) || g->ret == AV_F80)) return 0;
-    for (i32 p = 0; p < g->nparams; p++) {
+    if (g->ret == AV_F80 || g->ret == AV_VALIST) return 0;
+    for (i32 p = 0; p < g->nparams; p++) {   // aggregates arrive in stack slots: copies
         av_value *v = &g->vals[g->params[p]];
-        if (v->kind != V_REG || (v->flags & VF_CHAIN) || v->type == AV_F80) return 0;
+        b32 agg = v->kind == V_SLOT && av_isagg_(v->type) && v->type != AV_VALIST;
+        if ((v->kind != V_REG && !agg) || (v->flags & VF_CHAIN) || v->type == AV_F80) return 0;
     }
     i32 n = 0;
     for (i32 i = 0; i < g->nins; i++) {
@@ -8480,6 +8481,15 @@ static b32 av_inlinable_(av_module *m, av_fn *g, i32 force)   // force: 1 called
         n += in->op != O_LABEL;
     }
     return n <= (force > 1 ? 20000 : force ? 2000 : m->opt >= 2 ? 40 : 12);
+}
+
+// The address (PTR) of the stack slot holding aggregate value v.
+static i32 av_slotaddr_(av_fn *f, i32 v)
+{
+    i32 r = av_newval_(f, AV_PTR, V_SLOT);
+    f->vals[r].ref = f->vals[v].ref;
+    f->vals[r].imm = f->vals[v].imm;
+    return r;
 }
 
 static void av_inline_(av_module *m, av_fn *f)
@@ -8501,10 +8511,12 @@ static void av_inline_(av_module *m, av_fn *f)
                     && (grown < 4000 || (always && grown < 60000))) {
                 g = s->fn;
                 for (i32 p = 0; p < g->nparams; p++) {
-                    if (f->vals[(i32)f->pool[call.b + p]].type != g->vals[g->params[p]].type) g = 0;
+                    av_value *x = &f->vals[(i32)f->pool[call.b + p]];
+                    if (x->type != g->vals[g->params[p]].type || (av_isagg_(x->type) && x->kind != V_SLOT)) g = 0;
                     if (!g) break;
                 }
-                if (g && call.dst && f->vals[call.dst].type != g->ret) g = 0;
+                if (g && call.dst && (f->vals[call.dst].type != g->ret
+                        || (av_isagg_(g->ret) && f->vals[call.dst].kind != V_SLOT))) g = 0;
             }
         }
         if (!g) {
@@ -8543,6 +8555,14 @@ static void av_inline_(av_module *m, av_fn *f)
             c->type = f->vals[c->dst].type;
             c->line = base.line;
             c->file = base.file;
+            if (av_isagg_(c->type)) {   // an aggregate: its bytes into the callee's slot
+                i32 da = av_slotaddr_(f, c->dst), sa = av_slotaddr_(f, (i32)f->pool[call.b + p]);
+                c = &ni[nn - 1];
+                c->op = O_COPYMEM;
+                c->a = da;
+                c->b = sa;
+                c->dst = 0;
+            }
         }
         // the entry block of the callee has no label: it follows directly
         for (i32 k = 0; k < g->nins; k++) {
@@ -8596,6 +8616,14 @@ static void av_inline_(av_module *m, av_fn *f)
                     c->type = f->vals[call.dst].type;
                     c->line = in.line;
                     c->file = in.file;
+                    if (av_isagg_(c->type)) {   // an aggregate result: its bytes
+                        i32 da = av_slotaddr_(f, call.dst), sa = av_slotaddr_(f, in.a);
+                        c = &ni[nn - 1];
+                        c->op = O_COPYMEM;
+                        c->a = da;
+                        c->b = sa;
+                        c->dst = 0;
+                    }
                 }
                 av_zero_(&in, (iz)sizeof(in));
                 in.op = O_JMP;
@@ -10200,7 +10228,9 @@ static void av_oaddr_(av_opt *o)
                     in->imm += vy->imm;
                     continue;
                 }
-                if (in->idx || !SSAREG(x) || !SSAREG(y) || !av_is64_(vy->type)) break;
+                // a symbol or a stack object as the base: its address goes in a register
+                if (in->idx || !(SSAREG(x) || vx->kind == V_SYM || vx->kind == V_SLOT)
+                        || !SSAREG(y) || !av_is64_(vy->type)) break;
                 av_ins *si = DEFOF(y);
                 i32 sc = -1;
                 if (si && si->op == O_BIN && f->vals[si->b].kind == V_INT && SSAREG(si->a)
