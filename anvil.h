@@ -5378,7 +5378,7 @@ static void av_regalloc_(av_cg *g)
     for (i32 k = 0; k < g->nblk; k++) backto[k] = -1;
     for (i32 k = 0; k < g->nblk; k++) {
         av_blk *b = &g->blk[k];
-        if (!b->reach) continue;
+        if (!b->reach || b->first > b->last) continue;
         av_ins *lb = &f->ins[b->first];
         if (lb->op == O_LABEL && av_iscold_(f, (i32)lb->imm)) continue;   // laid out last: not a loop
         for (i32 j = 0; j < b->nsucc; j++) {
