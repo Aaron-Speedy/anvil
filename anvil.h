@@ -4377,6 +4377,9 @@ typedef struct {
     av_cgfix  *fix; i32 nfix, cfix;
     b32        fused;
     b32        fusedsel;   // the flags of a compare, for the select that follows
+    struct { i64 pool, lo; i32 n; iz base; } *swtab;   // jump tables made, for copies
+    i32        nswtab, cswtab;
+    i64        swpool;     // the pool index of the switch being lowered
     i32        fop;
     b32        ffloat;
     i32        lastline, lastfile;
@@ -6905,8 +6908,21 @@ static void av_swtree_(av_cg *g, i32 sz, av_swcase *c, i32 n, i32 dflt)
         av_movsxd_(a, RAX, e);
         av_alu_(a, 0, 8, RAX, av_R_(RCX));
         av_enc_(a, 0, 0, 0, 0xff, 4, av_R_(RAX), 0);   // jmp rax
+        for (i32 t = 0; t < g->nswtab; t++) {   // a copy of a switch lowered before: its table
+            if (g->swtab[t].pool == g->swpool && g->swtab[t].lo == c[0].v && g->swtab[t].n == n) {
+                av_patch32_(a, disp, g->swtab[t].base);
+                return;
+            }
+        }
         iz base = a->b->len;
         av_patch32_(a, disp, base);
+        if (g->swpool >= 0) {
+            PUSH(g->m, g->swtab, g->nswtab, g->cswtab);
+            g->swtab[g->nswtab - 1].pool = g->swpool;
+            g->swtab[g->nswtab - 1].lo = c[0].v;
+            g->swtab[g->nswtab - 1].n = n;
+            g->swtab[g->nswtab - 1].base = base;
+        }
         for (i64 k = 0, j = 0; k <= range; k++) {
             i32 l = c[j].v == c[0].v + k ? c[j++].l : dflt;
             av_fixto_(g, a->b->len, l, base);
@@ -6953,6 +6969,7 @@ static void av_genswitch_(av_cg *g, av_ins *in)
         for (; j > 0 && c[j-1].v > x.v; j--) c[j] = c[j-1];
         c[j] = x;
     }
+    g->swpool = in->imm;
     av_swtree_(g, sz, c, n, g->lblk[in->b]);
 }
 
@@ -11906,6 +11923,54 @@ static void av_foldloads_(av_cg *g)
     }
 }
 
+// Tail duplication: a small block ending in a jump table (an
+// interpreter's dispatch, a computed goto) is copied into the blocks that
+// jump to it, so each has its own indirect jump (one the branch predictor
+// can learn); the copies share the table.
+static void av_taildup_(av_module *m, av_fn *f)
+{
+    i32 *njmp = NEW(m, f->nlbls, i32), *body = NEW(m, f->nlbls, i32), *blen = NEW(m, f->nlbls, i32);
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if (in->op == O_JMP && in->imm > 0 && in->imm < f->nlbls) njmp[in->imm]++;
+        if (in->op != O_LABEL) continue;
+        i32 k = i + 1;
+        for (; k < f->nins && k - i <= 7; k++) {
+            u8 op = f->ins[k].op;
+            if (op == O_LABEL || op == O_CALL || op == O_ASM || (av_isterm_(op) && op != O_SWITCH)) break;
+            if (op == O_SWITCH) {
+                if (!f->ins[k].sub) { body[in->imm] = i + 1; blen[in->imm] = k - i; }
+                break;
+            }
+        }
+    }
+    i32 extra = 0, any = 0;
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if (in->op == O_JMP && blen[in->imm] && njmp[in->imm] >= 2) { extra += blen[in->imm] - 1; any = 1; }
+    }
+    if (!any || extra > 20000) return;
+    av_ins *ni = NEW(m, f->nins + extra, av_ins);
+    i32 n = 0;
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if (in->op == O_JMP && blen[in->imm] && njmp[in->imm] >= 2) {
+            i32 b = body[in->imm];
+            for (i32 k = 0; k < blen[in->imm]; k++) {
+                ni[n] = f->ins[b + k];
+                ni[n].line = in->line;   // where the jump was
+                ni[n].file = in->file;
+                n++;
+            }
+            continue;
+        }
+        if (in->op == O_LABEL) f->lbl[in->imm] = n;
+        ni[n++] = *in;
+    }
+    f->ins = ni;
+    f->nins = n;
+}
+
 // A compare used only by the branch ending its block moves down to the
 // branch, so that the two fuse (the flags, then a jcc), when nothing
 // between redefines its operands and no call or asm lies between.
@@ -11965,6 +12030,7 @@ static void av_genfn_(av_out *out, av_fn *f)
         f->rotated = 1;
         av_orotate_(m, f);
     }
+    if (f->optimized && m->opt >= 2 && !(av_optbits_ & 8192)) av_taildup_(m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_sinkcmps_(m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_foldloads_(g);
     // no frame pointer where nothing needs one: rbp is then a register
