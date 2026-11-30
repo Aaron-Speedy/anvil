@@ -52,6 +52,7 @@ static cp_unit *U;
 static av_module *M;
 static int optlevel;
 static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
+static int a64;         // -target aarch64: AArch64 code, freestanding static links
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
@@ -231,7 +232,8 @@ static av_type sty(cp_type *t, cp_node *where)
         switch (t->basic) {
         case CP_BT_VOID: return AV_VOID;
         case CP_BT_BOOL: case CP_BT_UCHAR: return AV_U8;
-        case CP_BT_CHAR: case CP_BT_SCHAR: return AV_I8;
+        case CP_BT_CHAR: return a64 ? AV_U8 : AV_I8;   // AArch64's char is unsigned
+        case CP_BT_SCHAR: return AV_I8;
         case CP_BT_SHORT: return AV_I16;
         case CP_BT_USHORT: return AV_U16;
         case CP_BT_INT: case CP_BT_UINT: return AV_I32;
@@ -257,7 +259,8 @@ static av_type celem(cp_type *t)
     case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
     case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
     case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return AV_F80;
-    case CP_BT_CHAR: case CP_BT_SCHAR: return AV_I8;
+    case CP_BT_CHAR: return a64 ? AV_U8 : AV_I8;
+    case CP_BT_SCHAR: return AV_I8;
     case CP_BT_UCHAR: case CP_BT_BOOL: return AV_U8;
     case CP_BT_SHORT: return AV_I16;
     case CP_BT_USHORT: return AV_U16;
@@ -365,6 +368,12 @@ static av_type rect(cp_type *t, cp_node *where)
     if (isbig(t)) {
         av_type a = av_array(M, AV_I64, (t->len + 63) / 64);
         r = av_struct(M, 1, &a);
+        mapput(&typemap, t, (void *)(intptr_t)(r + 1));
+        return r;
+    }
+    if (a64 && t->kind == CP_T_STRUCT && t->tok < 0 && t->name.len == 13 && !memcmp(t->name.data, "__va_list_tag", 13)) {
+        // cparse's va_list is x86-64's (24 bytes); AArch64's is 32
+        r = av_opaque(M, 32, 8);
         mapput(&typemap, t, (void *)(intptr_t)(r + 1));
         return r;
     }
@@ -5187,6 +5196,10 @@ static int toplevelasm(char const *obj)
         text[n++] = '\n';
     }
     if (!n) return 0;
+    if (a64) {
+        error(U->decls, "file-scope asm is not supported for aarch64");
+        return 0;
+    }
     char *src = fmt("%s.s", obj);
     FILE *f = fopen(src, "w");
     if (!f) return 0;
@@ -5254,7 +5267,18 @@ int main(int argc, char **argv)
             continue;
         }
         // queries that configure scripts and build systems make
-        if (!strcmp(a, "-dumpmachine")) { puts("x86_64-pc-linux-gnu"); return 0; }
+        if (!strcmp(a, "-dumpmachine")) { puts(a64 ? "aarch64-unknown-linux-gnu" : "x86_64-pc-linux-gnu"); return 0; }
+        if ((!strcmp(a, "-target") && i + 1 < argc) || !strncmp(a, "--target=", 9)) {
+            char *t = a[1] == '-' ? a + 9 : argv[++i];
+            if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
+            else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) a64 = 0;
+            else {
+                fprintf(stderr, "avcc: unsupported target %s (x86_64 or aarch64)\n", t);
+                return 2;
+            }
+            continue;
+        }
+        if (!strncmp(a, "-march=armv8", 12) || !strncmp(a, "-march=armv9", 12)) { a64 = 1; continue; }
         if (!strcmp(a, "-dumpversion") || !strcmp(a, "-dumpfullversion")) { puts("14"); return 0; }
         if (!strcmp(a, "--version")) { puts("avcc (anvil) 1.0\nC compiler: cparse front end, anvil back end"); return 0; }
         if (!strncmp(a, "-print-", 7)) return system(fmt("cc '%s'", a)) != 0;   // the system's paths
@@ -5383,9 +5407,20 @@ int main(int argc, char **argv)
     cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
     // no SSE or MMX macros: projects take their portable paths rather
     // than x86 intrinsics (avcc does not implement __builtin_ia32_*)
-    push(&ppargs, "-mno-mmx");
-    push(&ppargs, "-mno-sse");
-    push(&ppargs, "-mno-sse2");
+    if (!a64) {
+        push(&ppargs, "-mno-mmx");
+        push(&ppargs, "-mno-sse");
+        push(&ppargs, "-mno-sse2");
+    } else {
+        // AArch64's predefined macros and headers: from clang for that
+        // target (AVCC_A64CC: another compiler that reports them)
+        push(&ppargs, "--cc");
+        push(&ppargs, getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu");
+        if (run || shared || asms.n) {
+            fprintf(stderr, "avcc: -target aarch64 makes objects and static executables (no -run, -shared or assembly)\n");
+            return 2;
+        }
+    }
     cp_config *cfg = srcs.n ? cp_hostconfig(&cfga, ppargs.n, ppargs.v) : 0;
     ccfg = cfg;
     for (int i = 0; i < srcs.n; i++) {
@@ -5434,8 +5469,9 @@ int main(int argc, char **argv)
         if (getenv("AVCC_OPTFIRST")) av_optfirst_ = atoi(getenv("AVCC_OPTFIRST"));
         if (getenv("AVCC_OPTLAST")) av_optlast_ = atoi(getenv("AVCC_OPTLAST"));
         M = av_new(&aa);
+        if (a64) av_target(M, AV_AARCH64);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
-        av_cpu(M, cpufeat);
+        if (!a64) av_cpu(M, cpufeat);
         av_pic(M, pic || shared);
         mapclear(&typemap);
         mapclear(&fieldmap);
@@ -5504,7 +5540,24 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    if (!last) last = av_new(&aa);
+    if (!last) {
+        last = av_new(&aa);
+        if (a64) av_target(last, AV_AARCH64);
+    }
+    if (a64) {   // no C library: the objects alone, anvil's _start unless -nostdlib
+        av_linkopts lo = {0};
+        lo.nodynamic = 1;
+        if (nostart) lo.entry = AV_S("_start");
+        lo.objs = objbytes;
+        lo.nobjs = nob;
+        av_str x = av_link(&aa, last, &lo);
+        if (!x.data) return av_printerrors(last) ? 1 : 1;
+        if (!av_writefile(out ? out : "a.out", x, 1)) {
+            fprintf(stderr, "avcc: cannot write %s\n", out ? out : "a.out");
+            return 1;
+        }
+        return 0;
+    }
     // glibc keeps atexit in libc_nonshared.a; provide it (weak)
     {
         av_module *rt = av_new(&aa);
