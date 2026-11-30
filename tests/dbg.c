@@ -1,7 +1,8 @@
 // dbg: build a small program with source locations, for tests/gdb.sh
 //
 //   dbg DIR    writes DIR/dbg.c (the source it pretends to be compiled
-//              from) and DIR/dbg (the executable, linked by anvil)
+//              from) and DIR/dbg (the executable, linked by anvil); built
+//              with -DDBG_JIT it runs the code in the JIT instead
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -102,6 +103,14 @@ int main(int argc, char **argv)
     av_loc(mn, 22, 5);
     av_ret(mn, av_ne(mn, r, av_int(mn, AV_I32, 14)));
 
+#ifdef DBG_JIT   // run it in the JIT instead (gdb reads its debug info through the JIT interface)
+    av_jit *j = av_jit_new(&a, m, 0, 0);
+    if (!j) return av_printerrors(m);
+    int (*jmain)(void) = (int (*)(void))av_jit_fn(j, AV_S("main"));
+    int rc = jmain();
+    av_jit_free(j);
+    return rc;
+#endif
     av_str exe = av_link(&a, m, 0);
     if (!exe.data) return av_printerrors(m);
     snprintf(path, sizeof(path), "%s/dbg", argv[1]);

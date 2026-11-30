@@ -55,6 +55,7 @@
 static cp_unit *U;
 static av_module *M;
 static int optlevel;
+static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
@@ -842,6 +843,42 @@ static cp_attr *symattr(cp_sym *s, char const *name)
         if (a) return a;
     }
     return 0;
+}
+
+// a function whose calls are rare: cold or noreturn (abort, exit, assert)
+static int coldfn(cp_sym *s)
+{
+    static char const *const names[] = {"abort", "exit", "_exit", "_Exit", "quick_exit", "__assert_fail",
+        "__assert_perror_fail", "__stack_chk_fail", "longjmp", "siglongjmp", "_longjmp", "err", "errx",
+        "verr", "verrx", "__builtin_trap", 0};
+    if (!s || s->kind != CP_SYM_FUNC) return 0;
+    for (int i = 0; names[i]; i++) {
+        if ((size_t)s->name.len == strlen(names[i]) && !memcmp(s->name.data, names[i], (size_t)s->name.len)) return 1;
+    }
+    if (symattr(s, "cold") || symattr(s, "noreturn") || symattr(s, "__noreturn__") || symattr(s, "__cold__")) return 1;
+    for (cp_symref *r = s->decls; r; r = r->next) {
+        cp_node *d = r->node ? cp_ancestor(r->node, CP_D_DECL) : 0;
+        if (!d && r->node) d = cp_ancestor(r->node, CP_D_FUNC);
+        if (d && (d->flags & CP_SC_NORETURN)) return 1;
+    }
+    return 0;
+}
+
+// what __builtin_expect says of a condition: 0 or 1, or -1 nothing
+static int expectof(cp_node *e)
+{
+    if (!e) return -1;
+    if (e->kind == CP_E_UNARY && e->op == CP_NOT) {
+        int x = expectof(e->a);
+        return x < 0 ? -1 : !x;
+    }
+    if (e->kind != CP_E_CALL || !e->a || e->a->kind != CP_E_IDENT) return -1;
+    cp_str n = e->a->text;
+    if (!(n.len == 16 && !memcmp(n.data, "__builtin_expect", 16))) return -1;
+    cp_node *k = e->list ? e->list->next : 0;
+    int64_t v;
+    if (!k || !k->isconst || !cp_constint(k, &v)) return -1;
+    return v != 0;
 }
 
 // the first string, number or identifier in an attribute's arguments
@@ -1836,6 +1873,7 @@ static av_val call(cp_node *e)
         n++;
     }
     r = chain.id ? av_callc(F, callee, chain, art, n, args) : av_call(F, callee, art, n, args);
+    if (cs && coldfn(cs)) av_cold(F);
     free(args);
     if (isrec(rt)) return av_addrof(F, r);
     if (isvoid(rt)) return av_int(F, AV_I32, 0);
@@ -2069,6 +2107,55 @@ static av_val smallmem(cp_node *c, cp_node *a0, cp_node *a1, cp_node *a2)
     return d;
 }
 
+// C's math functions that are anvil operations (float and double; long
+// double stays a call): sqrt with a call for negative operands (errno),
+// fabs, floor, ceil, trunc, round, rint, fmin, fmax, copysign, fma.
+static av_val mathop(cp_node *e)
+{
+    cp_node *c = e->a;
+    cp_sym *s = c->ref ? c->ref->sym : 0;
+    cp_str n = c->text;
+    if (n.len > 10 && !memcmp(n.data, "__builtin_", 10)) { n.data += 10; n.len -= 10; }
+    else if (nobuiltin || !s || s->kind != CP_SYM_FUNC || s->func || s->linkage == CP_LINK_INTERNAL) return AV_NONE;
+    static char const *const names[] = {"sqrt", "fabs", "floor", "ceil", "trunc", "round", "rint",
+                                        "fmin", "fmax", "copysign", "fma", 0};
+    int k = 0, flt = 0;
+    for (; names[k]; k++) {
+        size_t l = strlen(names[k]);
+        if ((size_t)n.len >= l && (size_t)n.len <= l + 1 && !memcmp(n.data, names[k], l)) {
+            flt = (size_t)n.len == l + 1;
+            if (!flt || n.data[l] == 'f') break;
+        }
+    }
+    if (!names[k]) return AV_NONE;
+    int na = k == 10 ? 3 : k >= 7 ? 2 : 1;
+    av_type ft = flt ? AV_F32 : AV_F64;
+    av_val x[3];
+    int i = 0;
+    for (cp_node *a = e->list; a; a = a->next, i++) {
+        if (i >= na || !(isint(ST(a->ty)) || (isflt(ST(a->ty)) && !iscplx(a->ty)))) return AV_NONE;
+    }
+    if (i != na) return AV_NONE;
+    i = 0;
+    MT to = {ft, 0};
+    for (cp_node *a = e->list; a; a = a->next, i++) x[i] = mcvt(rval(a), mt(a->ty, a), to);
+    static av_val (*const un[7])(av_fn *, av_val) = {av_sqrt, av_fabs, av_floor, av_ceil, av_trunc, av_round, av_rint};
+    av_val r;
+    if (k == 0) {   // sqrt: libm's for x < 0, which sets errno
+        r = av_var(F, ft);
+        av_set(F, r, av_sqrt(F, x[0]));
+        av_if(F, av_lt(F, x[0], av_float(F, ft, 0)));
+            av_set(F, r, av_call(F, av_sym(F, flt ? AV_S("sqrtf") : AV_S("sqrt")), ft, 1, x));
+        av_end(F);
+    } else if (k < 7) r = un[k](F, x[0]);
+    else if (k == 7) r = av_min(F, x[0], x[1]);
+    else if (k == 8) r = av_max(F, x[0], x[1]);
+    else if (k == 9) r = av_copysign(F, x[0], x[1]);
+    else r = av_fma(F, x[0], x[1], x[2]);
+    MT rm = {ft, 0};
+    return mcvt(r, rm, mt(e->ty, e));
+}
+
 static av_val builtin(cp_node *e, int *done)
 {
     cp_node *c = e->a;
@@ -2109,6 +2196,10 @@ static av_val builtin(cp_node *e, int *done)
     }
     if (a2 && !a2->next) {
         av_val r = smallmem(c, a0, a1, a2);
+        if (r.id) return r;
+    }
+    {
+        av_val r = mathop(e);
         if (r.id) return r;
     }
     if (namedis(c, "__builtin_constant_p")) return I32(a0 && a0->isconst ? 1 : 0);
@@ -2258,9 +2349,41 @@ static av_val builtin(cp_node *e, int *done)
         // compute in 64 bits; check the result fits the destination
         cp_node *a2 = argn(e, 2);
         cp_type *rt = ovp ? ST(a2->ty) : ptarget(a2->ty);
+        char k = name.data[10];
+        {   // both operands representable in a 32- or 64-bit result type:
+            // anvil's checked operation on that type (one jo or jc)
+            cp_type *ta = ST(a0->ty), *tb = ST(a1->ty);
+            int rs = (int)ST(rt)->size, ru = isuns(rt);
+            int fits = (rs == 4 || rs == 8) && cp_typeis(ST(rt), CP_IS_INTEGER) && !cp_typeis(ST(rt), CP_IS_BOOL);
+            for (int q = 0; q < 2 && fits; q++) {
+                cp_type *t = q ? tb : ta;
+                int ts = (int)t->size, tu = isuns(t);
+                fits = cp_typeis(t, CP_IS_INTEGER) && (tu == ru ? ts <= rs : tu && ts < rs);
+            }
+            if (fits) {
+                av_val xa = cvt(rval(a0), a0->ty, rt, e), ya = cvt(rval(a1), a1->ty, rt, e), o;
+                av_val p = ovp ? av_local(F, sty(rt, e)) : rval(a2);
+                av_val res = k == 'a' ? (ru ? av_uaddo : av_addo)(F, xa, ya, &o)
+                           : k == 's' ? (ru ? av_usubo : av_subo)(F, xa, ya, &o)
+                           : (ru ? av_umulo : av_mulo)(F, xa, ya, &o);
+                av_store(F, p, res);
+                return o;
+            }
+        }
+        if (ST(rt)->size <= 8 && ST(a0->ty)->size <= 8 && ST(a1->ty)->size <= 8) {
+            // exactly, in 128 bits; the result must survive the round trip
+            av_val x = isuns(a0->ty) ? av_ucast(F, AV_I128, rval(a0)) : av_cast(F, AV_I128, rval(a0));
+            av_val y = isuns(a1->ty) ? av_ucast(F, AV_I128, rval(a1)) : av_cast(F, AV_I128, rval(a1));
+            av_val p = ovp ? av_local(F, sty(rt, e)) : rval(a2);
+            av_val r = k == 'a' ? av_add(F, x, y) : k == 's' ? av_sub(F, x, y) : av_mul(F, x, y);
+            av_val res = av_cast(F, sty(rt, e), r);
+            av_store(F, p, res);
+            av_val back = isuns(rt) ? av_ucast(F, AV_I128, res) : av_cast(F, AV_I128, res);
+            return av_ne(F, back, r);
+        }
+        // wider operands: in 64 bits, checking the wraparound (approximate)
         av_val x = toi64(rval(a0), a0->ty), y = toi64(rval(a1), a1->ty);
         av_val p = ovp ? av_local(F, sty(rt, e)) : rval(a2);
-        char k = name.data[10];
         av_val r = k == 'a' ? av_add(F, x, y) : k == 's' ? av_sub(F, x, y) : av_mul(F, x, y);
         av_val res = av_cast(F, sty(rt, e), r);
         av_store(F, p, res);
@@ -2279,10 +2402,12 @@ static av_val builtin(cp_node *e, int *done)
                 else av_set(F, o, av_or(F, o, av_lt(F, av_and(F, av_xor(F, x, y), av_xor(F, x, r)), I64(0))));
             } else {
                 av_if(F, av_ne(F, x, I64(0)));
-                    av_val q = uns ? av_udiv(F, r, x) : av_div(F, r, x);
-                    av_set(F, o, av_or(F, o, av_ne(F, q, y)));
-                    if (!uns) av_set(F, o, av_or(F, o, av_and(F, av_eq(F, x, I64(-1)),
-                                                            av_eq(F, y, I64(INT64_MIN)))));
+                    av_if(F, uns ? I32(0) : av_eq(F, x, I64(-1)));   // INT64_MIN / -1 traps
+                        av_set(F, o, av_or(F, o, av_eq(F, y, I64(INT64_MIN))));
+                    av_else(F);
+                        av_val q = uns ? av_udiv(F, r, x) : av_div(F, r, x);
+                        av_set(F, o, av_or(F, o, av_ne(F, q, y)));
+                    av_end(F);
                 av_end(F);
             }
             return o;
@@ -3768,11 +3893,14 @@ static void stmt(cp_node *s)
             return;
         }
         av_label t = av_newlabel(F), f = av_newlabel(F), done = av_newlabel(F);
+        int ex = expectof(s->a);
         cond(s->a, t, f);
         av_place(F, t);
+        if (ex == 0) av_cold(F);
         stmt(s->b);
         av_jmp(F, done);
         av_place(F, f);
+        if (ex == 1 && s->c) av_cold(F);
         stmt(s->c);
         av_place(F, done);
         return;
@@ -4826,6 +4954,24 @@ static char *objname(char const *src)
 }
 
 static void *dlopen_(char const *, int);
+FILE *popen(char const *, char const *);
+int pclose(FILE *);
+
+// A file of the system's compiler and C library (crt1.o, libc.a), or 0.
+static char *sysfile(char const *name)
+{
+    FILE *p = popen(fmt("cc -print-file-name='%s'", name), "r");
+    char buf[4096];
+    if (!p) return 0;
+    char *r = fgets(buf, sizeof buf, p) ? buf : 0;
+    pclose(p);
+    if (!r || r[0] != '/') return 0;   // cc echoes the name when it finds nothing
+    r[strcspn(r, "\n")] = 0;
+    FILE *t = fopen(r, "rb");
+    if (!t) return 0;
+    fclose(t);
+    return xstrdup(r, strlen(r));
+}
 
 static uint64_t rdle(unsigned char const *p, int n)
 {
@@ -4956,6 +5102,9 @@ int main(int argc, char **argv)
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
     char *out = 0;
     int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
+    int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
+    int shared = 0, pic = 0;
+    char *sonm = 0;
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -4984,6 +5133,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
+        else if (!strcmp(a, "-shared")) shared = pic = 1;
+        else if (!strcmp(a, "-fPIC") || !strcmp(a, "-fpic")) pic = 1;
+        else if (!strcmp(a, "-fno-PIC") || !strcmp(a, "-fno-pic")) pic = 0;
         else if (!strcmp(a, "-r")) relocatable = 1;
         else if (!strcmp(a, "-nostdlib") || !strcmp(a, "-nostartfiles")) nostart = 1;
         else if (!strncmp(a, "-l", 2)) {
@@ -4998,6 +5150,21 @@ int main(int argc, char **argv)
             if (!found || endswith(found, ".so")) push(&libs, l);
         }
         else if (!strncmp(a, "-L", 2)) push(&ldirs, a[2] ? a + 2 : argv[++i]);
+        else if (!strncmp(a, "-Wl,", 4)) {   // the linker options avcc knows
+            for (char *o = a + 4; *o;) {
+                size_t n = strcspn(o, ",");
+                if (n == 11 && !strncmp(o, "--as-needed", n)) asneeded = 1;
+                if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
+                if ((n == 7 && !strncmp(o, "-soname", n)) || (n == 2 && !strncmp(o, "-h", n))) {
+                    o += n + (o[n] == ',');
+                    n = strcspn(o, ",");
+                    sonm = xstrdup(o, n);
+                } else if (n > 8 && !strncmp(o, "-soname=", 8)) {
+                    sonm = xstrdup(o + 8, n - 8);
+                }
+                o += n + (o[n] == ',');
+            }
+        }
         else if (!strncmp(a, "-I", 2) || !strncmp(a, "-D", 2) || !strncmp(a, "-U", 2)) {
             push(&ppargs, a);
             if (!a[2] && i + 1 < argc) push(&ppargs, argv[++i]);
@@ -5023,6 +5190,33 @@ int main(int argc, char **argv)
             depphony = 1;
         } else if (!strncmp(a, "-O", 2)) {
             optlevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : 2;
+        } else if (!strncmp(a, "-march=", 7) || !strncmp(a, "-m", 2)) {
+            // CPU features (code generation only: no __AVX2__ and the like,
+            // which would select intrinsics avcc does not compile)
+            static struct { char const *name; int set; } const fl[] = {
+                {"-march=native", -1},
+                {"-march=x86-64-v2", AV_POPCNT|AV_SSE41},
+                {"-march=x86-64-v3", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=x86-64-v4", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=haswell", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=skylake", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=znver2", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=x86-64", 0},
+                {"-mpopcnt", AV_POPCNT}, {"-msse4.1", AV_SSE41}, {"-msse4.2", AV_SSE41|AV_POPCNT},
+                {"-mlzcnt", AV_LZCNT}, {"-mbmi", AV_LZCNT}, {"-mbmi2", AV_BMI2}, {"-mavx", AV_AVX|AV_SSE41},
+                {"-mavx2", AV_AVX|AV_AVX2|AV_SSE41}, {"-mfma", AV_FMA|AV_AVX|AV_SSE41},
+            };
+            for (int k = 0; k < (int)(sizeof fl / sizeof fl[0]); k++) {
+                if (strcmp(a, fl[k].name)) continue;
+                if (fl[k].set < 0) cpufeat = av_hostcpu();
+                else if (!strncmp(a, "-march=", 7)) cpufeat = fl[k].set;
+                else cpufeat |= fl[k].set;
+            }
+            if (!strncmp(a, "-mno-", 5)) {
+                char b[64];
+                snprintf(b, sizeof b, "-m%s", a + 5);
+                for (int k = 0; k < (int)(sizeof fl / sizeof fl[0]); k++) if (!strcmp(b, fl[k].name)) cpufeat &= ~fl[k].set;
+            }
         } else if (!strcmp(a, "-fno-strict-aliasing")) {
             strictalias = 0;
         } else if (!strcmp(a, "-fstrict-aliasing")) {
@@ -5109,6 +5303,8 @@ int main(int argc, char **argv)
         if (getenv("AVCC_OPTLAST")) av_optlast_ = atoi(getenv("AVCC_OPTLAST"));
         M = av_new(&aa);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
+        av_cpu(M, cpufeat);
+        av_pic(M, pic || shared);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
@@ -5186,7 +5382,7 @@ int main(int argc, char **argv)
                           AV_ARGS(fn, av_int(f, AV_PTR, 0), av_int(f, AV_PTR, 0))));
         av_symflags(rt, AV_S("atexit"), AV_WEAK);
         objbytes[nob] = av_object(&aa, rt);
-        if (objbytes[nob].data && !isstatic) nob++;
+        if (objbytes[nob].data && !isstatic && !shared) nob++;
     }
     if (run) {
         dlopen_("libm.so.6", 0x102);
@@ -5214,30 +5410,68 @@ int main(int argc, char **argv)
         fflush(0);
         exit(r);
     }
-    // static against the system's C library: glibc's libc.a needs IFUNC
-    // resolution and static TLS setup, which the system linker does
+    // static against the system's C library, as gcc -static links it: the C
+    // library's start files and archives
     if (isstatic && !nostart && !run) {
-        char *dir = fmt("%s.avcc-static", out ? out : "a.out");
-        char *cmd = fmt("mkdir -p '%s' && cc -static -o '%s'", dir, out ? out : "a.out");
-        for (int k = 0; k <= ncomp; k++) {
-            av_str o = k < ncomp ? objbytes[k] : av_object(&aa, last);
-            if (!o.data) return av_printerrors(last) ? 1 : 1;
-            char *name = fmt("%s/%d.o", dir, k);
-            if (system(fmt("mkdir -p '%s'", dir)) || !av_writefile(name, o, 0)) {
-                fprintf(stderr, "avcc: cannot write %s\n", name);
+        static char const *const pre[] = {"crt1.o", "crti.o"}, *const post[] = {"libgcc.a",
+            "libgcc_eh.a", "libc.a", "libm.a", "crtn.o"};
+        av_str *all = xalloc(sizeof(av_str) * (size_t)(nob + libs.n + 8));
+        int n = 0;
+        for (int k = 0; k < 2 + nob + libs.n + 5; k++) {
+            char *f;
+            char const *what = k < 2 ? pre[k] : k >= 2 + nob + libs.n ? post[k - 2 - nob - libs.n] : "";
+            if (k < 2) f = sysfile(pre[k]);
+            else if (k < 2 + nob) { all[n++] = objbytes[k - 2]; continue; }
+            else if (k < 2 + nob + libs.n) {   // -l: a static library
+                char *l = libs.v[k - 2 - nob];
+                if (!strcmp(l, "c") || !strcmp(l, "m")) continue;
+                f = 0;
+                for (int d = 0; d < ldirs.n && !f; d++) {
+                    char *p = fmt("%s/lib%s.a", ldirs.v[d], l);
+                    FILE *t = fopen(p, "rb");
+                    if (t) { fclose(t); f = p; }
+                }
+                if (!f) f = sysfile(fmt("lib%s.a", l));
+                what = fmt("lib%s.a", l);
+            } else {
+                f = sysfile(what);
+            }
+            if (!f) {
+                fprintf(stderr, "avcc: cannot find %s for -static\n", what);
                 return 1;
             }
-            cmd = fmt("%s '%s'", cmd, name);
+            av_str b = av_readfile(&aa, f);
+            if (!b.data) {
+                fprintf(stderr, "avcc: cannot read %s\n", f);
+                return 1;
+            }
+            // a linker script (glibc's libm.a): the archives in its GROUP
+            int nin = 0;
+            for (ptrdiff_t i = 0; b.len > 8 && memcmp(b.data, "!<arch>\n", 8) && i + 2 < b.len; i++) {
+                if (b.data[i] != '/' || (i && !strchr(" \t(", b.data[i - 1]))) continue;
+                ptrdiff_t e = i;
+                while (e < b.len && !strchr(" \t\n)", b.data[e])) e++;
+                char *path = xstrdup(b.data + i, (size_t)(e - i));
+                if (!endswith(path, ".a") && !endswith(path, ".o")) continue;
+                all = realloc(all, sizeof(av_str) * (size_t)(nob + libs.n + 8 + ++nin));
+                all[n] = av_readfile(&aa, path);
+                if (!all[n++].data) {
+                    fprintf(stderr, "avcc: cannot read %s (from %s)\n", path, f);
+                    return 1;
+                }
+                i = e;
+            }
+            if (!nin) all[n++] = b;
         }
-        for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
-        for (int k = 0; k < ldirs.n; k++) cmd = fmt("%s '-L%s'", cmd, ldirs.v[k]);
-        for (int k = 0; k < libs.n; k++) cmd = fmt("%s '-l%s'", cmd, libs.v[k]);
-        int r = system(fmt("%s -lm", cmd));
-        system(fmt("rm -rf '%s'", dir));
-        return r != 0;
+        objbytes = all;
+        nob = n;
+        nostart = 1;
     }
     av_linkopts lo = {0};
     lo.nodynamic = isstatic;
+    lo.asneeded = asneeded;
+    lo.shared = shared;
+    if (sonm) lo.soname = avs(sonm);
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;
     lo.nobjs = nob;
