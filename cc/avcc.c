@@ -5008,11 +5008,11 @@ static int32_t needwalk(void *ctx, cp_node *n, cp_node *parent)
 // file-scope declaration says inline and none extern
 static int inlineonly(cp_sym *s)
 {
-    for (cp_node *d = U->decls; d; d = d->next) {
-        if (d->kind != CP_D_FUNC && d->kind != CP_D_DECL) continue;
-        int mine = 0;
-        for (cp_node *m = d->list; m && !mine; m = m->next) mine = m->kind == CP_D_DECLARATOR && m->sym == s;
-        if (mine && (!(d->flags & CP_SC_INLINE) || (d->flags & CP_SC_EXTERN))) return 0;
+    for (cp_symref *r = s->decls; r; r = r->next) {   // its declarations only
+        cp_node *d = r->node ? cp_ancestor(r->node, CP_D_DECL) : 0;
+        if (!d && r->node) d = cp_ancestor(r->node, CP_D_FUNC);
+        if (!d) continue;
+        if (!(d->flags & CP_SC_INLINE) || (d->flags & CP_SC_EXTERN)) return 0;
     }
     return 1;
 }
