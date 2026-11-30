@@ -165,7 +165,8 @@ and leaves out the frame pointer where nothing needs it. See
   programs at each optimization level must print what the x86-64 build
   prints, the random ABI tests must agree with clang's AAPCS64 in all four
   pairings (linked by anvil and by ld.lld), a hand-written module runs the
-  same on both targets, and its code all decodes (llvm-objdump).
+  same on both targets, its code all decodes (llvm-objdump), and avcc
+  `-target aarch64` passes the language tests that need no C library.
 
 ## A C compiler
 
@@ -188,6 +189,13 @@ is covered broadly: nested functions with trampolines, `__int128`,
 `_BitInt` of any width, Clang blocks, and the MSVC extensions that make
 sense on Linux. `cc/CORPUS.md` has the coverage table.
 
+With `-target aarch64-linux-gnu` (or `--target=aarch64...`, `-march=armv8-a`)
+avcc makes AArch64 objects and static executables, with clang's predefined
+macros for that target (`__aarch64__`, unsigned `char`); without an
+AArch64 C library that means freestanding programs:
+
+    ./avcc -target aarch64-linux-gnu -ffreestanding -o prog prog.c rt.o
+
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
@@ -201,9 +209,9 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
   (AAPCS64). On AArch64: no JIT (it runs on the host, x86-64), static
   executables only (no dynamic linking or shared libraries), no inline
   assembly, no `long double` (`AV_F80` is an error: AArch64's is IEEE
-  quad), no constructors run by anvil's own `_start`, and conditional
-  branches within a function's first megabyte of reach (a larger
-  function is an error).
+  quad), no constructors run by anvil's own `_start`, conditional branches
+  within a function's first megabyte of reach (a larger function is an
+  error), and avcc keeps cparse's `sizeof(va_list)` (24, not 32).
 - No AVX code generation, so x86 SIMD intrinsics (`__builtin_ia32_*`)
   are not compiled; GNU vector code is, lane by lane.
 - The JIT does not take IFUNCs or general dynamic thread-locals from gcc

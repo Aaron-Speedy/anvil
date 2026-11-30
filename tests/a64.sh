@@ -8,6 +8,8 @@
 #   four pairings, linked by anvil and by ld.lld when it is there
 # - tests/a64.c: hand-written cases, the same module on both targets, and
 #   its code through llvm-objdump (every word an instruction or marked data)
+# - avcc -target aarch64 on language tests, and gdb on its -g code through
+#   qemu's gdb stub (with ../cparse)
 cd "$(dirname "$0")/.." || exit 1
 first=${1:-1}
 count=${2:-100}
@@ -68,6 +70,35 @@ for o in 0 1 2; do
             ! grep -E '<unknown>|udf' $T/hd > $T/hbad || { note "a64.c -O$o: undecodable code"; head -3 $T/hbad; }
     fi
 done
+# avcc -target aarch64: the language tests that need no more of a C library
+# than tests/a64rt.c has (and no constructors: anvil's _start runs none)
+if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
+    for n in agginline bigcopy bitfield_assign bitint bitint_big bitops bitpromote cold ctmask deadconst \
+             divconst frameaddr gotomany initrange msvc overflow rangecheck switch x87union; do
+        f=cc/tests/lang/$n.c
+        if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
+        else gcc -std=gnu23 -w -o $T/g $f -lm && $T/g > $T/want 2>&1 || { note "avcc $n: gcc failed"; continue; }; fi
+        for o in 0 1 2; do
+            $T/avcc -target aarch64 -O$o -o $T/l $f $T/rt.o > $T/lerr 2>&1 && timeout 20 $Q $T/l > $T/got 2>&1 &&
+                cmp -s $T/want $T/got || { note "avcc -target aarch64 -O$o $n: differs"; head -3 $T/lerr; }
+        done
+    done
+    # gdb through qemu's stub: a breakpoint, the backtrace, arguments
+    if command -v gdb > /dev/null && gdb -batch -ex 'set architecture aarch64' > /dev/null 2>&1; then
+        printf 'int leaf(int x) { return x * 3; }\nint mid(int a, int b) {\n    return leaf(a) + b;\n}\nint main(void) { return mid(4, 5) != 17; }\n' > $T/g.c
+        port=$((20000 + $$ % 20000))
+        $T/avcc -target aarch64 -g -O0 -o $T/g $T/g.c > $T/gerr 2>&1 && { timeout 30 $Q -g $port $T/g > /dev/null 2>&1 & }
+        for k in 1 2 3 4 5; do
+            timeout 30 gdb -batch -ex 'set architecture aarch64' -ex 'set debuginfod enabled off' \
+                -ex "target remote :$port" -ex 'break leaf' -ex continue -ex bt -ex up -ex 'p a * 10 + b' \
+                -ex continue $T/g > $T/gout 2>&1
+            grep -q 'Remote connection closed\|Connection refused' $T/gout || break
+            sleep 1
+        done
+        grep -q '#2 .* in main () at .*g.c:5' $T/gout && grep -q '#1 .* in mid (a=4, b=5) at .*g.c:3' $T/gout &&
+            grep -q '\$1 = 45' $T/gout && grep -q 'exited normally' $T/gout || { note "gdb on aarch64"; cat $T/gerr; tail -5 $T/gout; }
+    fi
+fi
 rm -rf $T
 echo "a64 tests: $count seeds, $fail failed"
 [ $fail = 0 ]
