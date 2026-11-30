@@ -12772,6 +12772,14 @@ static b32 av_linkprep_(av_image *L)
     if (m->errors) return 0;
     i32 gotsym = av_findgsym_(L, S("_GLOBAL_OFFSET_TABLE_"));
     if (gotsym >= 0 && L->g[gotsym].obj < 0) L->g[gotsym].synth = 1;
+    // __dso_handle, as crtbegin.o defines it: a word in .data, 0 in an
+    // executable (atexit in libc_nonshared.a passes it)
+    i32 dso = av_findgsym_(L, S("__dso_handle"));
+    if (dso >= 0 && L->g[dso].obj < 0
+            && (!L->jit || !L->resolve || !L->resolve(L->ctx, S("__dso_handle")))) {
+        L->g[dso].synth = 1;
+        L->g[dso].synsec = LS_DATA + 1;
+    }
     // __start_X and __stop_X for sections named X; and the traditional
     // etext, edata, end, __bss_start
     static const struct { char const *name; i32 sec; b32 end; } trad[] = {
@@ -13011,6 +13019,12 @@ static b32 av_linkprep_(av_image *L)
                 }
             }
         }
+    }
+    if (dso >= 0 && L->g[dso].synsec == LS_DATA + 1) {
+        while (ls[LS_DATA].b.len % 8) av_put1_(m, &ls[LS_DATA].b, 0);
+        L->g[dso].synoff = ls[LS_DATA].b.len;
+        av_putz_(m, &ls[LS_DATA].b, 8);
+        if (ls[LS_DATA].align < 8) ls[LS_DATA].align = 8;
     }
     // common symbols into .bss
     for (i32 gi = 0; gi < L->ng; gi++) {

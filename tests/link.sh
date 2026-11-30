@@ -68,6 +68,20 @@ printf '#include <math.h>\nint main(int c, char **v) { return cos(c - 1.0) != 1;
 ck "as needed" sh -c "$AVCC -o e e.c && ! readelf -d e | grep -q libm && $AVCC -o m m.c && ./m && readelf -d m | grep -q libm &&
     $AVCC -Wl,--no-as-needed -o e e.c && readelf -d e | grep -q libm"
 
+# __dso_handle from the linker (crtbegin.o's job): 0 in an executable
+cat > dso.c <<'X'
+#include <stdio.h>
+extern void *__dso_handle;
+int __cxa_atexit(void (*)(void *), void *, void *);
+static void bye(void *p) { puts(p); }
+int dsotest(void) { printf("dso %d\n", __dso_handle == 0); return __cxa_atexit(bye, "bye", __dso_handle); }
+X
+echo 'int dsotest(void); int main(void) { return dsotest(); }' > dm.c
+gcc -O1 -c dso.c
+ck "__dso_handle" sh -c "$AVCC -o dm dm.c dso.o && [ \"\$(./dm)\" = 'dso 1
+bye' ] && [ \"\$($AVCC dso.o -run dm.c)\" = 'dso 1
+bye' ]"
+
 rm -rf $T
 echo "link tests: $pass passed, $fail failed"
 [ $fail = 0 ]
