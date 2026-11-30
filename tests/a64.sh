@@ -64,6 +64,8 @@ for o in 0 1 2; do
     ANVIL_OPT=$o $T/hand x86 > $T/h86 2>&1 || note "a64.c -O$o: x86 run failed"
     ANVIL_OPT=$o $T/hand a64 $T/h $T/rt.o > $T/herr 2>&1 && timeout 10 $Q $T/h > $T/ha 2>&1 || { note "a64.c -O$o: aarch64 build or run failed"; head -5 $T/herr; }
     cmp -s $T/h86 $T/ha || { note "a64.c -O$o: differs"; diff $T/h86 $T/ha | head -10; }
+    ANVIL_PIC=1 ANVIL_OPT=$o $T/hand a64 $T/h $T/rt.o > $T/herr 2>&1 && timeout 10 $Q $T/h > $T/ha 2>&1 &&
+        cmp -s $T/h86 $T/ha || note "a64.c -O$o, position-independent: differs"
     # every instruction decodes (tables are marked as data)
     if command -v llvm-objdump > /dev/null; then
         ANVIL_OPT=$o $T/hand a64 $T/h.o && llvm-objdump -d $T/h.o > $T/hd &&

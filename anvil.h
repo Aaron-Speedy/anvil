@@ -9265,6 +9265,14 @@ static b32 av_frnd_(double a, u8 op, b32 dbl, double *out)
     return 1;
 }
 
+static double av_posnan_(void)
+{
+    u64 u = 0x7ff8000000000000u;
+    double d;
+    av_cpy_(&d, &u, 8);
+    return d;
+}
+
 // Constant folding, exactly as the code generator computes. Returns 0
 // when the result is not a known constant (or folding could differ from
 // the machine: division by zero, float to int out of range, F80).
@@ -9308,6 +9316,8 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
                     break;
                 default: return 0;
                 }
+                // an invalid operation (no NaN in): AArch64's default NaN is positive
+                if (r != r && a == a && b == b && f->m->target == AV_AARCH64) r = av_posnan_();
                 av_cpy_(out, &r, 8);
             } else {
                 float a, b, r;
@@ -9337,6 +9347,7 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
                 default: return 0;
                 }
                 av_cpy_(&ur, &r, 4);
+                if (r != r && a == a && b == b && f->m->target == AV_AARCH64) ur = 0x7fc00000u;
                 *out = ur;
             }
             return 1;
@@ -12454,6 +12465,8 @@ enum {
     R_AARCH64_LD64_GOT_LO12_NC = 312, R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 = 541,
     R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC = 542, R_AARCH64_TLSLE_ADD_TPREL_HI12 = 549,
     R_AARCH64_TLSLE_ADD_TPREL_LO12 = 550, R_AARCH64_TLSLE_ADD_TPREL_LO12_NC = 551,
+    R_AARCH64_TLSDESC_ADR_PAGE21 = 562, R_AARCH64_TLSDESC_LD64_LO12 = 563,
+    R_AARCH64_TLSDESC_ADD_LO12 = 564, R_AARCH64_TLSDESC_CALL = 569,
 };
 
 enum { A_FP = 29, A_LR = 30, A_SP = 31, A_ZR = 31, A_V0 = 32 };
@@ -12886,6 +12899,9 @@ struct av_acg {
     i32 grsa;         // varargs: the general register save area (64 bytes) at x29+grsa
     i32 vrsa;         // and the vector one (128 bytes)
     av_anext named;   // what the named parameters take
+    i32 cbz;          // a compare with zero fused into the branch: its value
+    b32 cbzne;        // and whether the branch is taken on nonzero
+    av_ins *mul;      // a multiply fused into the add or subtract after it
 };
 
 static b32 av_ais64_(av_type t) { return av_is64_(t) || av_isagg_(t); }
@@ -12894,11 +12910,14 @@ static b32 av_ais64_(av_type t) { return av_is64_(t) || av_isagg_(t); }
 // CFA is x29 + 16): its base register and displacement.
 static i32 av_afb_(av_cg *g, i64 off, i64 *disp)
 {
-    if (g->A->dynsp) {
+    i64 d = off + g->frame + g->spdelta;
+    // sp while its offset is short (any access size), else x29 if that
+    // one is (a large frame), else whichever, computed
+    if (g->A->dynsp || (d >= 4096 && off >= -256 && off < 256 && !g->dfn->leaf)) {
         *disp = off;
         return A_FP;
     }
-    *disp = off + g->frame + g->spdelta;
+    *disp = d;
     return A_SP;
 }
 
@@ -13346,6 +13365,16 @@ static void av_agenbin_(av_cg *g, av_ins *in)
     b32 sf = av_ais64_(t);
     i32 r = av_adreg_(g, in->dst, A_T0);
     av_value *yb = &f->vals[in->b];
+    if (g->A->mul) {   // c + a*b (madd), c - a*b (msub)
+        av_ins *mu = g->A->mul;
+        g->A->mul = 0;
+        i32 ma = av_asrc_(g, mu->a, A_T0), mb = av_asrc_(g, mu->b, A_T1);
+        i32 rc = av_asrc_(g, in->a == mu->dst ? in->b : in->a, A_T2);
+        av_amadd_(g, sf, in->sub == B_SUB, r, ma, mb, rc);
+        av_acanon_(g, r, t);
+        av_asti_(g, in->dst, r);
+        return;
+    }
     switch (in->sub) {
     case B_ADD: case B_SUB: {
         i32 ra = av_asrc_(g, in->a, A_T0);
@@ -13360,10 +13389,16 @@ static void av_agenbin_(av_cg *g, av_ins *in)
     } break;
     case B_MUL: {
         i32 ra = av_asrc_(g, in->a, A_T0);
-        if (yb->kind == V_INT && yb->imm > 0 && !(yb->imm & (yb->imm - 1)) && ra != A_ZR) {
-            u32 s = 0;
-            while (((u64)1 << s) != (u64)yb->imm) s++;
+        u64 c = yb->kind == V_INT ? (sf ? (u64)yb->imm : (u64)(u32)yb->imm) : 0;
+        u32 s = 0;
+        while (s < 63 && ((u64)1 << s) < c) s++;
+        if (yb->kind == V_INT && c > 1 && c == (u64)1 << s && ra != A_ZR) {
             av_alsli_(g, sf, r, ra, s);
+        } else if (yb->kind == V_INT && c > 2 && c - 1 == (u64)1 << (s - 1) && ra != A_ZR) {
+            av_aaddr_(g, sf, 0, 0, r, ra, ra, 0, s - 1);   // x + (x << k)
+        } else if (yb->kind == V_INT && c > 2 && c + 1 == (u64)1 << s && s < (sf ? 64u : 32u) && ra != A_ZR) {
+            av_alsli_(g, sf, A_T1, ra, s);
+            av_aaddr_(g, sf, 1, 0, r, A_T1, ra, 0, 0);   // (x << k) - x
         } else {
             i32 rb = av_asrc_(g, in->b, A_T1);
             av_amadd_(g, sf, 0, r, ra, rb, A_ZR);
@@ -13487,9 +13522,10 @@ static void av_agencast_(av_cg *g, av_ins *in)
         if (av_ais64_(to)) {
             if (uns) av_alogr_(g, 0, 1, 0, r, A_ZR, ra, 0, 0);   // mov w, w
             else av_abfm_(g, 1, 0, r, ra, 0, 31);               // sxtw
-        } else {
-            av_alogr_(g, 0, 1, 0, r, A_ZR, ra, 0, 0);
-            av_acanon_(g, r, to);
+        } else if (to == AV_I32) {
+            av_amov_(g, r, ra);   // the low half is the value
+        } else {   // sxtb, uxtb, sxth, uxth
+            av_abfm_(g, 0, to == AV_I8 || to == AV_I16 ? 0 : 2, r, ra, 0, to == AV_I8 || to == AV_U8 ? 7 : 15);
         }
         av_asti_(g, in->dst, r);
         return;
@@ -13745,6 +13781,7 @@ static void av_aswtree_(av_cg *g, b32 sf, av_swcase *c, i32 n, i32 dflt)
             av_addsym_(g->m, &g->out->o, S("$x"), STB_LOCAL, STT_NOTYPE, g->out->stext, av_apc_(g), 0);
         }
         i64 d = base - adr;
+        if (d < -((i64)1 << 20) || d >= (i64)1 << 20) av_cgerr_(g, -1, "function too large for its jump tables");
         u8 *p = g->a.b->data + adr;
         av_wr_(p, (u32)av_rd_(p, 4) | ((u32)d & 3) << 29 | (((u32)d >> 2) & 0x7ffff) << 5, 4);
         return;
@@ -14206,7 +14243,17 @@ static void av_agenins_(av_cg *g, i32 i)
             av_asti_(g, in->dst, av_asrc_(g, in->a, A_T0));
         }
     } break;
-    case O_BIN: av_agenbin_(g, in); break;
+    case O_BIN: {
+        av_ins *nx = i + 1 < f->nins ? &f->ins[i + 1] : 0;
+        if (in->sub == B_MUL && av_isint_(in->type) && in->type != AV_I128 && nx && nx->op == O_BIN
+                && (nx->sub == B_ADD || (nx->sub == B_SUB && nx->b == in->dst)) && nx->type == in->type
+                && (nx->a == in->dst) != (nx->b == in->dst) && in->dst && f->vals[in->dst].kind == V_REG
+                && g->nuse[in->dst] == 1 && g->ndef[in->dst] == 1 && !(g->dead && g->dead[i + 1])) {
+            g->A->mul = in;   // computed by the next instruction
+            break;
+        }
+        av_agenbin_(g, in);
+    } break;
     case O_UN:  av_agenun_(g, in); break;
     case O_SELECT:
         if (g->fusedsel) {
@@ -14217,8 +14264,16 @@ static void av_agenins_(av_cg *g, i32 i)
         }
         break;
     case O_CMP: {
-        i32 cc = av_agencmp_(g, in);
         av_ins *nx = i + 1 < f->nins ? &f->ins[i + 1] : 0;
+        av_value *yb = &f->vals[in->b];
+        if (nx && nx->op == O_BR && nx->a == in->dst && g->nuse[in->dst] == 1 && g->ndef[in->dst] == 1
+                && (in->sub == AV_EQ || in->sub == AV_NE) && av_isint_(f->vals[in->a].type)
+                && yb->kind == V_INT && !yb->imm) {   // x == 0: cbz, x != 0: cbnz
+            g->A->cbz = in->a;
+            g->A->cbzne = in->sub == AV_NE;
+            break;
+        }
+        i32 cc = av_agencmp_(g, in);
         if (nx && nx->op == O_BR && nx->a == in->dst && g->nuse[in->dst] == 1 && g->ndef[in->dst] == 1) {
             g->fused = 1;
             g->fop = cc;
@@ -14288,18 +14343,26 @@ static void av_agenins_(av_cg *g, i32 i)
             }
             break;
         }
-        av_value *c = &f->vals[in->a];
+        i32 cv = in->a;
+        b32 ne = 1;   // taken on a nonzero value
+        if (g->A->cbz) {
+            cv = g->A->cbz;
+            ne = g->A->cbzne;
+            g->A->cbz = 0;
+        }
+        av_value *c = &f->vals[cv];
         b32 weak = c->kind == V_SYM && ((m->syms[c->ref].flags & AV_WEAK) && m->syms[c->ref].kind == SK_UNDEF);
         if (c->kind == V_INT || (c->kind == V_SYM && !weak) || c->kind == V_SLOT) {
-            av_ajump_(g, c->kind != V_INT || c->imm ? tb : fb);
+            av_ajump_(g, (c->kind != V_INT || c->imm) == ne ? tb : fb);
             break;
         }
         b32 sf = av_ais64_(c->type);
-        i32 r = av_areg_(g, in->a, A_T0);
+        i32 r = av_areg_(g, cv, A_T0);
+        u32 cbz = 0x34000000u | (u32)sf << 31 | AR(r), cbnz = cbz | 1u << 24;
         if (g->blk[g->cur].next == tb) {
-            av_abr_(g, 0x34000000u | (u32)sf << 31 | AR(r), fb);   // cbz
+            av_abr_(g, ne ? cbz : cbnz, fb);
         } else {
-            av_abr_(g, 0x35000000u | (u32)sf << 31 | AR(r), tb);   // cbnz
+            av_abr_(g, ne ? cbnz : cbz, tb);
             av_ajump_(g, fb);
         }
     } break;
@@ -14477,15 +14540,29 @@ static void av_aframe_(av_cg *g)
 
 static i32 av_adwreg_(i32 r) { return r < 32 ? r : 64 + r - 32; }
 
+// Save (load) the callee-saved registers below x29: pairs of one kind by
+// stp (ldp), at x29 - 8(k+2) and x29 - 8(k+1)
+static void av_acsregs_(av_cg *g, b32 load)
+{
+    av_dfn *df = g->dfn;
+    for (i32 k = 0; k < df->ncs; k++) {
+        i32 r = df->csreg[k], r2 = k + 1 < df->ncs ? df->csreg[k + 1] : -1;
+        if (r2 >= 0 && (r >= 32) == (r2 >= 32) && df->csoff[k + 1] == df->csoff[k] - 8 && df->csoff[k + 1] >= -512) {
+            u32 op = (r >= 32 ? 0x6d000000u : 0xa9000000u) | (u32)load << 22;
+            av_a4_(g, op | ((u32)(df->csoff[k + 1] / 8) & 0x7f) << 15 | AR(r) << 10 | AR(A_FP) << 5 | AR(r2));
+            k++;
+            continue;
+        }
+        av_amem_(g, load, 8, r, A_FP, df->csoff[k]);
+    }
+}
+
 // Restore the saved registers and the caller's frame.
 static void av_aepilogue_(av_cg *g)
 {
     av_dfn *df = g->dfn;
     if (df->leaf) return;
-    for (i32 k = df->ncs - 1; k >= 0; k--) {
-        i64 d = df->csoff[k];
-        av_amem_(g, 1, 8, df->csreg[k], A_FP, d);
-    }
+    av_acsregs_(g, 1);
     if (g->frame || g->A->dynsp) av_amovsp_(g, A_SP, A_FP);
     av_a4_(g, 0xa8c17bfdu);   // ldp x29, x30, [sp], #16
 }
@@ -14574,7 +14651,7 @@ static void av_agenfn_(av_out *out, av_fn *f)
         av_amovsp_(g, A_FP, A_SP);
         df->cfi_mov = av_apc_(g) - start;
         if (g->frame) av_aaddk_(g, 1, A_SP, A_SP, -(i64)g->frame);
-        for (i32 k = 0; k < df->ncs; k++) av_amem_(g, 0, 8, df->csreg[k], A_FP, df->csoff[k]);
+        av_acsregs_(g, 0);
     }
     df->cfi_saves = av_apc_(g) - start;
     av_agenparams_(g);
@@ -16974,6 +17051,15 @@ static void av_areloc_(av_image *L, av_obj *o, av_osec *s, av_orel *r, av_osym *
         if (r->type == R_AARCH64_TLSLE_ADD_TPREL_HI12 && v >= ((u64)1 << 24)) goto range;
         if (r->type == R_AARCH64_TLSLE_ADD_TPREL_LO12 && v >= 4096) goto range;
         w = (w & 0xffc003ffu) | ((u32)(r->type == R_AARCH64_TLSLE_ADD_TPREL_HI12 ? v >> 12 : v) & 0xfff) << 10;
+        break;
+    case R_AARCH64_TLSDESC_ADR_PAGE21: case R_AARCH64_TLSDESC_LD64_LO12:
+    case R_AARCH64_TLSDESC_ADD_LO12: case R_AARCH64_TLSDESC_CALL:
+        // a TLS descriptor (clang -fPIC): local exec in a static executable,
+        // as ld does: x0 = the offset (movz, movk), the add and call nops
+        v = X - base - L->tlsaddr + av_atcb_(L);
+        if (v >= ((u64)1 << 32)) goto range;
+        w = r->type == R_AARCH64_TLSDESC_ADR_PAGE21 ? 0xd2a00000u | (u32)(v >> 16 & 0xffff) << 5
+          : r->type == R_AARCH64_TLSDESC_LD64_LO12 ? 0xf2800000u | (u32)(v & 0xffff) << 5 : 0xd503201fu;
         break;
     case 263: case 264: case 265: case 266: case 267: case 268: case 269: {   // MOVW_UABS_G0..G3
         u32 k = (r->type - 263) / 2;

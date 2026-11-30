@@ -7,7 +7,8 @@
 //   a64 x86              build for x86-64 and run in the JIT
 //   a64 a64 OUT RT.o     link an AArch64 executable (RT.o: tests/a64rt.c)
 //   a64 a64 OUT          or write an object
-// ANVIL_OPT sets the optimization level.
+// ANVIL_OPT sets the optimization level, ANVIL_PIC=1 makes it position-
+// independent.
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -424,6 +425,7 @@ int main(int argc, char **argv)
     M = av_new(&a);
     if (a64) av_target(M, AV_AARCH64);
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
+    if (getenv("ANVIL_PIC")) av_pic(M, 1);   // globals through the GOT
     build_switch();
     build_rec();
     build_globals();
