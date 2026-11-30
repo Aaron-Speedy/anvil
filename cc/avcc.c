@@ -5203,9 +5203,8 @@ static char *soname(av_str b)
 }
 
 
-// the unit's file-scope asm statements, assembled by the system assembler
-// into obj; 0 if there are none
-static int toplevelasm(char const *obj)
+// the unit's file-scope asm statements, one per line; its length in *len
+static char *toplevelasmtext(size_t *len)
 {
     size_t n = 0, cap = 0;
     char *text = 0;
@@ -5217,6 +5216,16 @@ static int toplevelasm(char const *obj)
         n += (size_t)t.len;
         text[n++] = '\n';
     }
+    *len = n;
+    return text;
+}
+
+// the unit's file-scope asm statements, assembled by the system assembler
+// into obj; 0 if there are none
+static int toplevelasm(char const *obj)
+{
+    size_t n;
+    char *text = toplevelasmtext(&n);
     if (!n) return 0;
     if (a64) {
         error(U->decls, "file-scope asm is not supported for aarch64");
@@ -5320,7 +5329,7 @@ int main(int argc, char **argv)
 {
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
     char *out = 0;
-    int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
+    int compileonly = 0, asmout = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
     int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
     int shared = 0, pic = 0;
     char *sonm = 0;
@@ -5363,6 +5372,7 @@ int main(int argc, char **argv)
         if (!strcmp(a, "--version")) { puts("avcc (anvil) 1.0\nC compiler: cparse front end, anvil back end"); return 0; }
         if (!strncmp(a, "-print-", 7)) return system(fmt("cc '%s'", a)) != 0;   // the system's paths
         if (!strcmp(a, "-c")) compileonly = 1;
+        else if (!strcmp(a, "-S")) compileonly = asmout = 1;
         else if (!strcmp(a, "-E")) preprocess = 1;
         else if (!strcmp(a, "-run")) run = 1;
         else if (!strcmp(a, "-dump-ir")) dumpir = 1;
@@ -5476,7 +5486,7 @@ int main(int argc, char **argv)
     }
     if (compileonly && !srcs.n && asms.n) return 0;
     if (!srcs.n && !objs.n) {
-        fprintf(stderr, "usage: avcc [-c] [-o out] [-g] [-run] [-I -D -U -std=] file.c...\n");
+        fprintf(stderr, "usage: avcc [-c] [-S] [-o out] [-g] [-run] [-I -D -U -std=] file.c...\n");
         return 2;
     }
     av_arena aa = av_newarena(1 << 24);
@@ -5577,6 +5587,25 @@ int main(int argc, char **argv)
             av_object(&aa, M);
             av_str d = av_dump(&aa, M);
             fwrite(d.data, 1, (size_t)d.len, stdout);
+            continue;
+        }
+        if (asmout) {   // -S: the listing, then the file-scope asm
+            av_str l = av_listing(&aa, M, (av_str){0, 0});
+            if (!l.data) return av_printerrors(M) ? 1 : 1;
+            char *name = out && srcs.n == 1 ? out : objname(srcs.v[i]);
+            if (!(out && srcs.n == 1) && strcmp(name, "-")) {   // foo.c: foo.s
+                size_t k = strlen(name);
+                name = endswith(name, ".o") || endswith(name, ".i") ? fmt("%.*s.s", (int)k - 2, name) : fmt("%s.s", name);
+            }
+            FILE *f = strcmp(name, "-") ? fopen(name, "w") : stdout;
+            size_t n;
+            char *text = toplevelasmtext(&n);
+            if (!f || fwrite(l.data, 1, (size_t)l.len, f) != (size_t)l.len
+                    || (n && (fputs("\n\t.text\n", f) < 0 || fwrite(text, 1, n, f) != n)) || (f != stdout && fclose(f))) {
+                fprintf(stderr, "avcc: cannot write %s\n", name);
+                return 1;
+            }
+            free(text);
             continue;
         }
         // file-scope asm goes to the system assembler, as .s files do

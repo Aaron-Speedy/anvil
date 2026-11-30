@@ -45,6 +45,14 @@ during a run do not spoil it).
   intrinsics, SSE/x87 asm operands), gaps-a64 (AArch64 target),
   gaps-dis (disassembler, avcc -S).
 
+- Live-range splitting around innermost loops under register pressure
+  (lz4 -12%); merged gaps-a64 (AArch64 target: objects, static
+  executables, avcc -target aarch64-linux-gnu, tests/a64.sh under qemu).
+- Helpers running: gaps-corpus, gaps-simd, gaps-dis, gaps-win (Windows
+  x64: Win64 ABI, COFF/PE, wine with a private headless prefix).
+- Lesson: never rebuild a binary a running test uses (two false csmith
+  alarms came from that); work/gtmp/deep.sh validates on a snapshot.
+
 ## Next
 
 - Merge the helpers' branches as they finish; one clean corpus run;

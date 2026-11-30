@@ -71,6 +71,8 @@ if [ -f ../cparse/cparse.h ]; then
     cc/tests/gdb.sh $T/avcc > $T/cgdb 2>&1; note "avcc: gdb" "$(last $T/cgdb | sed 's/avcc gdb tests: //')"
     tests/link.sh $T/avcc > $T/link 2>&1; r=$(last $T/link); case "$r" in *" 0 failed") note "linker (avcc, gcc objects)" ok;; *) note "linker" "$r"; head -20 $T/link;; esac
     cc/tests/lang.sh $T/avcc > $T/lang 2>&1; r=$(last $T/lang); case "$r" in *" 0 failed") note "avcc: language tests" "ok: ${r#language tests: }";; *) note "avcc: language tests" "$r"; grep -v '^language' $T/lang | head;; esac
+    if tests/dis.sh $T/avcc $((P / 5)) $F > $T/dis 2>&1; then note "disassembler vs as, objdump" "ok: $(last $T/dis | sed 's/disassembler: //')"
+    else note "disassembler" FAIL; head -20 $T/dis; fi
     if [ -n "$CTS" ]; then
         cc/tests/ctestsuite.sh $T/avcc $CTS > $T/cts 2>&1; r=$(last $T/cts)
         case "$r" in *" 0 failed"*) note "avcc: c-testsuite" "ok: $r";; *) note "avcc: c-testsuite" "$r";; esac
