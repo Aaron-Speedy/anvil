@@ -834,6 +834,53 @@ static void vcalls(void)
     }
 }
 
+// av_x86: one instruction of each form, with and without AVX
+static void x86ops(void)
+{
+    for (int cpu = 0; cpu < 2; cpu++) {
+        av_arena a = av_newarena(1 << 16);
+        av_module *m = av_new(&a);
+        av_cpu(m, cpu ? av_hostcpu() : 0);
+        av_type V16 = av_vector(m, AV_U8, 16), V4 = av_vector(m, AV_I32, 4);
+        av_fn *f = av_func(m, AV_S("bad"), AV_VOID);   // misuse: errors
+        av_val x = av_load(f, V16, av_param(f, AV_PTR)), y = x;
+        av_x86(f, AV_S("nosuch"), V4, 1, (av_val[]){x}, 0);
+        av_x86(f, AV_S("pshufd"), V4, 2, (av_val[]){x, y}, 0);
+        int ne = 0;
+        for (av_error *er = av_errors(m); er; er = er->next) ne++;
+        CHECK(ne == 2, "av_x86 misuse: %d errors", ne);
+        av_freechain(&a);
+        a = av_newarena(1 << 16);
+        m = av_new(&a);
+        av_cpu(m, cpu ? av_hostcpu() : 0);
+        V16 = av_vector(m, AV_U8, 16), V4 = av_vector(m, AV_I32, 4);
+        f = av_func(m, AV_S("x"), AV_I64);   // x(p): pshufb, pinsrd, pextrd, pmovmskb, ptestz
+        av_val p = av_param(f, AV_PTR);
+        x = av_load(f, V16, p), y = av_load(f, V16, av_add(f, p, av_int(f, AV_I64, 16)));
+        av_val s = av_x86(f, AV_S("pshufb"), V16, 2, (av_val[]){x, y}, 0);
+        av_val ins = av_x86(f, AV_S("pinsrd"), V4, 2, (av_val[]){s, av_int(f, AV_I32, -7)}, 2);
+        av_val e = av_x86(f, AV_S("pextrd"), AV_I32, 1, (av_val[]){ins}, 2);
+        av_val k = av_x86(f, AV_S("pmovmskb"), AV_I32, 1, (av_val[]){s}, 0);
+        av_val z = av_x86(f, AV_S("ptestz"), AV_I32, 2, (av_val[]){x, av_vconst(f, V16, (unsigned char[16]){0})}, 0);
+        av_val r = av_add(f, av_mul(f, av_cast(f, AV_I64, e), av_int(f, AV_I64, 1 << 20)),
+                   av_add(f, av_cast(f, AV_I64, k), av_mul(f, av_cast(f, AV_I64, z), av_int(f, AV_I64, 1 << 17))));
+        av_ret(f, av_add(f, r, av_cast(f, AV_I64, av_lane(f, s, 15))));
+        av_jit *j = jit(&a, m, cpu);
+        if (j) {
+            unsigned char in[32];
+            for (int i = 0; i < 16; i++) { in[i] = (unsigned char)(i * 17 + 1); in[16 + i] = (unsigned char)(i & 1 ? 15 - i : 0x80); }
+            unsigned char sh[16];
+            int mk = 0;
+            for (int i = 0; i < 16; i++) { sh[i] = in[16 + i] & 0x80 ? 0 : in[in[16 + i] & 15]; mk |= (sh[i] >> 7) << i; }
+            long want = -7L * (1 << 20) + mk + (1 << 17) + sh[15];   // ptestz with 0: 1
+            long (*fn)(void *) = (long (*)(void *))av_jit_fn(j, AV_S("x"));
+            CHECK(fn(in) == want, "cpu %d av_x86: %ld, want %ld", cpu, fn(in), want);
+            av_jit_free(j);
+        } else fails++;
+        av_freechain(&a);
+    }
+}
+
 // Mistakes are reported, not crashes.
 static void errors(void)
 {
@@ -854,6 +901,7 @@ int main(void)
     floatops();
     vectors();
     vcalls();
+    x86ops();
     errors();
     if (!fails) printf("api ok\n");
     return fails != 0;

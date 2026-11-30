@@ -187,8 +187,6 @@ one), then avcc's time divided by gcc's and clang's at the same level.
 - Redis: the server tests ran flaky in the parallel corpus runs (gcc's
   -O1 and -O2 builds failed there too); built alone, avcc's -O0, -O1 and
   -O2 builds pass and agree.
-- mbedTLS: AES-NI is turned off for all compilers (its inline assembly
-  uses SSE instructions avcc's assembler lacks).
 - musl: built as a static libc, its x86-64 math in C (the assembly
   versions use x87 and SSE register operands); a test program links
   statically against it.
@@ -236,11 +234,11 @@ of `cparse.h`.
 | `_Complex` float, double, long double, integer complex; `__real__`, `__imag__`, `~` | yes (complex long double returns in st0/st1 as gcc) | complex.c |
 | `__int128` | yes | int128.c |
 | GNU vectors (`vector_size`), `__builtin_shuffle`, `__builtin_shufflevector`, `__builtin_convertvector` | yes: vector registers, lane by lane where the CPU has no instruction; passed as C does | vector.c |
-| x86 SIMD intrinsics (`__builtin_ia32_*`, `<immintrin.h>`) | no: would need AVX code generation | cparse simd.c fails |
+| x86 intrinsics (`<immintrin.h>`: SSE to SSE4.2, AES and PCLMUL, AVX, AVX2, FMA; BMI, BMI2, LZCNT, CRC32, ADX, rdtsc) | yes: gcc's `__builtin_ia32_*` as anvil vector operations or single instructions (gathers and masked loads lane by lane); feature macros as `-m`/`-march` set them; target attributes and pragmas accepted (the instructions are used as asked); `__builtin_cpu_supports`; not MMX (`__m64`) | sse.c, avx.c |
 | nested functions: calls, static chain, deep nesting | yes | nested.c |
 | nested function addresses (trampolines) | yes: a per-thread pool of executable pages | nested.c |
 | `__label__`, statement expressions, computed goto, case ranges, `__auto_type`, zero-length and flexible arrays | yes | gnu_c23.c, gotomany.c |
-| inline assembly with constraints and named operands | yes (its own AT&T assembler for the common instructions) | (phase 1 asm test) |
+| inline assembly with constraints and named operands | yes (its own AT&T assembler for the common instructions; xmm/ymm operands "x", x87 "t" and "u") | asm.c, asmsse.c |
 | `asm goto` | yes | asmgoto.c |
 | attributes: constructor/destructor (priorities), section, alias, weak, cleanup, used, aligned, packed, noinline, always_inline | yes | attrs.c |
 | attributes: visibility, noreturn, format, nonnull, and the like | accepted; no effect on executables | |
