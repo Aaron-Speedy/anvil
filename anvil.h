@@ -19697,7 +19697,7 @@ static void av_lstsec_(av_lst *L)
                 av_lstdef_(L, L->si[si], 0);
                 av_putstr_(m, &L->b, S("\t.set "));
                 av_lstname_(m, &L->b, y->name, 0);
-                av_fmt_(m, &L->b, ", .-%D\n", pos - y->value);
+                av_fmt_(m, &L->b, ", .-%D\n", (i64)((u64)pos - (u64)y->value));   // a corrupt value wraps
             }
         }
         if (pos >= n) break;
