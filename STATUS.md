@@ -28,12 +28,27 @@ during a run do not spoil it).
 - tests/run.sh: language tests run; c-testsuite failures now fail the run
   (they printed "ok" before); tcc passes must reach TCCPASS (107).
 
+- JIT debug info registered with gdb (JIT interface); gdb tests run the
+  JIT too. avcc -march/-m flags set av_cpu.
+- Speed (instructions, avcc -O2, against the start of the branch):
+  zlib 3679 -> 3308, lz4 868 -> 793, zstd 1087 -> 972, bzip2 1648 ->
+  1571, lua 2224 -> 2162, coremark 8452 -> 8383. Changes: short values
+  never spilled, dead results skipped, load CSE across joins, jumps to
+  jumps, cmp+cmov fusion, RDX for its parameter, always_inline limits,
+  tail duplication of dispatch blocks (shared jump tables), aggregate
+  inlining, symbol-based indexed addressing, load+extend and float load
+  folding. sqlite3.c -O2 compile: 9234 -> ~9260 M instructions.
+- Merged gaps-link (copy relocations, JUMP_SLOT, .hash, GOTPCRELX
+  relaxation, as-needed, __dso_handle, -shared/av_pic, static glibc).
+- DWARF location lists for optimized variables; MSVC __asm in avcc.
+- Helpers running: gaps-corpus (corpus failures), gaps-simd (vectors,
+  intrinsics, SSE/x87 asm operands), gaps-a64 (AArch64 target),
+  gaps-dis (disassembler, avcc -S).
+
 ## Next
 
-- A6: GDB JIT interface (debug info for JIT code).
-- avcc: -march/-m flags to av_cpu.
-- B: SIMD codegen and x86 intrinsics; DWARF location lists; inline asm
-  x87/SSE operands, MSVC __asm.
-- D: speed. Seen so far: redundant reload/spill between consecutive
-  calls in cold paths; eq(cmp, 0) in value context; imul by constant
-  from memory.
+- Merge the helpers' branches as they finish; one clean corpus run;
+  CORPUS.md tables.
+- Register allocation with live-range splitting (large always_inline
+  functions spill heavily: lz4 HC, luaV_execute) after the SIMD merge.
+- Windows x64 target (wine is installed), WebAssembly (node is).
