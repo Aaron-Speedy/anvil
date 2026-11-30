@@ -83,6 +83,12 @@ I/O, and the JIT (mmap, dlsym).
 - Bit counts (`av_ctz`, `av_clz`, `av_popcount`) and byte swaps
   (`av_bswap`) as instructions; `av_undef` marks a variable dead where a
   C local's declaration is reached again, so loops do not carry it.
+- Overflow-checked arithmetic (`av_addo` and friends: the result and a
+  flag, one `jo` or `jc` when a branch follows); `av_min`, `av_max`, and
+  float `av_sqrt`, `av_fabs`, `av_floor`, `av_round`, `av_copysign`,
+  `av_fma` and the like as instructions where the CPU has them (`av_cpu`
+  names the features beyond SSE2, `av_hostcpu` this machine's), else
+  libm calls; `av_cold` lays rarely run code out of the way.
 - An x86-64 encoder, a linear-scan register allocator, and a linker for
   executables: static, or dynamic with an interpreter, GOT, PLT and
   DT_NEEDED. It links objects made by gcc and pulls members from `.a`
@@ -94,10 +100,14 @@ I/O, and the JIT (mmap, dlsym).
   or general dynamic access), and `av_pic` makes objects for
   `gcc -shared`. Static executables link against glibc's `libc.a`
   (IFUNCs through IRELATIVE relocations, static TLS).
-- A JIT with thread-local storage and unwind information registered, so
-  backtraces and exceptions cross JIT code.
+- A JIT with thread-local storage (its own, and the host's extern
+  thread-locals) and unwind information registered, so backtraces and
+  exceptions cross JIT code, and debug information registered with gdb
+  through its JIT interface. Modules compile and load in parallel
+  threads, each with its own arena.
 - DWARF line tables, functions, variables and types (a small optional API
-  names fields and types pointers), and `.eh_frame` for unwinding.
+  names fields and types pointers), location lists for variables kept in
+  registers by optimized code, and `.eh_frame` for unwinding.
 
 Optimization levels (`av_optlevel`): 0 compiles fastest and gives about
 `gcc -O0` code. 1 works on SSA form:
@@ -186,6 +196,8 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
   objects, and code that reaches shared library data without the GOT
   (gcc's default objects) only if the data is within 2 GB of the JIT's
   memory; `-fPIC` objects always load.
-- MSVC `__asm` blocks are not compiled.
-- In optimized code, variables kept in registers have no debug locations
-  (gdb shows breakpoints, lines and backtraces, not their values).
+- avcc compiles MSVC `__asm` blocks in Intel syntax for anvil's
+  assembler (registers, `[base+index*scale+disp]`, integer and pointer
+  variables, labels), not MASM's directives.
+- In optimized code, variables of inlined functions have no debug
+  locations (there are no inlined-subroutine entries).

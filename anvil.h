@@ -877,7 +877,7 @@ typedef struct {
 } av_value;
 
 enum { V_NONE, V_REG, V_INT, V_FLT, V_SYM, V_SLOT, V_VEC };   // V_VEC: imm is the offset in m->vbytes
-enum { VF_PARAM = 1, VF_NAMED = 2, VF_CHAIN = 4 };
+enum { VF_PARAM = 1, VF_NAMED = 2, VF_CHAIN = 4, VF_DBG = 8 };   // DBG: a renamed copy of a named value
 
 typedef struct {
     u8      op;
@@ -4927,12 +4927,17 @@ static const u8 av_gpargs_[6] = {RDI, RSI, RDX, RCX, R8, R9};
 
 typedef struct { iz off; i32 file, line, col; b32 pe; } av_row;
 
+// DWARF's numbers of the integer registers
+static const u8 av_dwreg_[16] = {0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
+typedef struct { iz lo, hi; i32 reg, fboff; } av_dloc;   // reg: DWARF number, or -1 for fboff
 typedef struct {
     av_str  name;
     av_type type;
     av_dtype dt;
     i32     fboff;    // offset from the CFA
     b32     param;
+    av_dloc *locs;    // optimized code: where it is when (a location list)
+    i32     nlocs;
 } av_dvar;
 
 typedef struct {
@@ -4993,6 +4998,9 @@ typedef struct {
     av_blk    *blk;   i32 nblk;
     i32       *lblk;
     i32       *dense;           // value -> dense index or -1
+    i32        nvals0;          // values when dense was made
+    i32       *ro, *rs, *re;    // live ranges of dense value d: [rs, re) at ro[d] .. ro[d+1]
+    iz        *ioff;            // code offset of each instruction (debug info)
     i32       *rv;    i32 nrv;  // dense -> value
     i32       *reg;             // value -> register or -1
     i32       *spill;           // value -> rbp offset, 0 if none
@@ -5021,6 +5029,7 @@ typedef struct {
     i32       *foldld;   // instruction -> 1 + the load folded into it as a memory operand
     u8        *folded;   // loads folded into the next instruction
     u8        *dead;     // optimized code: instructions whose result nothing reads
+    i32       *extld;    // a widening cast -> 1 + the load it does as one extending load
     b32        fpo;      // no frame pointer: rbp is a register, the frame rsp-based
     b32        ymm;      // 256-bit registers in use: vzeroupper before calls and returns
     b32        yret;     // returns a 32-byte vector in ymm0
@@ -5223,6 +5232,7 @@ static void av_liveness_(av_cg *g)
     av_fn *f = g->f;
     av_module *m = g->m;
     g->dense = NEW(m, f->nvals, i32);
+    g->nvals0 = f->nvals;
     g->rv    = NEW(m, f->nvals, i32);
     g->nuse  = NEW(m, f->nvals, i32);
     g->ndef  = NEW(m, f->nvals, i32);
@@ -5479,6 +5489,9 @@ static void av_regalloc_(av_cg *g)
     }
     // flattened: interval d's ranges are rs/re[ro[d] .. ro[d+1])
     i32 *ro = NEW(m, n + 1, i32), *rs = NEW(m, nrp + 1, i32), *re = NEW(m, nrp + 1, i32);
+    g->ro = ro;
+    g->rs = rs;
+    g->re = re;
     for (i32 d = 0, at = 0; d < n; d++) {
         ro[d] = at;
         for (i32 x = head[d]; x >= 0; x = rp[x].next) { rs[at] = rp[x].s; re[at] = rp[x].e; at++; }
@@ -7772,9 +7785,18 @@ static void av_genbin_(av_cg *g, av_ins *in)
     }
     if (av_isflt_(t)) {
         b32 dbl = t == AV_F64;
-        i32 xr = av_dreg_(g, in->dst, in->b, XMM15);
-        av_ldf_(g, xr, in->a);
-        av_rm s = av_fsrc_(g, in->b, XMM14);
+        i32 x = in->a, y = in->b;
+        i32 fl = g->foldld ? g->foldld[in - g->f->ins] : 0;
+        // commutative, and the result goes where y already is: swap
+        if (!fl && (in->sub == B_ADD || in->sub == B_MUL) && in->dst && g->f->vals[in->dst].kind == V_REG
+                && g->reg[in->dst] >= XMM0 && g->f->vals[y].kind == V_REG && g->reg[y] == g->reg[in->dst]) {
+            x = in->b;
+            y = in->a;
+        }
+        i32 xr = av_dreg_(g, in->dst, y, XMM15);
+        av_ldf_(g, xr, x);
+        // y a load folded in: its memory as the operand
+        av_rm s = fl ? av_maddr_(g, &g->f->ins[fl - 1]) : av_fsrc_(g, y, XMM14);
         static const u32 opc[] = {0x0f58, 0x0f5c, 0x0f59, 0x0f5e};
         av_sse_(a, dbl ? 0xf2 : 0xf3, 0, opc[in->sub], xr, s);
         av_stfv_(g, in->dst, xr);
@@ -9996,7 +10018,23 @@ static void av_genins_(av_cg *g, i32 i)
         av_movx_(a, 0, 1, 0, RAX, av_R_(RAX));
         av_sti_(g, in->dst, RAX);
     } break;
-    case O_CAST:    av_gencast_(g, in); break;
+    case O_CAST:
+        if (g->extld && g->extld[i]) {   // the load before it, extended as it is read
+            av_ins *ld = &f->ins[g->extld[i] - 1];
+            av_rm x = av_maddr_(g, ld);
+            i32 r = av_dreg_(g, in->dst, 0, RAX);
+            switch (ld->type) {
+            case AV_I32: if (in->sub == K_SIGNED) av_movsxd_(a, r, x); else av_load_(a, 4, r, x); break;
+            case AV_U8:  av_movx_(a, 0, 1, 0, r, x); break;
+            case AV_U16: av_movx_(a, 0, 2, 0, r, x); break;
+            case AV_I8:  av_movx_(a, 1, 1, 1, r, x); break;
+            default:     av_movx_(a, 1, 2, 1, r, x); break;
+            }
+            av_sti_(g, in->dst, r);
+            break;
+        }
+        av_gencast_(g, in);
+        break;
     case O_LOAD:    if (!g->folded || !g->folded[i]) av_genload_(g, in); break;
     case O_STORE:   av_genstore_(g, in); break;
     case O_COPYMEM:
@@ -10834,10 +10872,11 @@ static void av_lower128_(av_fn *f)
 static b32 av_inlinable_(av_module *m, av_fn *g, i32 force)   // force: 1 called once, 2 AV_INLINE
 {
     if (g->variadic || g->hasasm || g->hasasmgoto || g->has128) return 0;
-    if (g->ret != AV_VOID && (av_isagg_(g->ret) || g->ret == AV_F80)) return 0;
-    for (i32 p = 0; p < g->nparams; p++) {
+    if (g->ret == AV_F80 || g->ret == AV_VALIST) return 0;
+    for (i32 p = 0; p < g->nparams; p++) {   // aggregates arrive in stack slots: copies
         av_value *v = &g->vals[g->params[p]];
-        if (v->kind != V_REG || (v->flags & VF_CHAIN) || v->type == AV_F80) return 0;
+        b32 agg = v->kind == V_SLOT && av_isagg_(v->type) && v->type != AV_VALIST;
+        if ((v->kind != V_REG && !agg) || (v->flags & VF_CHAIN) || v->type == AV_F80) return 0;
     }
     i32 n = 0;
     for (i32 i = 0; i < g->nins; i++) {
@@ -10852,6 +10891,15 @@ static b32 av_inlinable_(av_module *m, av_fn *g, i32 force)   // force: 1 called
         n += in->op != O_LABEL;
     }
     return n <= (force > 1 ? 20000 : force ? 2000 : m->opt >= 2 ? 40 : 12);
+}
+
+// The address (PTR) of the stack slot holding aggregate value v.
+static i32 av_slotaddr_(av_fn *f, i32 v)
+{
+    i32 r = av_newval_(f, AV_PTR, V_SLOT);
+    f->vals[r].ref = f->vals[v].ref;
+    f->vals[r].imm = f->vals[v].imm;
+    return r;
 }
 
 static void av_inline_(av_module *m, av_fn *f)
@@ -10873,10 +10921,12 @@ static void av_inline_(av_module *m, av_fn *f)
                     && (grown < 4000 || (always && grown < 60000))) {
                 g = s->fn;
                 for (i32 p = 0; p < g->nparams; p++) {
-                    if (f->vals[(i32)f->pool[call.b + p]].type != g->vals[g->params[p]].type) g = 0;
+                    av_value *x = &f->vals[(i32)f->pool[call.b + p]];
+                    if (x->type != g->vals[g->params[p]].type || (av_isagg_(x->type) && x->kind != V_SLOT)) g = 0;
                     if (!g) break;
                 }
-                if (g && call.dst && f->vals[call.dst].type != g->ret) g = 0;
+                if (g && call.dst && (f->vals[call.dst].type != g->ret
+                        || (av_isagg_(g->ret) && f->vals[call.dst].kind != V_SLOT))) g = 0;
             }
         }
         if (!g) {
@@ -10896,7 +10946,7 @@ static void av_inline_(av_module *m, av_fn *f)
             av_value x = g->vals[v];
             i32 nv = av_newval_(f, x.type, x.kind);
             f->vals[nv] = x;
-            f->vals[nv].flags &= (u8)~VF_PARAM;
+            f->vals[nv].flags &= (u8)~(VF_PARAM | VF_NAMED | VF_DBG);
             if (x.kind == V_SLOT) f->vals[nv].ref = smap[x.ref];
             vmap[v] = nv;
         }
@@ -10915,6 +10965,14 @@ static void av_inline_(av_module *m, av_fn *f)
             c->type = f->vals[c->dst].type;
             c->line = base.line;
             c->file = base.file;
+            if (av_isagg_(c->type)) {   // an aggregate: its bytes into the callee's slot
+                i32 da = av_slotaddr_(f, c->dst), sa = av_slotaddr_(f, (i32)f->pool[call.b + p]);
+                c = &ni[nn - 1];
+                c->op = O_COPYMEM;
+                c->a = da;
+                c->b = sa;
+                c->dst = 0;
+            }
         }
         // the entry block of the callee has no label: it follows directly
         for (i32 k = 0; k < g->nins; k++) {
@@ -10971,6 +11029,14 @@ static void av_inline_(av_module *m, av_fn *f)
                     c->type = f->vals[call.dst].type;
                     c->line = in.line;
                     c->file = in.file;
+                    if (av_isagg_(c->type)) {   // an aggregate result: its bytes
+                        i32 da = av_slotaddr_(f, call.dst), sa = av_slotaddr_(f, in.a);
+                        c = &ni[nn - 1];
+                        c->op = O_COPYMEM;
+                        c->a = da;
+                        c->b = sa;
+                        c->dst = 0;
+                    }
                 }
                 av_zero_(&in, (iz)sizeof(in));
                 in.op = O_JMP;
@@ -11454,6 +11520,11 @@ static void av_ossa_(av_opt *o)
             i32 d = in->op == O_PHI ? (i32)in->b : av_odef_(f, in);
             if (d && cand[d] && (global[d] || ndef[d] > 1)) {
                 i32 nvv = av_newval_(f, f->vals[d].type, V_REG);
+                if (f->vals[d].flags & (VF_NAMED | VF_DBG)) {   // still the variable, for the debugger
+                    f->vals[nvv].name = f->vals[d].name;
+                    f->vals[nvv].dt = f->vals[d].dt;
+                    f->vals[nvv].flags |= VF_DBG;
+                }
                 in = &f->ins[b->ins[j]];
                 in->dst = nvv;
                 PUSHDEF(d, nvv);
@@ -12582,7 +12653,9 @@ static void av_oaddr_(av_opt *o)
                     in->imm += vy->imm;
                     continue;
                 }
-                if (in->idx || !SSAREG(x) || !SSAREG(y) || !av_is64_(vy->type)) break;
+                // a symbol or a stack object as the base: its address goes in a register
+                if (in->idx || !(SSAREG(x) || vx->kind == V_SYM || vx->kind == V_SLOT)
+                        || !SSAREG(y) || !av_is64_(vy->type)) break;
                 av_ins *si = DEFOF(y);
                 i32 sc = -1;
                 if (si && si->op == O_BIN && f->vals[si->b].kind == V_INT && SSAREG(si->a)
@@ -14369,7 +14442,22 @@ static void av_foldloads_(av_cg *g)
         av_ins *ld = &f->ins[i], *in = &f->ins[i + 1];
         i32 v = ld->dst;
         if (ld->op != O_LOAD || ld->sub || !v || f->vals[v].kind != V_REG || nuse[v] != 1 || ndef[v] != 1) continue;
-        if (!av_isint_(ld->type) || ld->type == AV_I128 || (av_ti_(m, ld->type)->size != 4 && av_ti_(m, ld->type)->size != 8)) continue;
+        // a load widened right after: one movsx/movzx from memory
+        if (in->op == O_CAST && in->a == v && av_is64_(in->type) && av_isint_(in->type) && in->sub != K_BITS
+                && (ld->type == AV_I32 || ld->type == AV_U8 || ld->type == AV_U16
+                    || ((ld->type == AV_I8 || ld->type == AV_I16) && in->sub == K_SIGNED))
+                && f->vals[in->dst].kind == V_REG) {
+            if (!g->extld) g->extld = NEW(m, f->nins + 1, i32);
+            if (!g->folded) {
+                g->foldld = NEW(m, f->nins + 1, i32);
+                g->folded = NEW(m, f->nins + 1, u8);
+            }
+            g->extld[i + 1] = i + 1;
+            g->folded[i] = 1;
+            continue;
+        }
+        if (!av_isflt_(ld->type) && (!av_isint_(ld->type) || ld->type == AV_I128
+                || (av_ti_(m, ld->type)->size != 4 && av_ti_(m, ld->type)->size != 8))) continue;
         if (in->op == O_CMP && in->sub <= AV_UGE && (in->a == v) != (in->b == v) && av_isint_(f->vals[in->a].type)
                 && av_ti_(m, f->vals[in->a].type)->size == av_ti_(m, ld->type)->size
                 && av_ti_(m, f->vals[in->b].type)->size == av_ti_(m, ld->type)->size) {
@@ -14382,8 +14470,9 @@ static void av_foldloads_(av_cg *g)
             continue;
         }
         if (in->op != O_BIN || in->type != ld->type || f->vals[in->dst].kind != V_REG) continue;
+        if (av_isflt_(in->type) && in->sub > B_DIV) continue;   // float: add, sub, mul, div
         b32 comm = in->sub == B_ADD || in->sub == B_AND || in->sub == B_OR || in->sub == B_XOR || in->sub == B_MUL;
-        if (!comm && in->sub != B_SUB) continue;
+        if (!comm && in->sub != B_SUB && !(in->sub == B_DIV && av_isflt_(in->type))) continue;
         if (in->a == v && in->b == v) continue;
         if (in->a == v) {
             if (!comm) continue;
@@ -14533,6 +14622,7 @@ static void av_genfn_(av_out *out, av_fn *f)
 
     av_secalign_(m, text, 16);
     iz start = text->b.len;
+    if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
     df->name  = m->syms[f->sym].name;
     df->start = start;
@@ -14612,7 +14702,10 @@ static void av_genfn_(av_out *out, av_fn *f)
         g->cur = k;
         boff[k] = a->b->len;
         i32 fix0 = g->nfix;
-        for (i32 i = b->first; i <= b->last; i++) av_genins_(g, i);
+        for (i32 i = b->first; i <= b->last; i++) {
+            if (g->ioff) g->ioff[i] = a->b->len;
+            av_genins_(g, i);
+        }
         if (b->falls && b->next < 0 && k == g->nblk - 1) {
             // falls off the end of a void function: into the epilogue
         } else if (b->falls && k + 1 < g->nblk && g->blk[k].next != k + 1) {
@@ -14622,6 +14715,7 @@ static void av_genfn_(av_out *out, av_fn *f)
                 && g->fix[fix0].at == boff[k] + 1 && !g->fix[fix0].base) fwd[k] = g->fix[fix0].blk;
     }
     boff[g->nblk] = a->b->len;
+    if (g->ioff) g->ioff[f->nins] = a->b->len;
     for (i32 i = 0; i < g->nfix; i++) {   // jumps to a jump go straight to its target
         av_cgfix *fx = &g->fix[i];
         for (i32 n = 0; n < 8 && fwd[fx->blk] >= 0 && fwd[fx->blk] != fx->blk; n++) fx->blk = fwd[fx->blk];
@@ -14663,7 +14757,49 @@ static void av_genfn_(av_out *out, av_fn *f)
             dv.dt    = x->dt;
             dv.fboff = off - 16;
             dv.param = (x->flags & VF_PARAM) != 0;
+            dv.locs = 0;
+            dv.nlocs = 0;
             *PUSH(m, vars, nvars, cvars) = dv;
+        }
+    }
+    // optimized code: variables in registers (or spill slots) where they
+    // are live, a location list for each name (its SSA values together)
+    if (out->debug && g->ioff) {
+        for (i32 v = 0; v < f->nvals; v++) {
+            av_value *x = &f->vals[v];
+            if (!(x->flags & (VF_NAMED | VF_DBG)) || x->kind != V_REG || !x->name.len) continue;
+            if (x->type == AV_F80 || av_isagg_(x->type)) continue;
+            i32 d = v < g->nvals0 ? g->dense[v] : -1;
+            if (d < 0 || (g->reg[v] < 0 && !g->spill[v])) continue;
+            i32 k = 0;
+            for (; k < nvars; k++) if (vars[k].name.data == x->name.data && vars[k].nlocs >= 0 && vars[k].locs) break;
+            if (k == nvars) {
+                av_dvar dv = {0};
+                dv.name = x->name;
+                dv.type = x->type;
+                dv.dt = x->dt;
+                dv.locs = NEW(m, 1, av_dloc);
+                *PUSH(m, vars, nvars, cvars) = dv;
+            }
+            av_dvar *dv = &vars[k];
+            if (x->flags & VF_PARAM) dv->param = 1;
+            i32 reg = g->reg[v] >= XMM0 ? 17 + g->reg[v] - XMM0 : g->reg[v] >= 0 ? av_dwreg_[g->reg[v]] : -1;
+            for (i32 q = g->ro[d]; q < g->ro[d + 1]; q++) {
+                i32 i0 = (g->rs[q] - 1) / 2, i1 = g->re[q] / 2;   // positions 2i+2: instruction i
+                if (i0 < 0) i0 = 0;
+                if (i1 > f->nins) i1 = f->nins;
+                if (i1 <= i0) continue;
+                iz lo = g->ioff[i0] - start, hi = g->ioff[i1] - start;
+                if (hi <= lo) continue;
+                av_dloc *nl = NEW(m, dv->nlocs + 1, av_dloc);
+                if (dv->nlocs) av_cpy_(nl, dv->locs, (iz)dv->nlocs * (iz)sizeof(av_dloc));
+                nl[dv->nlocs].lo = lo;
+                nl[dv->nlocs].hi = hi;
+                nl[dv->nlocs].reg = reg;
+                nl[dv->nlocs].fboff = reg < 0 ? g->spill[v] - 16 : 0;
+                dv->locs = nl;
+                dv->nlocs++;
+            }
         }
     }
     df->vars  = vars;
@@ -14674,7 +14810,6 @@ static void av_genfn_(av_out *out, av_fn *f)
 // Module compilation
 // ----------------------------------------------------------------------
 
-static const u8 av_dwreg_[16] = {0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
 
 static void av_cfaadv_(av_module *m, av_buf *b, iz delta)
 {
@@ -14774,7 +14909,7 @@ enum {
 enum {
     AB_CU = 1, AB_FN, AB_FNVOID, AB_PARAM, AB_VAR, AB_BASE, AB_PTR, AB_STRUCT,
     AB_MEMBER, AB_UNION, AB_ARRAY, AB_RANGE, AB_OPAQUE, AB_PTRT, AB_DSTRUCT, AB_DUNION,
-    AB_DMEMBER, AB_BMEMBER, AB_TYPEDEF, AB_RANGE0, AB_GVAR,
+    AB_DMEMBER, AB_BMEMBER, AB_TYPEDEF, AB_RANGE0, AB_GVAR, AB_PARAML, AB_VARL,
 };
 
 static void av_abbrev_(av_module *m, av_buf *b, i32 code, i32 tag, b32 children, ...)
@@ -14868,7 +15003,7 @@ static void av_dwtype_(av_out *out, av_buf *b, av_type t)
     }
 }
 
-static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline)
+static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sloc)
 {
     av_module *m = out->m;
     av_obj *o = &out->o;
@@ -14892,6 +15027,10 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline)
                DW_AT_type, DW_FORM_ref4, DW_AT_location, DW_FORM_exprloc, 0);
     av_abbrev_(m, ab, AB_VAR, DW_TAG_variable, 0, DW_AT_name, DW_FORM_string,
                DW_AT_type, DW_FORM_ref4, DW_AT_location, DW_FORM_exprloc, 0);
+    av_abbrev_(m, ab, AB_PARAML, DW_TAG_formal_parameter, 0, DW_AT_name, DW_FORM_string,
+               DW_AT_type, DW_FORM_ref4, DW_AT_location, DW_FORM_sec_offset, 0);
+    av_abbrev_(m, ab, AB_VARL, DW_TAG_variable, 0, DW_AT_name, DW_FORM_string,
+               DW_AT_type, DW_FORM_ref4, DW_AT_location, DW_FORM_sec_offset, 0);
     av_abbrev_(m, ab, AB_BASE, DW_TAG_base_type, 0, DW_AT_name, DW_FORM_string,
                DW_AT_encoding, DW_FORM_data1, DW_AT_byte_size, DW_FORM_data1, 0);
     av_abbrev_(m, ab, AB_PTR, DW_TAG_pointer_type, 0, DW_AT_byte_size, DW_FORM_data1, 0);
@@ -15056,10 +15195,28 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline)
         for (i32 k = 0; k < df->nvars; k++) {
             av_dvar *dv = &df->vars[k];
             if (dv->type == AV_VOID && !dv->dt) continue;
-            av_putuleb_(m, b, dv->param ? AB_PARAM : AB_VAR);
+            av_putuleb_(m, b, dv->locs ? (dv->param ? AB_PARAML : AB_VARL) : dv->param ? AB_PARAM : AB_VAR);
             av_putstr_(m, b, dv->name);
             av_put1_(m, b, 0);
             av_putle_(m, b, (u64)(dv->dt ? m->dts[dv->dt].die : m->types[dv->type].dwarf), 4);
+            if (dv->locs) {   // a location list: offsets from the unit's base (.text)
+                av_buf *lb = &o->secs[sloc].b;
+                av_addrel_(m, is, b->len, R_X86_64_32, o->secs[sloc].sym, lb->len);
+                av_putle_(m, b, 0, 4);
+                for (i32 q = 0; q < dv->nlocs; q++) {
+                    av_dloc *l = &dv->locs[q];
+                    av_putle_(m, lb, (u64)(df->start + l->lo), 8);
+                    av_putle_(m, lb, (u64)(df->start + l->hi), 8);
+                    av_buf e = {0};
+                    if (l->reg >= 0 && l->reg < 32) av_put1_(m, &e, 0x50 + l->reg);   // DW_OP_reg<n>
+                    else if (l->reg >= 0) { av_put1_(m, &e, 0x90); av_putuleb_(m, &e, (u64)l->reg); }
+                    else { av_put1_(m, &e, 0x91); av_putsleb_(m, &e, l->fboff); }
+                    av_putle_(m, lb, (u64)e.len, 2);
+                    av_put_(m, lb, e.data, e.len);
+                }
+                av_putz_(m, lb, 16);
+                continue;
+            }
             av_buf loc = {0};
             av_put1_(m, &loc, 0x91);   // DW_OP_fbreg
             av_putsleb_(m, &loc, dv->fboff);
@@ -15328,7 +15485,9 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         av_secsym_(out, si);
         av_secsym_(out, sa);
         av_secsym_(out, sl);
-        av_debuginfo_(out, si, sa, sl);
+        i32 sloc = av_addsec_(m, o, ".debug_loc", SHT_PROGBITS, 0, 1);
+        av_secsym_(out, sloc);
+        av_debuginfo_(out, si, sa, sl, sloc);
     }
     // an external that only unreachable code named (code after a return,
     // under a constant condition) is weak: no import, no link error

@@ -5,8 +5,8 @@ cd "$(dirname "$0")" || exit 1
 command -v gdb > /dev/null || { echo "avcc gdb tests: skipped (no gdb)"; exit 0; }
 T=${TMPDIR:-/tmp}/avcc-gdb.$$
 mkdir -p $T
-# variables are checked unoptimized; optimized code keeps them in registers
-# without locations, so there only breakpoints, backtraces and returns
+# variables are checked unoptimized, and optimized where their registers
+# have location lists (inlined code's have none)
 cp dbg.c $T/ && (cd $T && AVCC_OPT=0 $AVCC -g -o dbg dbg.c && AVCC_OPT=2 $AVCC -g -o dbg2 dbg.c) ||
     { echo "build failed"; exit 1; }
 fail=0
@@ -42,8 +42,9 @@ Old value = 0
 New value = 4
 = 2.5
 P
-check "-O2: line breakpoint, backtrace, next" "break dbg.c:27" "run" "bt" "next" <<'P'
-Breakpoint 1, main .* at .*dbg.c:27
+check "-O2: line breakpoint, backtrace, arguments, next" "break dbg.c:27" "run" "bt" "info args" "next" <<'P'
+Breakpoint 1, main (argc=1, argv=0x.*) at .*dbg.c:27
+argc = 1
 #0 .*main .* at .*dbg.c:27
 28	    return t != 88;
 P
