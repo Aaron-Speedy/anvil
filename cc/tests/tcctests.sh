@@ -2,7 +2,8 @@
 # Run tcc's tests2 (expected outputs included): cc/tests/tcctests.sh AVCC TCCDIR
 # Skips the tests tcc itself skips on x86-64 and the ones about tcc's own
 # diagnostics (60, 96), assembler (85, 98, 99) and binary float
-# constants (70, a tcc extension).
+# constants (70, a tcc extension). Pre-C23 code: -std=gnu17, as its ()
+# declarations need.
 AVCC=$1; D=$2/tests/tests2
 T=${TMPDIR:-/tmp}/avcc-tcc.$$
 mkdir -p $T
@@ -16,7 +17,7 @@ for c in $D/*.c; do
     46_grep) args="[^* ]*[:a:d: ]+\:\*-/: \$ 46_grep.c";;
     esac
     if [ $n = 46_grep ]; then set -- '[^* ]*[:a:d: ]+\:\*-/: $' 46_grep.c; else set -- $args; fi
-    (cd $D && timeout 30 $AVCC -w -o $T/x $c $flags -lm > $T/out 2>&1 && timeout 10 $T/x "$@" >> $T/out 2>&1)
+    (cd $D && timeout 30 $AVCC -std=gnu17 -w -o $T/x $n.c $flags -lm > $T/out 2>&1 && timeout 10 $T/x "$@" >> $T/out 2>&1)
     if diff -b $T/out $D/$n.expect > /dev/null; then pass=$((pass+1))
     else fail=$((fail+1)); echo "FAIL $n"; diff $T/out $D/$n.expect | head -4 | cut -c1-200; fi
 done
