@@ -172,6 +172,25 @@ enum {
 };
 void av_cpu(av_module *, int32_t features);
 
+// Compile a module's functions on several threads (optimization and code
+// generation; the output is the same as on one). run(ctx, n, job, arg)
+// must call job(arg, i, w) for every i in [0, n), each once, on threads
+// numbered w in [0, nworkers), and return when all have run; lock and
+// unlock guard the output arena, which the threads draw blocks from, and
+// the queue of work; wait (called holding the lock) sleeps until a wake,
+// as a condition variable. The hosted layer's av_hostthreads sets this up
+// on pthreads. Null: one thread.
+typedef struct {
+    void  (*run)(void *ctx, int32_t n, void (*job)(void *arg, int32_t i, int32_t w), void *arg);
+    void  (*lock)(void *ctx);
+    void  (*unlock)(void *ctx);
+    void  (*wait)(void *ctx);
+    void  (*wake)(void *ctx);
+    void   *ctx;
+    int32_t nworkers;
+} av_workers;
+void av_threads(av_module *, av_workers const *);
+
 // Position-independent code for shared libraries, as gcc -fPIC: global
 // symbols defined in the module are reached through the GOT (so they can
 // be interposed) and thread-locals by initial exec. For av_object; a
@@ -625,6 +644,8 @@ void    av_jit_ctors(av_jit *, int32_t fini);
 int32_t av_printerrors(av_module *);
 // The av_cpu features this machine has.
 int32_t av_hostcpu(void);
+// av_threads on pthreads: n threads (0: one per processor).
+void av_hostthreads(av_module *, int32_t n);
 #endif
 
 #ifdef __cplusplus
@@ -957,6 +978,7 @@ struct av_module {
     i64         jittlsmax;   // and the size of static TLS below it, 0 if unknown
     struct av_dt *dts;  i32 ndts, cdts;      // debug types
     struct av_dglobal *dglobals; i32 ndglobals, cdglobals;
+    av_workers  wk;          // av_threads (nworkers 0: none)
     u8         *once;        // optimizing: a static function called from one place only
     i32         noptfns;     // functions optimized so far (for bisecting)
     i32         cpu;         // av_cpu features
@@ -2794,6 +2816,17 @@ void av_fence(av_fn *f)
 void av_optlevel(av_module *m, int32_t level)
 {
     if (m) m->opt = level < 0 ? 0 : level > 2 ? 2 : level;
+}
+
+void av_threads(av_module *m, av_workers const *w)
+{
+    GUARD(m, );
+    av_workers none = {0, 0, 0, 0, 0, 0, 0};
+    if (w && (!w->run || !w->lock || !w->unlock || !w->wait || !w->wake || w->nworkers < 1)) {
+        av_merr_(m, "av_threads: run, lock, unlock, wait, wake and a worker count are needed");
+        return;
+    }
+    m->wk = w ? *w : none;
 }
 
 void av_cpu(av_module *m, int32_t features)
@@ -4658,6 +4691,17 @@ static i32 av_def_(av_cg *g, av_ins *in)
     return 0;
 }
 
+static i32 av_ctz64_(u64 x)   // x nonzero
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    i32 n = 0;
+    while (!(x & 1)) { x >>= 1; n++; }
+    return n;
+#endif
+}
+
 static b32 av_bitget_(u64 *s, i32 i) { return (s[i >> 6] >> (i & 63)) & 1; }
 static void av_bitset_(u64 *s, i32 i) { s[i >> 6] |= (u64)1 << (i & 63); }
 
@@ -4816,18 +4860,45 @@ static void av_liveness_(av_cg *g)
             }
         }
     }
-    for (b32 changed = 1; changed;) {
-        changed = 0;
-        for (i32 k = g->nblk - 1; k >= 0; k--) {
+    // live sets by walking back from each use to the definitions, block by
+    // block (work in proportion to the live ranges, not blocks times values)
+    i32 nb = g->nblk, *po = NEW(m, nb + 1, i32), *pl, *stk = NEW(m, nb + 1, i32);
+    for (i32 k = 0; k < nb; k++) {
+        av_blk *b = &g->blk[k];
+        if (!b->reach) continue;
+        for (i32 j = 0; j < b->nsucc; j++) po[b->succ[j] + 1]++;
+    }
+    for (i32 k = 0; k < nb; k++) po[k + 1] += po[k];
+    pl = NEW(m, po[nb] + 1, i32);
+    {
+        i32 *fill = NEW(m, nb + 1, i32);
+        for (i32 k = 0; k < nb; k++) {
             av_blk *b = &g->blk[k];
             if (!b->reach) continue;
-            for (i32 w = 0; w < W; w++) {
-                u64 o = 0;
-                for (i32 j = 0; j < b->nsucc; j++) o |= g->blk[b->succ[j]].in[w];
-                u64 in = b->use[w] | (o & ~b->def[w]);
-                if (o != b->out[w] || in != b->in[w]) changed = 1;
-                b->out[w] = o;
-                b->in[w]  = in;
+            for (i32 j = 0; j < b->nsucc; j++) pl[po[b->succ[j]] + fill[b->succ[j]]++] = k;
+        }
+    }
+    for (i32 k = 0; k < nb; k++) {
+        av_blk *b = &g->blk[k];
+        if (!b->reach) continue;
+        for (i32 w = 0; w < W; w++) {
+            for (u64 x = b->use[w]; x; x &= x - 1) {
+                i32 d = 64*w + av_ctz64_(x);
+                if (av_bitget_(b->in, d)) continue;
+                av_bitset_(b->in, d);
+                i32 sp = 0;
+                stk[sp++] = k;
+                while (sp) {
+                    i32 t = stk[--sp];
+                    for (i32 q = po[t]; q < po[t + 1]; q++) {
+                        av_blk *p = &g->blk[pl[q]];
+                        if (av_bitget_(p->out, d)) continue;
+                        av_bitset_(p->out, d);
+                        if (av_bitget_(p->def, d) || av_bitget_(p->in, d)) continue;
+                        av_bitset_(p->in, d);
+                        stk[sp++] = pl[q];
+                    }
+                }
             }
         }
     }
@@ -10067,6 +10138,7 @@ static void av_osccp_(av_opt *o)
         i32 k = insblk[ii];
         av_ob *b = &o->b[k];
         if (in->op == O_PHI) {
+            if (lat[in->dst] == LAT_BOT) continue;   // the bottom stays: nothing to learn
             u8 l = LAT_TOP;
             i64 c = 0;
             for (i32 j = 0; j < b->np; j++) {
@@ -10112,7 +10184,7 @@ static void av_osccp_(av_opt *o)
             continue;
         }
         i32 d = av_odef_(f, in);
-        if (!d) continue;
+        if (!d || lat[d] == LAT_BOT) continue;
         if (in->op == O_COPY && !in->a) { LOWER(d, LAT_BOT, 0); continue; }   // av_undef left
         b32 anytop = 0, anybot = 0;
         av_uslots_(f, in, &u);
@@ -10226,22 +10298,24 @@ static void av_orecfg_(av_opt *o)
         av_cpy_(oldp[k], o->b[k].pred, (iz)o->b[k].np * 4);
     }
     av_oedges_(o);
+    // each new edge's old index (the first edge from the same block), once
+    // per block: phis then pick their arguments by it
+    i32 *first = NEW(m, o->nb, i32), *stamp = NEW(m, o->nb, i32), *map = 0, cmap = 0;
     for (i32 k = 0; k < o->nb; k++) {
         av_ob *b = &o->b[k];
+        if (!b->n || f->ins[b->ins[0]].op != O_PHI) continue;
+        for (i32 r = oldn[k] - 1; r >= 0; r--) { first[oldp[k][r]] = r; stamp[oldp[k][r]] = k + 1; }
+        if (b->np > cmap) { cmap = b->np; map = NEW(m, cmap, i32); }
+        for (i32 q = 0; q < b->np; q++) map[q] = stamp[b->pred[q]] == k + 1 ? first[b->pred[q]] : -1;
         for (i32 j = 0; j < b->n; j++) {
             av_ins *in = &f->ins[b->ins[j]];
             if (in->op != O_PHI) break;
-            i64 *old = f->pool + in->imm + 1;
             GROW(m, f->pool, f->npool, f->cpool, f->npool + 1 + b->np);
             in = &f->ins[b->ins[j]];
-            old = f->pool + in->imm + 1;
+            i64 *old = f->pool + in->imm + 1;
             i32 at = f->npool;
             f->pool[f->npool++] = b->np;
-            for (i32 q = 0; q < b->np; q++) {
-                i64 v = 0;
-                for (i32 r = 0; r < oldn[k]; r++) if (oldp[k][r] == b->pred[q]) { v = old[r]; break; }
-                f->pool[f->npool++] = v;
-            }
+            for (i32 q = 0; q < b->np; q++) f->pool[f->npool++] = map[q] >= 0 ? old[map[q]] : 0;
             in->imm = at;
         }
     }
@@ -12429,6 +12503,138 @@ static void av_optimize_(av_module *m, av_fn *f)
     if (av_optstop_ > 6) av_ofold_(m, f);
 }
 
+// Threads (av_threads): each worker has a copy of the module that
+// allocates from its own arena, which takes blocks from the output arena
+// under the lock; a function is worked on by one worker at a time, its m
+// pointing at that copy meanwhile. Errors are gathered back in order.
+typedef struct {
+    av_module  m;         // the worker's view of the module
+    av_arena   a;
+} av_worker;
+
+typedef struct {
+    av_module *m;         // the module itself
+    av_worker *w;
+    av_fn    **fns;       // the jobs' functions
+    i32       *num;       // optimization: each function's number (bisecting)
+    void      *frag;      // code generation: each function's output
+    av_out    *out;
+    av_out    *wout;      // a copy of out per worker
+} av_par;
+
+static void *av_wgrow_(void *ctx, iz *size)
+{
+    av_par *P = (av_par *)ctx;
+    av_module *m = P->m;
+    iz want = *size < (1 << 18) ? (1 << 18) : *size;
+    m->wk.lock(m->wk.ctx);
+    void *p = av_alloc(m->arena, want, 16);
+    m->wk.unlock(m->wk.ctx);
+    if (p) *size = want;
+    return p;
+}
+
+static void av_parinit_(av_par *P, av_module *m)
+{
+    av_zero_(P, (iz)sizeof(*P));
+    P->m = m;
+    P->w = NEW(m, m->wk.nworkers, av_worker);
+    for (i32 k = 0; k < m->wk.nworkers; k++) {
+        av_worker *w = &P->w[k];
+        w->m = *m;
+        w->m.arena = &w->a;
+        w->m.errors = w->m.lasterr = 0;
+        w->m.nerrors = 0;
+        w->m.oom = 0;
+        w->a.grow = av_wgrow_;
+        w->a.ctx = P;
+    }
+}
+
+// the workers' errors, appended to the module's
+static void av_pardone_(av_par *P)
+{
+    av_module *m = P->m;
+    for (i32 k = 0; k < m->wk.nworkers; k++) {
+        av_worker *w = &P->w[k];
+        for (av_error *e = w->m.errors, *nx; e; e = nx) {
+            nx = e == w->m.lasterr ? 0 : e->next;
+            if (e == &w->m.oomerr) {   // the copy's own: the module's then
+                if (!m->oom) {
+                    m->oom = 1;
+                    m->oomerr = w->m.oomerr;
+                    e = &m->oomerr;
+                } else continue;
+            }
+            e->next = 0;
+            if (m->lasterr) m->lasterr->next = e;
+            else m->errors = e;
+            m->lasterr = e;
+            m->nerrors++;
+        }
+    }
+}
+
+static void av_optdo_(av_module *m, av_fn *f, i32 n)
+{
+    if (n < av_optfirst_ || n > av_optlast_) return;   // bisecting
+    if (!(av_optbits_ & 4)) av_inline_(m, f);
+    av_optimize_(m, f);
+}
+
+static void av_optjob_(void *arg, i32 i, i32 w)
+{
+    av_par *P = (av_par *)arg;
+    av_module *wm = &P->w[w].m;
+    av_fn *f = P->fns[i];
+    if (wm->oom) return;
+    if (setjmp(wm->jb)) {
+        f->m = P->m;
+        return;
+    }
+    f->m = wm;
+    av_optdo_(wm, f, P->num[i]);
+    f->m = P->m;
+}
+
+// A worker of the optimizer's schedule: takes ready functions (all of
+// whose prerequisites are done) until none are left.
+typedef struct {
+    i32 *ndep, *so, *sl;   // prerequisites left; successors so[k]..so[k+1] in sl
+    i32 *ready, nready;
+    i32  n, left;
+    av_par *par;
+} av_sched;
+
+static void av_schedjob_(void *arg, i32 i, i32 w)
+{
+    av_par *P = (av_par *)arg;
+    av_sched *S = (av_sched *)P->frag;
+    av_module *m = P->m;
+    (void)i;
+    m->wk.lock(m->wk.ctx);
+    for (;;) {
+        if (!S->left) break;
+        if (!S->nready) { m->wk.wait(m->wk.ctx); continue; }
+        i32 k = S->ready[--S->nready];
+        m->wk.unlock(m->wk.ctx);
+        if (P->num[k]) av_optjob_(P, k, w);
+        m->wk.lock(m->wk.ctx);
+        S->left--;
+        b32 woke = 0;
+        for (i32 q = S->so[k]; q < S->so[k + 1]; q++) {
+            if (--S->ndep[S->sl[q]]) continue;
+            // insert keeping the earliest on top
+            i32 x = S->sl[q], at = S->nready++;
+            while (at > 0 && S->ready[at - 1] < x) { S->ready[at] = S->ready[at - 1]; at--; }
+            S->ready[at] = x;
+            woke = 1;
+        }
+        if (woke || !S->left) m->wk.wake(m->wk.ctx);
+    }
+    m->wk.unlock(m->wk.ctx);
+}
+
 static void av_optfn_(av_module *m, av_fn *f)
 {
     if (f->optimized || f->hasasmgoto) return;
@@ -12473,6 +12679,8 @@ static void av_optall_(av_module *m)
     }
     struct { av_fn *f; i32 at; } *st = 0;
     i32 nst = 0, cst = 0;
+    av_fn **order = 0;
+    i32 norder = 0, corder = 0;
     for (av_fn *root = m->fns; root; root = root->next) {
         if (seen[root->sym]) continue;
         seen[root->sym] = 1;
@@ -12494,11 +12702,71 @@ static void av_optall_(av_module *m)
                 st[nst - 1].at = 0;
                 continue;
             }
-            av_optfn_(m, f);
+            *PUSH(m, order, norder, corder) = f;
             nst--;
         }
     }
+    if (m->wk.nworkers < 2 || norder < 2) {
+        for (i32 k = 0; k < norder; k++) av_optfn_(m, order[k]);
+        m->once = 0;
+        return;
+    }
+    // in parallel: a function waits for the functions before it in the
+    // order that it calls or that call it (what one thread would have done
+    // first, inlined or not); workers take ready ones, earliest first
+    i32 *at = NEW(m, m->nsyms, i32);
+    for (i32 sy = 0; sy < m->nsyms; sy++) at[sy] = -1;
+    for (i32 k = 0; k < norder; k++) at[order[k]->sym] = k;
+    i32 *ndep = NEW(m, norder, i32), *so = NEW(m, norder + 1, i32), *sl = 0, nsl = 0, csl = 0;
+    struct { i32 lo, hi; } *ed = 0;
+    i32 ned = 0, ced = 0;
+    for (i32 k = 0; k < norder; k++) {
+        av_fn *f = order[k];
+        for (i32 i = 0; i < f->nins; i++) {
+            av_ins *in = &f->ins[i];
+            if (in->op != O_CALL || f->vals[in->a].kind != V_SYM) continue;
+            av_symbol *s2 = &m->syms[f->vals[in->a].ref];
+            if (s2->kind != SK_FUNC || !s2->fn) continue;
+            i32 j = at[s2->fn->sym];
+            if (j < 0 || j == k) continue;
+            PUSH(m, ed, ned, ced);
+            ed[ned - 1].lo = j < k ? j : k;
+            ed[ned - 1].hi = j < k ? k : j;
+        }
+    }
+    for (i32 e = 0; e < ned; e++) { so[ed[e].lo + 1]++; ndep[ed[e].hi]++; }
+    for (i32 k = 0; k < norder; k++) so[k + 1] += so[k];
+    sl = NEW(m, ned + 1, i32);
+    {
+        i32 *fill = NEW(m, norder + 1, i32);
+        for (i32 e = 0; e < ned; e++) sl[so[ed[e].lo] + fill[ed[e].lo]++] = ed[e].hi;
+    }
+    (void)nsl; (void)csl;
+    av_par P;
+    av_parinit_(&P, m);
+    P.fns = order;
+    P.num = NEW(m, norder, i32);
+    for (i32 k = 0; k < norder; k++) {   // numbered and marked as the one thread would
+        av_fn *f = order[k];
+        if (f->optimized || f->hasasmgoto) { P.num[k] = 0; continue; }
+        f->optimized = 1;
+        P.num[k] = ++m->noptfns;
+    }
+    av_sched S;
+    S.ndep = ndep;
+    S.so = so;
+    S.sl = sl;
+    S.n = norder;
+    S.left = norder;
+    S.ready = NEW(m, norder, i32);
+    S.nready = 0;
+    for (i32 k = norder - 1; k >= 0; k--) if (!ndep[k]) S.ready[S.nready++] = k;   // earliest last: popped first
+    S.par = &P;
+    P.frag = &S;
+    m->wk.run(m->wk.ctx, m->wk.nworkers, av_schedjob_, &P);
+    av_pardone_(&P);
     m->once = 0;
+    if (m->oom) longjmp(m->jb, 1);
 }
 
 // Loads used once, by the next instruction, an integer operation that
@@ -16193,6 +16461,106 @@ static i32 av_namedsec_(av_out *out, av_str name, i32 flags, b32 nonzero)
     return sec;
 }
 
+// Code generation on threads: each function into a fragment of its own
+// (code, relocations, line rows, its record), appended in order after.
+typedef struct {
+    av_buf   b;
+    av_orel *rels;  i32 nrels;
+    av_row  *rows;  i32 nrows;
+    av_dfn   df;
+    b32      has;
+} av_frag;
+
+static void av_cgjob_(void *arg, i32 i, i32 w)
+{
+    av_par *P = (av_par *)arg;
+    av_module *wm = &P->w[w].m;
+    av_out *o = &P->wout[w];
+    av_fn *f = P->fns[i];
+    av_frag *fr = &((av_frag *)P->frag)[i];
+    if (wm->oom) return;
+    if (setjmp(wm->jb)) {
+        f->m = P->m;
+        return;
+    }
+    f->m = wm;
+    av_osec *text = &o->o.secs[o->stext];
+    av_zero_(&text->b, (iz)sizeof(text->b));
+    text->rels = 0;
+    text->nrels = text->crels = 0;
+    o->rows = 0;
+    o->nrows = o->crows = 0;
+    o->fns = 0;
+    o->nfns = o->cfns = 0;
+    av_genfn_(o, f);
+    fr->b = text->b;
+    fr->rels = text->rels;
+    fr->nrels = text->nrels;
+    fr->rows = o->rows;
+    fr->nrows = o->nrows;
+    if (o->nfns) { fr->df = o->fns[0]; fr->has = 1; }
+    f->m = P->m;
+}
+
+static void av_cgall_(av_out *out, av_module *m)
+{
+    i32 n = 0;
+    for (av_fn *f = m->fns; f; f = f->next) n++;
+    // one thread: as it was; also where code generation adds symbols
+    // (the JIT's thread-local stubs, Windows' _tls_index)
+    b32 tls = 0;
+    for (i32 i = 0; i < m->nsyms && !tls; i++) tls = (m->syms[i].flags & AV_TLS) != 0;
+    if (m->wk.nworkers < 2 || n < 2 || m->target == AV_AARCH64 || (tls && (out->jit || av_win_(m)))) {
+        for (av_fn *f = m->fns; f; f = f->next) {
+            if (m->target == AV_AARCH64) av_agenfn_(out, f);
+            else av_genfn_(out, f);
+        }
+        return;
+    }
+    av_par P;
+    av_parinit_(&P, m);
+    P.out = out;
+    P.fns = NEW(m, n, av_fn *);
+    P.frag = NEW(m, n, av_frag);
+    P.wout = NEW(m, m->wk.nworkers, av_out);
+    n = 0;
+    for (av_fn *f = m->fns; f; f = f->next) P.fns[n++] = f;
+    for (i32 k = 0; k < m->wk.nworkers; k++) {   // each with its own .text
+        av_out *o = &P.wout[k];
+        *o = *out;
+        o->m = &P.w[k].m;
+        o->o.secs = NEW(m, out->o.nsecs, av_osec);
+        av_cpy_(o->o.secs, out->o.secs, (iz)out->o.nsecs * (iz)sizeof(av_osec));
+    }
+    m->wk.run(m->wk.ctx, n, av_cgjob_, &P);
+    av_pardone_(&P);
+    if (m->oom) longjmp(m->jb, 1);
+    if (m->errors) return;
+    av_osec *text = &out->o.secs[out->stext];
+    for (i32 k = 0; k < n; k++) {   // in order: as one thread would have made it
+        av_frag *fr = &((av_frag *)P.frag)[k];
+        if (!fr->has) continue;
+        av_secalign_(m, text, 16);
+        iz base = text->b.len;
+        av_put_(m, &text->b, fr->b.data, fr->b.len);
+        for (i32 r = 0; r < fr->nrels; r++) {
+            av_orel *x = &fr->rels[r];
+            av_addrel_(m, text, x->off + base, x->type, x->sym, x->add);
+        }
+        for (i32 r = 0; r < fr->nrows; r++) {
+            av_row *x = PUSH(m, out->rows, out->nrows, out->crows);
+            *x = fr->rows[r];
+            x->off += base;
+        }
+        av_dfn *df = PUSH(m, out->fns, out->nfns, out->cfns);
+        *df = fr->df;
+        df->start += base;
+        df->end += base;
+        out->o.syms[df->sym].value = df->start;
+        out->o.syms[df->sym].size  = df->end - df->start;
+    }
+}
+
 static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 {
     out->m = m;
@@ -16272,10 +16640,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         av_put_(m, &os->b, d->bytes.data, d->bytes.len);
     }
 
-    for (av_fn *f = m->fns; f; f = f->next) {
-        if (m->target == AV_AARCH64) av_agenfn_(out, f);
-        else av_genfn_(out, f);
-    }
+    av_cgall_(out, m);
     if (m->errors) return 0;
     av_tlsstubs_(out);
     // aliases take their target's place
@@ -22225,6 +22590,71 @@ void av_jit_free(av_jit *j)
     if (j) j->gdb = 0;
     if (j && j->mem) munmap(j->mem, j->size);
     if (j) j->mem = 0;
+}
+
+// av_hostthreads: a run makes its threads and joins them (a few per
+// module output); jobs are taken from a shared counter.
+long sysconf(int);
+typedef struct {
+    pthread_mutex_t lock, take;
+    pthread_cond_t  cond;
+    i32 n;
+} av_hpool;
+
+typedef struct {
+    av_hpool *p;
+    void (*job)(void *, i32, i32);
+    void *arg;
+    i32   n, *next, w;
+} av_hrun;
+
+static void av_hlock_(void *ctx)   { pthread_mutex_lock(&((av_hpool *)ctx)->lock); }
+static void av_hunlock_(void *ctx) { pthread_mutex_unlock(&((av_hpool *)ctx)->lock); }
+static void av_hwait_(void *ctx)   { av_hpool *p = (av_hpool *)ctx; pthread_cond_wait(&p->cond, &p->lock); }
+static void av_hwake_(void *ctx)   { pthread_cond_broadcast(&((av_hpool *)ctx)->cond); }
+
+static void *av_hwork_(void *arg)
+{
+    av_hrun *r = (av_hrun *)arg;
+    for (;;) {
+        pthread_mutex_lock(&r->p->take);
+        i32 i = (*r->next)++;
+        pthread_mutex_unlock(&r->p->take);
+        if (i >= r->n) break;
+        r->job(r->arg, i, r->w);
+    }
+    return 0;
+}
+
+static void av_hrunall_(void *ctx, i32 n, void (*job)(void *, i32, i32), void *arg)
+{
+    av_hpool *p = (av_hpool *)ctx;
+    i32 nt = p->n < n ? p->n : n, next = 0;
+    av_hrun r[64];
+    pthread_t t[64];
+    b32 made[64] = {0};
+    for (i32 k = 0; k < nt; k++) {
+        r[k].p = p; r[k].job = job; r[k].arg = arg; r[k].n = n; r[k].next = &next; r[k].w = k;
+        if (k) made[k] = !pthread_create(&t[k], 0, av_hwork_, &r[k]);
+    }
+    av_hwork_(&r[0]);   // this thread too (and any work a thread failed to take)
+    for (i32 k = 1; k < nt; k++) if (made[k]) pthread_join(t[k], 0);
+}
+
+void av_hostthreads(av_module *m, int32_t n)
+{
+    if (!m) return;
+    if (n <= 0) n = (i32)sysconf(84);   // _SC_NPROCESSORS_ONLN (Linux)
+    if (n > 64) n = 64;
+    if (n < 2) { av_threads(m, 0); return; }
+    av_hpool *p = (av_hpool *)av_alloc(m->arena, (iz)sizeof(av_hpool), (iz)av_alignof_(av_hpool));
+    if (!p) return;
+    pthread_mutex_init(&p->lock, 0);
+    pthread_mutex_init(&p->take, 0);
+    pthread_cond_init(&p->cond, 0);
+    p->n = n;
+    av_workers w = {av_hrunall_, av_hlock_, av_hunlock_, av_hwait_, av_hwake_, p, n};
+    av_threads(m, &w);
 }
 
 int32_t av_hostcpu(void)

@@ -34,6 +34,7 @@
 // x86 SIMD intrinsics (__builtin_ia32_*), MSVC inline assembly, catching
 // hardware exceptions with __except. Bit-field types promote as cparse
 // types them, which for fields wider than int differs from gcc.
+#define _POSIX_C_SOURCE 200809L   // clock_gettime (AVCC_TIME)
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
 #include "../../cparse/cparse.h"
@@ -51,6 +52,13 @@
 static cp_unit *U;
 static av_module *M;
 static int optlevel;
+static int timing;      // AVCC_TIME: phase times to stderr
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
 static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
 static int a64;         // -target aarch64: AArch64 code, freestanding static links
 static int win;         // -target x86_64-windows-gnu: Windows (mingw-w64's headers and libraries)
@@ -5327,6 +5335,7 @@ static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Str
 
 int main(int argc, char **argv)
 {
+    timing = getenv("AVCC_TIME") != 0;
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
     char *out = 0;
     int compileonly = 0, asmout = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
@@ -5535,7 +5544,9 @@ int main(int argc, char **argv)
         cp_str path = {srcs.v[i], (ptrdiff_t)strlen(srcs.v[i])};
         cp_str src = !cfg ? (cp_str){0, 0} : strcmp(srcs.v[i], "-") ? cp_readfile(0, path, &CA) : readstdin();
         if (!strcmp(srcs.v[i], "-")) path = (cp_str){"<stdin>", 7};
+        double t0 = now();
         U = src.data ? cp_parse(&CA, src, path, cfg) : 0;
+        if (timing) fprintf(stderr, "avcc: parse %.0f ms\n", now() - t0);
         if (!U) {
             fprintf(stderr, "avcc: cannot read %s\n", srcs.v[i]);
             return 1;
@@ -5577,12 +5588,16 @@ int main(int argc, char **argv)
         if (win) av_target(M, AV_X86_64_WIN);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
         if (!a64) av_cpu(M, cpufeat);
+        av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
         mapclear(&dtmap);
+        t0 = now();
         if (!compileunit() || av_printerrors(M)) return 1;
+        if (timing) fprintf(stderr, "avcc: build IR %.0f ms\n", now() - t0);
+        t0 = now();
         if (dumpir) {   // the IR as the code generator gets it
             av_object(&aa, M);
             av_str d = av_dump(&aa, M);
@@ -5619,6 +5634,7 @@ int main(int argc, char **argv)
         }
         if (compileonly) {
             av_str o = av_object(&aa, M);
+            if (timing) fprintf(stderr, "avcc: compile %.0f ms\n", now() - t0);
             if (!o.data) return av_printerrors(M) ? 1 : 1;
             char *name = out && srcs.n == 1 ? out : objname(srcs.v[i]);
             if (!av_writefile(name, o, 0)) {

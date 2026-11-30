@@ -97,6 +97,7 @@ static void *worker(void *arg)
         int level = round;
         av_arena a = av_newarena(1 << 16);
         av_module *m = av_new(&a);
+        if (round == 2) av_hostthreads(m, 3);   // threads inside one module too
         build(m);
         av_jit *j = jit(&a, m, level);
         if (!j) { fails++; av_freechain(&a); continue; }
@@ -187,6 +188,7 @@ static void overflow(void)
     for (int level = 0; level < 3; level++) {
         av_arena a = av_newarena(1 << 16);
         av_module *m = av_new(&a);
+        av_hostthreads(m, 4);   // many functions: optimized and generated on threads
         char name[64];
         for (int op = 0; op < 6; op++) {
             for (int ti = 0; ti < 7; ti++) {
