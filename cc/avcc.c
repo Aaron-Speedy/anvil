@@ -706,13 +706,23 @@ static av_label gotolbl;   // and the one block that dispatches on it
 static av_val vlasp[256];          // stack saves of blocks holding VLAs
 static int nvlasp, brkh, conth;   // and the depth a break/continue returns to
 // cleanup attributes: calls owed when their block is left
-typedef struct { av_val fn, addr; int depth; cp_node *fin; } Cleanup;   // fin: a __finally block
+// blk: the statement whose end runs it (a block, a for with declarations, a __try)
+typedef struct { av_val fn, addr; cp_node *blk, *fin; } Cleanup;   // fin: a __finally block
 static Cleanup cln[512];
-static int ncln, bdepth, brkc, contc;
+static cp_node *curblk;   // the innermost block or for statement being compiled
+static int ncln, brkc, contc;
 static av_label leavelbl;   // __leave: the end of the __try block
 static int leavec;
 
 static void stmt(cp_node *s);
+
+static int encloses(cp_node *b, cp_node *n)
+{
+    for (; n; n = n->parent) {
+        if (n == b) return 1;
+    }
+    return 0;
+}
 
 static void runcleanups(int downto)
 {
@@ -814,6 +824,11 @@ static cp_attr *symattr(cp_sym *s, char const *name)
     for (cp_symref *r = s ? s->decls : 0; r; r = r->next) {
         cp_node *n = r->node;
         cp_attr *a = n ? cp_findattr(U, n->attrs, name) : 0;
+        if (a) return a;
+        // after a '*' of the declarator, as in char *__attribute__((cleanup(f))) s
+        for (cp_type *t = n ? n->type : 0; t && (t->kind == CP_T_POINTER || t->kind == CP_T_BLOCKPTR) && !a; t = t->base) {
+            a = cp_findattr(U, t->attrs, name);
+        }
         if (a) return a;
         cp_node *d = n ? cp_ancestor(n, CP_D_DECL) : 0;
         if (!d && n) d = cp_ancestor(n, CP_D_FUNC);
@@ -3391,7 +3406,7 @@ static void localdecl(cp_node *d)
         if (cf && ncln < 512) {   // called with the variable's address when its block ends
             cln[ncln].fn = av_sym(F, avs(linkname(cf)));
             cln[ncln].addr = l->v;
-            cln[ncln++].depth = bdepth;
+            cln[ncln++].blk = curblk;
         }
     }
 }
@@ -3672,11 +3687,12 @@ static void stmt(cp_node *s)
         int vla = hasvla(s) && nvlasp < 256;
         if (vla) vlasp[nvlasp++] = av_stacksave(F);
         int mark = ncln;
-        bdepth++;
+        cp_node *outer = curblk;
+        curblk = s;
         for (cp_node *x = s->list; x; x = x->next) stmt(x);
         runcleanups(mark);
         ncln = mark;
-        bdepth--;
+        curblk = outer;
         if (vla) av_stackrestore(F, vlasp[--nvlasp]);
         return;
     }
@@ -3725,6 +3741,9 @@ static void stmt(cp_node *s)
     case CP_S_FOR: {
         av_label top = av_newlabel(F), body = av_newlabel(F), next = av_newlabel(F),
                  done = av_newlabel(F);
+        int mark = ncln;   // the declaration's cleanups run when the loop ends
+        cp_node *outer = curblk;
+        curblk = s;
         if (s->d) stmt(s->d);
         av_place(F, top);
         if (s->a) {
@@ -3740,6 +3759,9 @@ static void stmt(cp_node *s)
         }
         av_jmp(F, top);
         av_place(F, done);
+        runcleanups(mark);
+        ncln = mark;
+        curblk = outer;
         return;
     }
     case CP_S_SWITCH: switchstmt(s); return;
@@ -3757,10 +3779,8 @@ static void stmt(cp_node *s)
         return;
     case CP_S_GOTO:
         if (s->ref) {
-            int ld = 0;   // the label's block depth: cleanups deeper than it run
-            for (cp_node *k = cp_ancestor(s->ref, CP_S_COMPOUND); k; k = cp_ancestor(k, CP_S_COMPOUND)) ld++;
-            int i = ncln;
-            while (i > 0 && cln[i - 1].depth > ld) i--;
+            int i = 0;   // the cleanups of statements not around the label run
+            while (i < ncln && encloses(cln[i].blk, s->ref)) i++;
             runcleanups(i);
             av_jmp(F, lbl(s->ref));
         } else error(s, "goto to an unknown label");
@@ -3803,7 +3823,7 @@ static void stmt(cp_node *s)
         if (fin) {
             memset(&cln[ncln], 0, sizeof(cln[ncln]));
             cln[ncln].fin = h->b;
-            cln[ncln++].depth = bdepth;
+            cln[ncln++].blk = s;
         }
         stmt(s->a);
         av_jmp(F, end);
@@ -4005,7 +4025,8 @@ static void blockfn(Block *b)
     mapclear(&vlasz);
     returns_twice = 0;
     nvlasp = brkh = conth = 0;
-    ncln = bdepth = brkc = contc = 0;
+    ncln = brkc = contc = 0;
+    curblk = 0;
     curenv = 0;
     chainv = AV_NONE;
     gotovar = AV_NONE;
@@ -4225,7 +4246,8 @@ static void funcdef(cp_node *d)
     mapclear(&asmmem);
     returns_twice = 0;
     nvlasp = brkh = conth = 0;
-    ncln = bdepth = brkc = contc = 0;
+    ncln = brkc = contc = 0;
+    curblk = 0;
     cp_walk(d->a, prescan, 0);
     loc(d);
     // parameters

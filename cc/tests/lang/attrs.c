@@ -35,6 +35,29 @@ static int scoped(int n)
     }
     return 0;
 }
+// goto out of a block into a sibling one runs the cleanup it leaves; a
+// for declaration's cleanup runs when the loop ends; the attribute may
+// follow the declarator's '*'
+static void jumps(void)
+{
+    char *__attribute__((cleanup(release))) outer = "outer";
+    int chk = 0;
+    if (chk) {
+    inside:
+        {
+            char *__attribute__((cleanup(release))) two = "two";
+            printf("inside %d\n", chk);
+        }
+    }
+    if (!chk) {
+        char *__attribute__((cleanup(release))) one = "one";
+        if (!chk++) goto inside;
+    }
+    for (__attribute__((cleanup(unwind))) int i = 0; i < 3; i++) {
+        __attribute__((cleanup(unwind))) int j = 10 + i;
+    }
+    printf("loop done\n");
+}
 static int big __attribute__((aligned(64)));
 int main(void)
 {
@@ -46,6 +69,7 @@ int main(void)
     printf("weak %d %d\n", maybe ? maybe() : -1, defaulted());
     printf("scoped %d\n", scoped(3));
     printf("scoped %d\n", scoped(9));
+    jumps();
     printf("aligned %d\n", (int)((unsigned long)&big % 64));
     return 0;
 }
