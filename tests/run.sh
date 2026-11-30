@@ -66,8 +66,15 @@ fi
 if [ -f ../cparse/cparse.h ]; then
     cc -std=c99 -O2 -w -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
     cc/tests/gdb.sh $T/avcc > $T/cgdb 2>&1; note "avcc: gdb" "$(last $T/cgdb | sed 's/avcc gdb tests: //')"
-    if [ -n "$CTS" ]; then cc/tests/ctestsuite.sh $T/avcc $CTS > $T/cts 2>&1; note "avcc: c-testsuite" "ok: $(last $T/cts)"; fi
-    if [ -n "$TCC" ]; then cc/tests/tcctests.sh $T/avcc $TCC > $T/tcc 2>&1; note "avcc: tcc tests2" "ok: $(last $T/tcc)"; fi
+    cc/tests/lang.sh $T/avcc > $T/lang 2>&1; r=$(last $T/lang); case "$r" in *" 0 failed") note "avcc: language tests" "ok: ${r#language tests: }";; *) note "avcc: language tests" "$r"; grep -v '^language' $T/lang | head;; esac
+    if [ -n "$CTS" ]; then
+        cc/tests/ctestsuite.sh $T/avcc $CTS > $T/cts 2>&1; r=$(last $T/cts)
+        case "$r" in *" 0 failed"*) note "avcc: c-testsuite" "ok: $r";; *) note "avcc: c-testsuite" "$r";; esac
+    fi
+    if [ -n "$TCC" ]; then   # tcc's own matters fail (see cc/CORPUS.md): at least TCCPASS pass
+        cc/tests/tcctests.sh $T/avcc $TCC > $T/tcc 2>&1; r=$(last $T/tcc); n=${r#*: }; n=${n%% *}
+        [ "${n:-0}" -ge ${TCCPASS:-107} ] && note "avcc: tcc tests2" "ok: $r" || note "avcc: tcc tests2" "$r"
+    fi
     if [ -n "$CSMITH" ]; then
         n=30; [ $full = 1 ] && n=300
         cc/tests/csmith.sh $T/avcc $CSMITH 1 $n > $T/csm 2>&1; r=$(last $T/csm)

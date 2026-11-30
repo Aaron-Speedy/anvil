@@ -2044,6 +2044,55 @@ static av_val smallmem(cp_node *c, cp_node *a0, cp_node *a1, cp_node *a2)
     return d;
 }
 
+// C's math functions that are anvil operations (float and double; long
+// double stays a call): sqrt with a call for negative operands (errno),
+// fabs, floor, ceil, trunc, round, rint, fmin, fmax, copysign, fma.
+static av_val mathop(cp_node *e)
+{
+    cp_node *c = e->a;
+    cp_sym *s = c->ref ? c->ref->sym : 0;
+    cp_str n = c->text;
+    if (n.len > 10 && !memcmp(n.data, "__builtin_", 10)) { n.data += 10; n.len -= 10; }
+    else if (nobuiltin || !s || s->kind != CP_SYM_FUNC || s->func || s->linkage == CP_LINK_INTERNAL) return AV_NONE;
+    static char const *const names[] = {"sqrt", "fabs", "floor", "ceil", "trunc", "round", "rint",
+                                        "fmin", "fmax", "copysign", "fma", 0};
+    int k = 0, flt = 0;
+    for (; names[k]; k++) {
+        size_t l = strlen(names[k]);
+        if ((size_t)n.len >= l && (size_t)n.len <= l + 1 && !memcmp(n.data, names[k], l)) {
+            flt = (size_t)n.len == l + 1;
+            if (!flt || n.data[l] == 'f') break;
+        }
+    }
+    if (!names[k]) return AV_NONE;
+    int na = k == 10 ? 3 : k >= 7 ? 2 : 1;
+    av_type ft = flt ? AV_F32 : AV_F64;
+    av_val x[3];
+    int i = 0;
+    for (cp_node *a = e->list; a; a = a->next, i++) {
+        if (i >= na || !(isint(ST(a->ty)) || (isflt(ST(a->ty)) && !iscplx(a->ty)))) return AV_NONE;
+    }
+    if (i != na) return AV_NONE;
+    i = 0;
+    MT to = {ft, 0};
+    for (cp_node *a = e->list; a; a = a->next, i++) x[i] = mcvt(rval(a), mt(a->ty, a), to);
+    static av_val (*const un[7])(av_fn *, av_val) = {av_sqrt, av_fabs, av_floor, av_ceil, av_trunc, av_round, av_rint};
+    av_val r;
+    if (k == 0) {   // sqrt: libm's for x < 0, which sets errno
+        r = av_var(F, ft);
+        av_set(F, r, av_sqrt(F, x[0]));
+        av_if(F, av_lt(F, x[0], av_float(F, ft, 0)));
+            av_set(F, r, av_call(F, av_sym(F, flt ? AV_S("sqrtf") : AV_S("sqrt")), ft, 1, x));
+        av_end(F);
+    } else if (k < 7) r = un[k](F, x[0]);
+    else if (k == 7) r = av_min(F, x[0], x[1]);
+    else if (k == 8) r = av_max(F, x[0], x[1]);
+    else if (k == 9) r = av_copysign(F, x[0], x[1]);
+    else r = av_fma(F, x[0], x[1], x[2]);
+    MT rm = {ft, 0};
+    return mcvt(r, rm, mt(e->ty, e));
+}
+
 static av_val builtin(cp_node *e, int *done)
 {
     cp_node *c = e->a;
@@ -2084,6 +2133,10 @@ static av_val builtin(cp_node *e, int *done)
     }
     if (a2 && !a2->next) {
         av_val r = smallmem(c, a0, a1, a2);
+        if (r.id) return r;
+    }
+    {
+        av_val r = mathop(e);
         if (r.id) return r;
     }
     if (namedis(c, "__builtin_constant_p")) return I32(a0 && a0->isconst ? 1 : 0);
@@ -2233,9 +2286,41 @@ static av_val builtin(cp_node *e, int *done)
         // compute in 64 bits; check the result fits the destination
         cp_node *a2 = argn(e, 2);
         cp_type *rt = ovp ? ST(a2->ty) : ptarget(a2->ty);
+        char k = name.data[10];
+        {   // both operands representable in a 32- or 64-bit result type:
+            // anvil's checked operation on that type (one jo or jc)
+            cp_type *ta = ST(a0->ty), *tb = ST(a1->ty);
+            int rs = (int)ST(rt)->size, ru = isuns(rt);
+            int fits = (rs == 4 || rs == 8) && cp_typeis(ST(rt), CP_IS_INTEGER) && !cp_typeis(ST(rt), CP_IS_BOOL);
+            for (int q = 0; q < 2 && fits; q++) {
+                cp_type *t = q ? tb : ta;
+                int ts = (int)t->size, tu = isuns(t);
+                fits = cp_typeis(t, CP_IS_INTEGER) && (tu == ru ? ts <= rs : tu && ts < rs);
+            }
+            if (fits) {
+                av_val xa = cvt(rval(a0), a0->ty, rt, e), ya = cvt(rval(a1), a1->ty, rt, e), o;
+                av_val p = ovp ? av_local(F, sty(rt, e)) : rval(a2);
+                av_val res = k == 'a' ? (ru ? av_uaddo : av_addo)(F, xa, ya, &o)
+                           : k == 's' ? (ru ? av_usubo : av_subo)(F, xa, ya, &o)
+                           : (ru ? av_umulo : av_mulo)(F, xa, ya, &o);
+                av_store(F, p, res);
+                return o;
+            }
+        }
+        if (ST(rt)->size <= 8 && ST(a0->ty)->size <= 8 && ST(a1->ty)->size <= 8) {
+            // exactly, in 128 bits; the result must survive the round trip
+            av_val x = isuns(a0->ty) ? av_ucast(F, AV_I128, rval(a0)) : av_cast(F, AV_I128, rval(a0));
+            av_val y = isuns(a1->ty) ? av_ucast(F, AV_I128, rval(a1)) : av_cast(F, AV_I128, rval(a1));
+            av_val p = ovp ? av_local(F, sty(rt, e)) : rval(a2);
+            av_val r = k == 'a' ? av_add(F, x, y) : k == 's' ? av_sub(F, x, y) : av_mul(F, x, y);
+            av_val res = av_cast(F, sty(rt, e), r);
+            av_store(F, p, res);
+            av_val back = isuns(rt) ? av_ucast(F, AV_I128, res) : av_cast(F, AV_I128, res);
+            return av_ne(F, back, r);
+        }
+        // wider operands: in 64 bits, checking the wraparound (approximate)
         av_val x = toi64(rval(a0), a0->ty), y = toi64(rval(a1), a1->ty);
         av_val p = ovp ? av_local(F, sty(rt, e)) : rval(a2);
-        char k = name.data[10];
         av_val r = k == 'a' ? av_add(F, x, y) : k == 's' ? av_sub(F, x, y) : av_mul(F, x, y);
         av_val res = av_cast(F, sty(rt, e), r);
         av_store(F, p, res);
@@ -2254,10 +2339,12 @@ static av_val builtin(cp_node *e, int *done)
                 else av_set(F, o, av_or(F, o, av_lt(F, av_and(F, av_xor(F, x, y), av_xor(F, x, r)), I64(0))));
             } else {
                 av_if(F, av_ne(F, x, I64(0)));
-                    av_val q = uns ? av_udiv(F, r, x) : av_div(F, r, x);
-                    av_set(F, o, av_or(F, o, av_ne(F, q, y)));
-                    if (!uns) av_set(F, o, av_or(F, o, av_and(F, av_eq(F, x, I64(-1)),
-                                                            av_eq(F, y, I64(INT64_MIN)))));
+                    av_if(F, uns ? I32(0) : av_eq(F, x, I64(-1)));   // INT64_MIN / -1 traps
+                        av_set(F, o, av_or(F, o, av_eq(F, y, I64(INT64_MIN))));
+                    av_else(F);
+                        av_val q = uns ? av_udiv(F, r, x) : av_div(F, r, x);
+                        av_set(F, o, av_or(F, o, av_ne(F, q, y)));
+                    av_end(F);
                 av_end(F);
             }
             return o;

@@ -155,6 +155,20 @@ av_module *av_new(av_arena *);
 // Applies to the next output call.
 void av_optlevel(av_module *, int32_t level);
 
+// CPU features the code may use beyond x86-64's baseline (SSE2), as bits;
+// none by default. Applies to the next output call. (The hosted layer's
+// av_hostcpu gives this machine's.)
+enum {
+    AV_POPCNT = 1<<0,  // popcnt
+    AV_SSE41  = 1<<1,  // SSE4.1: roundsd and friends
+    AV_LZCNT  = 1<<2,  // lzcnt and tzcnt (ABM, BMI1)
+    AV_BMI2   = 1<<3,
+    AV_AVX    = 1<<4,
+    AV_AVX2   = 1<<5,
+    AV_FMA    = 1<<6,
+};
+void av_cpu(av_module *, int32_t features);
+
 // Symbols are named by string. A name used (av_sym, av_daddr) but not
 // defined in the module is external: resolved by the linker or, for the
 // JIT, by a resolver callback.
@@ -284,6 +298,41 @@ av_val av_ctz(av_fn *, av_val);
 av_val av_clz(av_fn *, av_val);
 av_val av_popcount(av_fn *, av_val);
 av_val av_bswap(av_fn *, av_val);
+// Minimum and maximum: signed integers or floats (as C's fmin and fmax: a
+// NaN operand gives the other one), and unsigned integers.
+av_val av_min(av_fn *, av_val, av_val);
+av_val av_max(av_fn *, av_val, av_val);
+av_val av_umin(av_fn *, av_val, av_val);
+av_val av_umax(av_fn *, av_val, av_val);
+// Float operations, as C's functions of the same names: square root,
+// absolute value, rounding to an integral value (round: halfway away from
+// zero; rint: in the current rounding mode), copysign, and fma (a*b + c
+// rounded once). Instructions where the CPU has them (see av_cpu), else
+// calls to libm (floor and the like without SSE4.1, fma without FMA, and
+// all of them on F80, as sqrtl and so on).
+av_val av_sqrt(av_fn *, av_val);
+av_val av_fabs(av_fn *, av_val);
+av_val av_floor(av_fn *, av_val);
+av_val av_ceil(av_fn *, av_val);
+av_val av_trunc(av_fn *, av_val);
+av_val av_round(av_fn *, av_val);
+av_val av_rint(av_fn *, av_val);
+av_val av_copysign(av_fn *, av_val, av_val);
+av_val av_fma(av_fn *, av_val a, av_val b, av_val c);
+
+// Overflow-checked arithmetic on integers: the result wraps as with
+// av_add, av_sub and av_mul, and *ovf (when not null) is an I32 1 if the
+// exact result does not fit the type, else 0: for I32, I64 and I128 as
+// signed numbers, or as unsigned ones with the u forms; for the small types
+// (both forms) their own range, so -1 + 1 overflows U8. A branch on the
+// flag right after it is one jo or jc. av_mulo and av_umulo are not
+// defined on I128.
+av_val av_addo(av_fn *, av_val, av_val, av_val *ovf);
+av_val av_subo(av_fn *, av_val, av_val, av_val *ovf);
+av_val av_mulo(av_fn *, av_val, av_val, av_val *ovf);
+av_val av_uaddo(av_fn *, av_val, av_val, av_val *ovf);
+av_val av_usubo(av_fn *, av_val, av_val, av_val *ovf);
+av_val av_umulo(av_fn *, av_val, av_val, av_val *ovf);
 
 // Comparisons give I32 0 or 1. On floats the ordered ones (eq, lt, le,
 // gt, ge) are false when either side is NaN, and ne is true, as in C.
@@ -515,6 +564,8 @@ void    av_jit_free(av_jit *);
 void    av_jit_ctors(av_jit *, int32_t fini);
 // Print every error to stderr; returns how many there were.
 int32_t av_printerrors(av_module *);
+// The av_cpu features this machine has.
+int32_t av_hostcpu(void);
 #endif
 
 #ifdef __cplusplus
@@ -814,6 +865,7 @@ struct av_fn {
     b32        hasasmgoto; // not optimized: the asm jumps to the labels itself
     b32        hasframe;   // frame or alloca addresses in use: no tail calls
     b32        has128;     // uses I128 (lowered before code generation)
+    b32        hascpuops;  // uses operations a CPU may lack (lowered by av_cpu)
     b32        optimized;
     b32        rotated;    // loops rotated, after all inlining
     av_ins     scratch;                      // target for unreachable code
@@ -846,6 +898,7 @@ struct av_module {
     struct av_dglobal *dglobals; i32 ndglobals, cdglobals;
     u8         *once;        // optimizing: a static function called from one place only
     i32         noptfns;     // functions optimized so far (for bisecting)
+    i32         cpu;         // av_cpu features
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -1753,8 +1806,16 @@ enum {
     B_XOR, B_SHL, B_SHR, B_USHR, U_NEG, U_NOT,
     B_UMULH,   // high half of an unsigned 64-bit product (internal)
     U_CTZ, U_CLZ, U_BSWAP,
+    U_POPCNT,   // integers; floats below (F32, F64, F80)
+    U_SQRT, U_FABS, U_FLOOR, U_CEIL, U_TRUNC, U_ROUND, U_RINT,
+    B_MIN, B_MAX, B_COPYSIGN,   // floats (integer min and max are selects)
+    B_FMA,      // a * b + idx
 };
 enum { K_SIGNED, K_UNSIGNED, K_BITS };
+// Internal comparisons (O_CMP subs after AV_UNO), on I32 and I64 only: does
+// a op b overflow? (Unsigned subtraction is AV_ULT.) Code: the operation,
+// then jo or jc.
+enum { CO_ADDO = AV_UNO + 1, CO_UADDO, CO_SUBO, CO_MULO, CO_UMULO };
 
 static b32 av_isterm_(u8 op) { return op >= O_JMP; }
 
@@ -2195,6 +2256,8 @@ av_type av_typeof(av_fn *f, av_val v)
 static char const *av_binname_[] = {
     "add", "sub", "mul", "div", "udiv", "rem", "urem", "and", "or", "xor",
     "shl", "shr", "ushr", "neg", "not", "umulh", "ctz", "clz", "bswap",
+    "popcount", "sqrt", "fabs", "floor", "ceil", "trunc", "round", "rint",
+    "min", "max", "copysign", "fma",
 };
 
 static i32 av_bin_(av_fn *f, u8 op, i32 a, i32 b)
@@ -2222,7 +2285,8 @@ static i32 av_bin_(av_fn *f, u8 op, i32 a, i32 b)
     } else if (op == B_SUB && ta == AV_PTR) {
         t = AV_I64;
     }
-    if (av_isfp_(t) && op != B_ADD && op != B_SUB && op != B_MUL && op != B_DIV) {
+    if (av_isfp_(t) && op != B_ADD && op != B_SUB && op != B_MUL && op != B_DIV
+            && op != B_MIN && op != B_MAX && op != B_COPYSIGN) {
         av_ferr_(f, "%s: not defined on %T", name, t);
         return av_dummy_(f, t);
     }
@@ -2287,10 +2351,12 @@ static av_val av_unop_(av_fn *f, u8 op, av_val a)
     i32 x = av_use_(f, a, av_binname_[op]);
     if (!x) return av_mkh_(f, av_dummy_(f, AV_I32));
     av_type t = av_vtype_(f, x);
-    if (op >= U_CTZ ? t != AV_I32 && t != AV_I64 : !(av_isint_(t) || (op == U_NEG && av_isfp_(t)))) {
+    if (op >= U_SQRT ? !av_isfp_(t) : op >= U_CTZ ? t != AV_I32 && t != AV_I64
+            : !(av_isint_(t) || (op == U_NEG && av_isfp_(t)))) {
         av_ferr_(f, "%s: not defined on %T", av_binname_[op], t);
         return av_mkh_(f, av_dummy_(f, t));
     }
+    if (op >= U_POPCNT) f->hascpuops = 1;
     i32 r = av_newval_(f, t, V_REG);
     av_ins *in = av_emit_(f, O_UN);
     in->sub  = op;
@@ -2306,30 +2372,91 @@ av_val av_ctz(av_fn *f, av_val a) { return av_unop_(f, U_CTZ, a); }
 av_val av_clz(av_fn *f, av_val a) { return av_unop_(f, U_CLZ, a); }
 av_val av_bswap(av_fn *f, av_val a) { return av_unop_(f, U_BSWAP, a); }
 
-av_val av_popcount(av_fn *f, av_val a)   // in parallel: 2, 4, 8 bits, then a multiply
+av_val av_popcount(av_fn *f, av_val a) { return av_unop_(f, U_POPCNT, a); }
+av_val av_sqrt(av_fn *f, av_val a)     { return av_unop_(f, U_SQRT, a); }
+av_val av_fabs(av_fn *f, av_val a)     { return av_unop_(f, U_FABS, a); }
+av_val av_floor(av_fn *f, av_val a)    { return av_unop_(f, U_FLOOR, a); }
+av_val av_ceil(av_fn *f, av_val a)     { return av_unop_(f, U_CEIL, a); }
+av_val av_trunc(av_fn *f, av_val a)    { return av_unop_(f, U_TRUNC, a); }
+av_val av_round(av_fn *f, av_val a)    { return av_unop_(f, U_ROUND, a); }
+av_val av_rint(av_fn *f, av_val a)     { return av_unop_(f, U_RINT, a); }
+
+static i32 av_cmp_(av_fn *f, i32 op, i32 a, i32 b);
+
+// Float min, max and copysign are operations; integer min and max are a
+// compare and a select.
+static av_val av_minmax_(av_fn *f, u8 op, b32 uns, av_val a, av_val b)
 {
+    static char const *names[] = {"av_min", "av_max", "av_umin", "av_umax"};
+    char const *name = names[(op == B_MAX) + 2*uns];
     FGUARD(f, AV_NONE);
-    i32 x = av_use_(f, a, "popcount");
-    if (!x) return av_mkh_(f, av_dummy_(f, AV_I32));
+    i32 x = av_use_(f, a, name), y = av_use_(f, b, name);
+    if (!x || !y) return av_mkh_(f, av_dummy_(f, x ? av_vtype_(f, x) : AV_I32));
     av_type t = av_vtype_(f, x);
-    if (t != AV_I32 && t != AV_I64) {
-        av_ferr_(f, "popcount: not defined on %T", t);
+    if (!av_compat_(t, av_vtype_(f, y)) || !(av_isint_(t) || (av_isfp_(t) && !uns)) || t == AV_I128) {
+        av_ferr_(f, "%s: not defined on %T and %T", name, t, av_vtype_(f, y));
         return av_mkh_(f, av_dummy_(f, t));
     }
-    u64 m1 = 0x5555555555555555u, m2 = 0x3333333333333333u, m4 = 0x0f0f0f0f0f0f0f0fu, h = 0x0101010101010101u;
-    if (t == AV_I32) { m1 &= 0xffffffffu; m2 &= 0xffffffffu; m4 &= 0xffffffffu; h &= 0xffffffffu; }
-    #define K(c) av_mkh_(f, av_intval_(f, t, (i64)(c)))
-    av_val v = av_mkh_(f, x);
-    v = av_sub(f, v, av_and(f, av_ushr(f, v, K(1)), K(m1)));
-    v = av_add(f, av_and(f, v, K(m2)), av_and(f, av_ushr(f, v, K(2)), K(m2)));
-    v = av_and(f, av_add(f, v, av_ushr(f, v, K(4))), K(m4));
-    v = av_ushr(f, av_mul(f, v, K(h)), K(t == AV_I64 ? 56 : 24));
-    #undef K
-    return v;
+    if (av_isfp_(t)) {
+        f->hascpuops = 1;
+        return av_mkh_(f, av_bin_(f, op, x, y));
+    }
+    i32 c = av_cmp_(f, op == B_MIN ? (uns ? AV_ULT : AV_LT) : (uns ? AV_UGT : AV_GT), x, y);
+    if (t == AV_PTR || av_vtype_(f, y) == AV_PTR) t = AV_PTR;
+    i32 r = av_newval_(f, t, V_REG);
+    av_ins *in = av_emit_(f, O_SELECT);
+    in->type = t;
+    in->dst  = r;
+    in->idx  = c;
+    in->a    = x;
+    in->b    = y;
+    return av_mkh_(f, r);
+}
+
+av_val av_min(av_fn *f, av_val a, av_val b)  { return av_minmax_(f, B_MIN, 0, a, b); }
+av_val av_max(av_fn *f, av_val a, av_val b)  { return av_minmax_(f, B_MAX, 0, a, b); }
+av_val av_umin(av_fn *f, av_val a, av_val b) { return av_minmax_(f, B_MIN, 1, a, b); }
+av_val av_umax(av_fn *f, av_val a, av_val b) { return av_minmax_(f, B_MAX, 1, a, b); }
+
+av_val av_copysign(av_fn *f, av_val a, av_val b)
+{
+    FGUARD(f, AV_NONE);
+    i32 x = av_use_(f, a, "av_copysign"), y = av_use_(f, b, "av_copysign");
+    if (!x || !y) return av_mkh_(f, av_dummy_(f, AV_F64));
+    av_type t = av_vtype_(f, x);
+    if (!av_isfp_(t) || av_vtype_(f, y) != t) {
+        av_ferr_(f, "av_copysign: not defined on %T and %T", t, av_vtype_(f, y));
+        return av_mkh_(f, av_dummy_(f, t));
+    }
+    f->hascpuops = 1;
+    return av_mkh_(f, av_bin_(f, B_COPYSIGN, x, y));
+}
+
+av_val av_fma(av_fn *f, av_val a, av_val b, av_val c)
+{
+    FGUARD(f, AV_NONE);
+    i32 x = av_use_(f, a, "av_fma"), y = av_use_(f, b, "av_fma"), z = av_use_(f, c, "av_fma");
+    if (!x || !y || !z) return av_mkh_(f, av_dummy_(f, AV_F64));
+    av_type t = av_vtype_(f, x);
+    if (!av_isfp_(t) || av_vtype_(f, y) != t || av_vtype_(f, z) != t) {
+        av_ferr_(f, "av_fma: not defined on %T, %T and %T", t, av_vtype_(f, y), av_vtype_(f, z));
+        return av_mkh_(f, av_dummy_(f, t));
+    }
+    f->hascpuops = 1;
+    i32 r = av_newval_(f, t, V_REG);
+    av_ins *in = av_emit_(f, O_BIN);
+    in->sub  = B_FMA;
+    in->type = t;
+    in->dst  = r;
+    in->a    = x;
+    in->b    = y;
+    in->idx  = z;
+    return av_mkh_(f, r);
 }
 
 static char const *av_cmpname_[] = {
     "eq", "ne", "lt", "le", "gt", "ge", "ult", "ule", "ugt", "uge", "ord", "uno",
+    "addo", "uaddo", "subo", "mulo", "umulo",
 };
 
 static i32 av_cmp_(av_fn *f, i32 op, i32 a, i32 b)
@@ -2339,7 +2466,7 @@ static i32 av_cmp_(av_fn *f, i32 op, i32 a, i32 b)
         av_ferr_(f, "%s: cannot compare %T with %T", av_cmpname_[op], ta, tb);
         return av_dummy_(f, AV_I32);
     }
-    if (av_isfp_(ta) ? (op >= AV_ULT && op <= AV_UGE) : op >= AV_ORD) {
+    if (av_isfp_(ta) ? (op >= AV_ULT && op <= AV_UGE) || op > AV_UNO : op == AV_ORD || op == AV_UNO) {
         av_ferr_(f, "%s: not defined on %T", av_cmpname_[op], ta);
         return av_dummy_(f, AV_I32);
     }
@@ -2376,6 +2503,61 @@ av_val av_ult(av_fn *f, av_val a, av_val b) { return av_cmp(f, AV_ULT, a, b); }
 av_val av_ule(av_fn *f, av_val a, av_val b) { return av_cmp(f, AV_ULE, a, b); }
 av_val av_ugt(av_fn *f, av_val a, av_val b) { return av_cmp(f, AV_UGT, a, b); }
 av_val av_uge(av_fn *f, av_val a, av_val b) { return av_cmp(f, AV_UGE, a, b); }
+
+// Overflow checks: I32 and I64 compare with an internal comparison (the
+// flag of the operation itself); small types compute exactly in I32 and
+// check the range; I128 by the signs.
+static av_val av_ovf_(av_fn *f, u8 op, b32 uns, av_val a, av_val b, av_val *ovf)
+{
+    static char const *names[] = {"av_addo", "av_subo", "av_mulo", "av_uaddo", "av_usubo", "av_umulo"};
+    char const *name = names[(op == B_ADD ? 0 : op == B_SUB ? 1 : 2) + (uns ? 3 : 0)];
+    if (ovf) *ovf = AV_NONE;
+    FGUARD(f, AV_NONE);
+    i32 x = av_use_(f, a, name), y = av_use_(f, b, name);
+    if (!x || !y) {
+        if (ovf) *ovf = av_mkh_(f, av_dummy_(f, AV_I32));
+        return av_mkh_(f, av_dummy_(f, x ? av_vtype_(f, x) : AV_I32));
+    }
+    av_type t = av_vtype_(f, x);
+    if (t == AV_PTR) t = AV_I64;
+    if (!av_isint_(t) || !av_compat_(av_vtype_(f, x), av_vtype_(f, y))
+            || (t == AV_I128 && op == B_MUL)) {
+        av_ferr_(f, "%s: not defined on %T and %T", name, av_vtype_(f, x), av_vtype_(f, y));
+        if (ovf) *ovf = av_mkh_(f, av_dummy_(f, AV_I32));
+        return av_mkh_(f, av_dummy_(f, t));
+    }
+    i32 r, flag;
+    if (t == AV_I32 || t == AV_I64) {
+        r = av_bin_(f, op, x, y);
+        u8 co = op == B_ADD ? (uns ? CO_UADDO : CO_ADDO) : op == B_SUB ? (uns ? AV_ULT : CO_SUBO)
+              : uns ? CO_UMULO : CO_MULO;
+        flag = av_cmp_(f, co, x, y);
+    } else if (t != AV_I128) {   // exact in I32, then the range of t
+        i32 wx = av_cast_(f, K_SIGNED, AV_I32, x), wy = av_cast_(f, K_SIGNED, AV_I32, y);
+        i32 w = av_bin_(f, op, wx, wy);
+        r = av_cast_(f, K_SIGNED, t, w);
+        flag = av_cmp_(f, AV_NE, av_cast_(f, K_SIGNED, AV_I32, r), w);
+    } else {
+        r = av_bin_(f, op, x, y);
+        i32 zero = av_intval_(f, t, 0);
+        if (uns) {
+            flag = av_cmp_(f, AV_ULT, op == B_ADD ? r : x, op == B_ADD ? x : y);
+        } else {   // add: (x^r) & (y^r) < 0; sub: (x^y) & (x^r) < 0
+            i32 xr = av_bin_(f, B_XOR, x, r);
+            i32 k = op == B_ADD ? av_bin_(f, B_XOR, y, r) : av_bin_(f, B_XOR, x, y);
+            flag = av_cmp_(f, AV_LT, av_bin_(f, B_AND, xr, k), zero);
+        }
+    }
+    if (ovf) *ovf = av_mkh_(f, flag);
+    return av_mkh_(f, r);
+}
+
+av_val av_addo(av_fn *f, av_val a, av_val b, av_val *o)  { return av_ovf_(f, B_ADD, 0, a, b, o); }
+av_val av_subo(av_fn *f, av_val a, av_val b, av_val *o)  { return av_ovf_(f, B_SUB, 0, a, b, o); }
+av_val av_mulo(av_fn *f, av_val a, av_val b, av_val *o)  { return av_ovf_(f, B_MUL, 0, a, b, o); }
+av_val av_uaddo(av_fn *f, av_val a, av_val b, av_val *o) { return av_ovf_(f, B_ADD, 1, a, b, o); }
+av_val av_usubo(av_fn *f, av_val a, av_val b, av_val *o) { return av_ovf_(f, B_SUB, 1, a, b, o); }
+av_val av_umulo(av_fn *f, av_val a, av_val b, av_val *o) { return av_ovf_(f, B_MUL, 1, a, b, o); }
 
 static i32 av_cast_(av_fn *f, u8 kind, av_type t, i32 v)
 {
@@ -2548,6 +2730,16 @@ void av_fence(av_fn *f)
 void av_optlevel(av_module *m, int32_t level)
 {
     if (m) m->opt = level < 0 ? 0 : level > 2 ? 2 : level;
+}
+
+void av_cpu(av_module *m, int32_t features)
+{
+    GUARD(m, );
+    if (features & ~(AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA)) {
+        av_merr_(m, "av_cpu: unknown features %d", features);
+        return;
+    }
+    m->cpu = features;
 }
 
 void av_store(av_fn *f, av_val addr, av_val v)
@@ -3673,6 +3865,8 @@ static b32 av_fits32_(i64 v) { return v >= INT32_MIN && v <= INT32_MAX; }
 // an opcode extension). byteregs: bit 0 if r is an 8-bit register, bit 1
 // if x is one (to force REX for sil, dil, spl, bpl). immlen is the size of
 // the immediate the caller emits next (for RIP-relative addends).
+static void av_modrm_(av_asm *a, i32 r, av_rm x, i32 immlen);
+
 static void av_enc_(av_asm *a, u8 pfx, b32 w, i32 byteregs, u32 opc, i32 r,
                     av_rm x, i32 immlen)
 {
@@ -3693,6 +3887,12 @@ static void av_enc_(av_asm *a, u8 pfx, b32 w, i32 byteregs, u32 opc, i32 r,
     if (opc > 0xffff) av_e1_(a, opc >> 16);
     if (opc > 0xff)   av_e1_(a, (opc >> 8) & 0xff);
     av_e1_(a, opc & 0xff);
+    av_modrm_(a, r, x, immlen);
+}
+
+// ModRM, SIB, displacement (and its relocation) for register r and x.
+static void av_modrm_(av_asm *a, i32 r, av_rm x, i32 immlen)
+{
     i32 rr = (r & 7) << 3;
     if (x.isreg) {
         av_e1_(a, 0xc0 | rr | (x.reg & 7));
@@ -3735,6 +3935,33 @@ static void av_enc_(av_asm *a, u8 pfx, b32 w, i32 byteregs, u32 opc, i32 r,
         if (mod == 1) av_e1_(a, x.disp);
         if (mod == 2) av_e4_(a, x.disp);
     }
+}
+
+// A VEX instruction: pp the implied prefix (0, 0x66, 0xf3, 0xf2), map 1
+// (0f), 2 (0f38) or 3 (0f3a), l for 256 bits, v the extra source register
+// (vvvv), r the ModRM register and x the r/m operand.
+static void av_vex_(av_asm *a, u8 pp, i32 map, b32 w, b32 l, u8 opc, i32 r, i32 v, av_rm x, i32 immlen)
+{
+    if (x.seg) av_e1_(a, x.seg);
+    if (x.isreg) x.reg &= 15;
+    b32 rb = (r & 8) != 0, xb = 0, bb = 0;
+    if (x.isreg) bb = (x.reg & 8) != 0;
+    else {
+        xb = x.index != NOREG && (x.index & 8);
+        bb = x.base != NOREG && x.base != RIP && (x.base & 8);
+    }
+    u8 p = pp == 0x66 ? 1 : pp == 0xf3 ? 2 : pp == 0xf2 ? 3 : 0;
+    u8 tail = (u8)((w ? 0x80 : 0) | (~v & 15) << 3 | (l ? 4 : 0) | p);
+    if (map == 1 && !xb && !bb && !w) {
+        av_e1_(a, 0xc5);
+        av_e1_(a, (rb ? 0 : 0x80) | (tail & 0x7f));
+    } else {
+        av_e1_(a, 0xc4);
+        av_e1_(a, (rb ? 0 : 0x80) | (xb ? 0 : 0x40) | (bb ? 0 : 0x20) | map);
+        av_e1_(a, tail);
+    }
+    av_e1_(a, opc);
+    av_modrm_(a, r & 15, x, immlen);
 }
 
 // Integer instructions; sz is the operand size in bytes.
@@ -4143,7 +4370,7 @@ typedef struct {
 #define AV_NINTREGS 12
 static const u8 av_intregs_[AV_NINTREGS] = {RSI, RDI, R8, R9, R10, R11, RDX, RBX, R12, R13, R14, R15};
 #define AV_NCALLER 7
-#define AV_NFLTREGS 14
+#define AV_NFLTREGS 13   // xmm0-12; xmm13-15 are scratch
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
@@ -4430,6 +4657,9 @@ static b32 av_usesrdx_(av_cg *g, av_ins *in)
         return 1;
     case O_BIN:
         if (in->sub == B_DIV || in->sub == B_UDIV || in->sub == B_REM || in->sub == B_UREM || in->sub == B_UMULH) return 1;
+        break;
+    case O_CMP:
+        if (in->sub == CO_UMULO) return 1;   // mul: rdx:rax
         break;
     case O_LOAD: case O_STORE:
         if (av_isagg_(in->type)) return 1;
@@ -5215,7 +5445,8 @@ static void av_jccto_(av_cg *g, i32 cc, i32 blk)
 
 static i32 av_icc_(i32 op)
 {
-    static const i32 cc[] = {CC_E, CC_NE, CC_L, CC_LE, CC_G, CC_GE, CC_B, CC_BE, CC_A, CC_AE};
+    static const i32 cc[] = {CC_E, CC_NE, CC_L, CC_LE, CC_G, CC_GE, CC_B, CC_BE, CC_A, CC_AE,
+                             CC_P, CC_P, CC_O, CC_B, CC_O, CC_O, CC_O};   // ord, uno: unused; CO_*
     return cc[op];
 }
 
@@ -5297,6 +5528,20 @@ static b32 av_gencmp_(av_cg *g, av_ins *in)
         return 1;
     }
     i32 sz = av_is64_(t) || av_is64_(g->f->vals[in->b].type) ? 8 : 4;
+    if (in->sub > AV_UNO) {   // overflow checks: the operation sets the flag
+        av_ldi_(g, RAX, in->a);
+        if (in->sub == CO_UMULO || in->sub == CO_MULO) {
+            av_src s = av_isrc_(g, in->b, RCX, 0);
+            if (in->sub == CO_MULO) av_imul_(a, sz, RAX, s.x);
+            else av_enc_(a, 0, sz == 8, 0, 0xf7, 4, s.x, 0);   // mul: rdx:rax
+        } else {
+            av_src s = av_isrc_(g, in->b, RCX, 1);
+            i32 op = in->sub == CO_SUBO ? 7 : 0;   // cmp or add
+            if (s.isimm) av_alui_(a, op, sz, av_R_(RAX), s.imm);
+            else av_alu_(a, op, sz, RAX, s.x);
+        }
+        return 0;
+    }
     i32 fl = g->foldld ? g->foldld[in - g->f->ins] : 0;
     if (fl) {   // one side is a load folded in: compare with its memory
         av_ins *ld = &g->f->ins[fl - 1];
@@ -5663,6 +5908,54 @@ static void av_genbin_(av_cg *g, av_ins *in)
 {
     av_asm *a = &g->a;
     av_type t = in->type;
+    if (av_isflt_(t) && in->sub >= B_MIN) {
+        b32 dbl = t == AV_F64;
+        if (in->sub == B_FMA) {   // AV_FMA: vfmadd231sd acc, a, b (acc = c first)
+            i32 xr = av_dreg_(g, in->dst, in->a, XMM15);
+            if (g->f->vals[in->b].kind == V_REG && g->reg[in->b] == xr) xr = XMM15;
+            av_ldf_(g, xr, in->idx);
+            av_rm sa = av_fsrc_(g, in->a, XMM14);
+            if (!sa.isreg) { av_movf_(a, dbl, XMM14, sa); sa = av_R_(XMM14); }
+            av_rm sb = av_fsrc_(g, in->b, XMM13);
+            av_vex_(a, 0x66, 2, dbl, 0, 0xb9, xr, sa.reg, sb, 0);
+            av_stfv_(g, in->dst, xr);
+            return;
+        }
+        // a in xmm15, b in xmm14 (or memory)
+        av_ldf_(g, XMM15, in->a);
+        av_rm sb = av_fsrc_(g, in->b, XMM14);
+        if (in->sub == B_COPYSIGN) {   // (a & ~sign) | (b & sign)
+            if (!sb.isreg || sb.reg != XMM14) av_movf_(a, dbl, XMM14, sb);
+            av_sse_(a, 0x66, 0, 0x0f76, XMM13, av_R_(XMM13));   // all ones
+            av_sse_(a, 0x66, 0, dbl ? 0x0f73 : 0x0f72, 6, av_R_(XMM13));   // psllq/pslld: the sign
+            av_e1_(a, dbl ? 63 : 31);
+            av_sse_(a, 0, 0, 0x0f54, XMM14, av_R_(XMM13));    // andps: b's sign
+            av_sse_(a, 0, 0, 0x0f55, XMM13, av_R_(XMM15));    // andnps: a's magnitude
+            av_sse_(a, 0, 0, 0x0f56, XMM13, av_R_(XMM14));    // orps
+        } else {   // minsd gives b when either is NaN: a where b is
+            if (!sb.isreg || sb.reg != XMM14) av_movf_(a, dbl, XMM14, sb);
+            av_movaps_(a, XMM13, XMM15);
+            av_sse_(a, dbl ? 0xf2 : 0xf3, 0, in->sub == B_MIN ? 0x0f5d : 0x0f5f, XMM13, av_R_(XMM14));
+            av_enc_(a, dbl ? 0xf2 : 0xf3, 0, 0, 0x0fc2, XMM14 & 15, av_R_(XMM14 & 15), 1);   // cmpordsd
+            av_e1_(a, 7);
+            av_sse_(a, 0, 0, 0x0f54, XMM13, av_R_(XMM14));    // andps: the min where b is ordered
+            av_sse_(a, 0, 0, 0x0f55, XMM14, av_R_(XMM15));    // andnps: a where not
+            av_sse_(a, 0, 0, 0x0f56, XMM13, av_R_(XMM14));    // orps
+            // equal (zeros of both signs): min -0, max +0, as libm
+            av_ldf_(g, XMM14, in->b);
+            av_enc_(a, dbl ? 0xf2 : 0xf3, 0, 0, 0x0fc2, XMM14 & 15, av_R_(XMM15 & 15), 1);
+            av_e1_(a, in->sub == B_MIN ? 0 : 4);              // cmpeqsd, cmpneqsd
+            if (in->sub == B_MIN) {
+                av_sse_(a, 0, 0, 0x0f54, XMM14, av_R_(XMM15));   // andps: a where equal
+                av_sse_(a, 0, 0, 0x0f56, XMM13, av_R_(XMM14));   // orps
+            } else {
+                av_sse_(a, 0, 0, 0x0f56, XMM14, av_R_(XMM15));   // orps: a, or all where unequal
+                av_sse_(a, 0, 0, 0x0f54, XMM13, av_R_(XMM14));   // andps
+            }
+        }
+        av_stfv_(g, in->dst, XMM13);
+        return;
+    }
     if (av_isflt_(t)) {
         b32 dbl = t == AV_F64;
         i32 xr = av_dreg_(g, in->dst, in->b, XMM15);
@@ -5794,11 +6087,53 @@ static void av_genun_(av_cg *g, av_ins *in)
     if (av_isflt_(t)) {
         b32 dbl = t == AV_F64;
         i32 xr = av_dreg_(g, in->dst, 0, XMM15);
-        av_ldf_(g, xr, in->a);
-        av_movi_(a, 8, RAX, dbl ? (i64)((u64)1 << 63) : 0x80000000);
-        av_movqx_(a, 1, XMM14, av_R_(RAX));
-        av_sse_(a, 0, 0, 0x0f57, xr, av_R_(XMM14));   // xorps
+        switch (in->sub) {
+        case U_SQRT: {
+            av_rm s = av_fsrc_(g, in->a, XMM14);
+            if (!s.isreg || s.reg != xr) av_sse_(a, 0, 0, 0x0f57, xr, av_R_(xr));   // no false dependence
+            av_sse_(a, dbl ? 0xf2 : 0xf3, 0, 0x0f51, xr, s);   // sqrtsd
+        } break;
+        case U_FABS:
+            av_ldf_(g, xr, in->a);
+            av_sse_(a, 0x66, 0, 0x0f76, XMM14, av_R_(XMM14));   // pcmpeqd: all ones
+            av_sse_(a, 0x66, 0, dbl ? 0x0f73 : 0x0f72, 2, av_R_(XMM14));   // psrlq/psrld 1
+            av_e1_(a, 1);
+            av_sse_(a, 0, 0, 0x0f54, xr, av_R_(XMM14));   // andps
+            break;
+        case U_FLOOR: case U_CEIL: case U_TRUNC: case U_RINT: case U_ROUND: {   // SSE4.1
+            av_rm s = av_fsrc_(g, in->a, XMM14);
+            if (in->sub == U_ROUND) {   // trunc(a + copysign(0.4999..., a))
+                if (!s.isreg) { av_movf_(a, dbl, XMM14, s); s = av_R_(XMM14); }
+                av_movqr_(a, dbl, av_R_(RAX), s.reg);
+                av_movi_(a, 8, RCX, dbl ? 0x3fdfffffffffffffll : 0x3effffff);   // just below 0.5
+                av_enc_(a, 0, dbl, 0, 0xc1, 5, av_R_(RAX), 1);   // shr: the sign
+                av_e1_(a, dbl ? 63 : 31);
+                av_enc_(a, 0, dbl, 0, 0xc1, 4, av_R_(RAX), 1);   // shl
+                av_e1_(a, dbl ? 63 : 31);
+                av_alu_(a, 1, dbl ? 8 : 4, RCX, av_R_(RAX));     // or
+                av_movqx_(a, dbl, XMM15 == xr ? XMM14 : XMM15, av_R_(RCX));
+                i32 k = XMM15 == xr ? XMM14 : XMM15;
+                av_sse_(a, dbl ? 0xf2 : 0xf3, 0, 0x0f58, k, s);   // addsd
+                s = av_R_(k);
+            }
+            static const u8 mode[] = {9, 10, 11, 11, 4};   // floor ceil trunc (round) rint; 8: no inexact
+            av_enc_(a, 0x66, 0, 0, dbl ? 0x0f3a0b : 0x0f3a0a, xr & 15, s, 1);   // roundsd
+            av_e1_(a, mode[in->sub - U_FLOOR]);
+        } break;
+        default:   // neg
+            av_ldf_(g, xr, in->a);
+            av_movi_(a, 8, RAX, dbl ? (i64)((u64)1 << 63) : 0x80000000);
+            av_movqx_(a, 1, XMM14, av_R_(RAX));
+            av_sse_(a, 0, 0, 0x0f57, xr, av_R_(XMM14));   // xorps
+        }
         av_stfv_(g, in->dst, xr);
+        return;
+    }
+    if (in->sub == U_POPCNT) {   // AV_POPCNT (lowered without it)
+        i32 r = av_dreg_(g, in->dst, 0, RAX);
+        av_src s = av_isrc_(g, in->a, RCX, 0);
+        av_enc_(a, 0xf3, av_is64_(t), 0, 0x0fb8, r, s.x, 0);
+        av_sti_(g, in->dst, r);
         return;
     }
     i32 sz = av_is64_(t) ? 8 : 4;
@@ -5806,6 +6141,11 @@ static void av_genun_(av_cg *g, av_ins *in)
     if (in->sub == U_CTZ || in->sub == U_CLZ) {
         // tzcnt (bsf where there is none), bsr: both keep r for a zero source
         av_src s = av_isrc_(g, in->a, RCX, 0);
+        if (g->m->cpu & AV_LZCNT) {   // tzcnt, lzcnt: the width for 0
+            av_enc_(a, 0xf3, sz == 8, 0, in->sub == U_CTZ ? 0x0fbc : 0x0fbd, r, s.x, 0);
+            av_sti_(g, in->dst, r);
+            return;
+        }
         if (s.x.isreg && s.x.reg == r) r = RAX;
         av_movi_(a, in->sub == U_CTZ ? 4 : sz, r, in->sub == U_CTZ ? sz * 8 : -1);
         if (in->sub == U_CTZ) av_enc_(a, 0xf3, sz == 8, 0, 0x0fbc, r, s.x, 0);
@@ -7593,6 +7933,8 @@ static i32 av_lcall_(av_l128 *L, char const *name, av_type ret, i32 n, i32 const
     in->a = c;
     in->b = start;
     in->imm = n;
+    in->idx = 0;   // no static chain
+    in->scale = in->alias = 0;
     return r;
 }
 
@@ -7859,6 +8201,75 @@ static b32 av_l128ins_(av_l128 *L, av_ins *in)
     }
     #undef TY
     return 0;
+}
+
+// Operations the CPU lacks (av_cpu) become code it has, or calls to
+// libm: popcount in parallel bit sums, floor and the like without SSE4.1,
+// fma without FMA, and every float operation on F80.
+static void av_lowercpu_(av_fn *f)
+{
+    av_module *m = f->m;
+    i32 cpu = m->cpu;
+    b32 any = 0;
+    for (i32 i = 0; i < f->nins && !any; i++) {
+        av_ins *in = &f->ins[i];
+        if (in->op != O_UN && in->op != O_BIN) continue;
+        if (in->sub == U_POPCNT) any = !(cpu & AV_POPCNT);
+        else if (in->sub >= U_SQRT && in->type == AV_F80) any = 1;
+        else if (in->sub >= U_FLOOR && in->sub <= U_RINT) any = !(cpu & AV_SSE41);
+        else if (in->sub == B_FMA) any = !(cpu & AV_FMA);
+    }
+    if (!any) return;
+    av_l128 L = {0};
+    L.f = f;
+    L.c = f->nins + 16;
+    L.ni = NEW(m, L.c, av_ins);
+    static char const *const libm[] = {
+        "sqrt", "fabs", "floor", "ceil", "trunc", "round", "rint", "fmin", "fmax", "copysign", "fma",
+    };
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        L.cur = *in;
+        if (in->op == O_LABEL) f->lbl[in->imm] = L.n;
+        b32 done = 0;
+        if (in->op == O_UN && in->sub == U_POPCNT && !(cpu & AV_POPCNT)) {
+            av_type t = in->type;   // in parallel: 2, 4, 8 bits, then a multiply
+            u64 m1 = 0x5555555555555555u, m2 = 0x3333333333333333u, m4 = 0x0f0f0f0f0f0f0f0fu, h = 0x0101010101010101u;
+            if (t == AV_I32) { m1 &= 0xffffffffu; m2 &= 0xffffffffu; m4 &= 0xffffffffu; h &= 0xffffffffu; }
+            #define K(c) av_intval_(f, t, (i64)(c))
+            i32 v = in->a;
+            v = av_lemit_(&L, O_BIN, B_SUB, t, v, av_lemit_(&L, O_BIN, B_AND, t, av_lemit_(&L, O_BIN, B_USHR, t, v, K(1)), K(m1)));
+            v = av_lemit_(&L, O_BIN, B_ADD, t, av_lemit_(&L, O_BIN, B_AND, t, v, K(m2)),
+                          av_lemit_(&L, O_BIN, B_AND, t, av_lemit_(&L, O_BIN, B_USHR, t, v, K(2)), K(m2)));
+            v = av_lemit_(&L, O_BIN, B_AND, t, av_lemit_(&L, O_BIN, B_ADD, t, v, av_lemit_(&L, O_BIN, B_USHR, t, v, K(4))), K(m4));
+            v = av_lemit_(&L, O_BIN, B_USHR, t, av_lemit_(&L, O_BIN, B_MUL, t, v, K(h)), K(t == AV_I64 ? 56 : 24));
+            #undef K
+            av_lcopy_(&L, in->dst, v);
+            done = 1;
+        } else if ((in->op == O_UN || in->op == O_BIN) && in->sub >= U_SQRT && av_isfp_(in->type)) {
+            b32 call = in->type == AV_F80 || (in->sub >= U_FLOOR && in->sub <= U_RINT && !(cpu & AV_SSE41))
+                    || (in->sub == B_FMA && !(cpu & AV_FMA));
+            if (call) {
+                char nm[16];
+                av_str base = av_cstr_(libm[in->sub - U_SQRT]);
+                av_cpy_(nm, base.data, base.len);
+                nm[base.len] = in->type == AV_F32 ? 'f' : in->type == AV_F80 ? 'l' : 0;
+                nm[base.len + 1] = 0;
+                i32 args[3] = {in->a, in->b, in->idx};
+                i32 n = in->op == O_UN ? 1 : in->sub == B_FMA ? 3 : 2;
+                av_ins keep = *in;
+                i32 r = av_lcall_(&L, nm, keep.type, n, args);
+                av_lcopy_(&L, keep.dst, r);
+                done = 1;
+            }
+        }
+        if (!done) {
+            GROW(m, L.ni, L.n, L.c, L.n + 1);
+            L.ni[L.n++] = f->ins[i];
+        }
+    }
+    f->ins = L.ni;
+    f->nins = L.n;
 }
 
 static void av_lower128_(av_fn *f)
@@ -8560,6 +8971,33 @@ static void av_ossa_(av_opt *o)
     }
 }
 
+// Rounding to an integral value as roundsd does it (floor, ceil, trunc;
+// round as a + copysign(0.49999999999999994, a), truncated): 0 for a NaN.
+static b32 av_fneg_(double a)
+{
+    u64 u;
+    av_cpy_(&u, &a, 8);
+    return (b32)(u >> 63);
+}
+
+static b32 av_frnd_(double a, u8 op, b32 dbl, double *out)
+{
+    if (a != a) return 0;
+    if (op == U_ROUND) {
+        double k = dbl ? 0.49999999999999994 : (double)0.49999997f;
+        if (dbl) a = a + (av_fneg_(a) ? -k : k);
+        else a = (double)((float)a + (float)(av_fneg_(a) ? -k : k));
+        op = U_TRUNC;
+    }
+    if (a >= 4503599627370496.0 || a <= -4503599627370496.0) { *out = a; return 1; }
+    double t = (double)(i64)a;
+    if (op == U_FLOOR && t > a) t -= 1;
+    if (op == U_CEIL && t < a) t += 1;
+    if (t == 0 && av_fneg_(a)) t = -0.0;
+    *out = t;
+    return 1;
+}
+
 // Constant folding, exactly as the code generator computes. Returns 0
 // when the result is not a known constant (or folding could differ from
 // the machine: division by zero, float to int out of range, F80).
@@ -8589,6 +9027,18 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
                 case B_MUL: r = a * b; break;
                 case B_DIV: r = a / b; break;
                 case U_NEG: r = -a; break;
+                case U_FABS: *out = (i64)((u64)x & ~((u64)1 << 63)); return 1;
+                case B_COPYSIGN: *out = (i64)(((u64)x & ~((u64)1 << 63)) | ((u64)y & (u64)1 << 63)); return 1;
+                case B_MIN: case B_MAX:   // minsd, then b's NaN, then equal zeros
+                    r = b != b ? a : (in->sub == B_MIN ? a < b : a > b) ? a : b;
+                    if (a == b) {
+                        u64 ur = in->sub == B_MIN ? (u64)x | (u64)y : (u64)x & (u64)y;
+                        av_cpy_(&r, &ur, 8);
+                    }
+                    break;
+                case U_FLOOR: case U_CEIL: case U_TRUNC: case U_ROUND:
+                    if (!av_frnd_(a, in->sub, 1, &r)) return 0;
+                    break;
                 default: return 0;
                 }
                 av_cpy_(out, &r, 8);
@@ -8603,6 +9053,20 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
                 case B_MUL: r = a * b; break;
                 case B_DIV: r = a / b; break;
                 case U_NEG: r = -a; break;
+                case U_FABS: *out = ux & 0x7fffffffu; return 1;
+                case B_COPYSIGN: *out = (ux & 0x7fffffffu) | (uy & 0x80000000u); return 1;
+                case B_MIN: case B_MAX:
+                    r = b != b ? a : (in->sub == B_MIN ? a < b : a > b) ? a : b;
+                    if (a == b) {
+                        u32 ur2 = in->sub == B_MIN ? ux | uy : ux & uy;
+                        av_cpy_(&r, &ur2, 4);
+                    }
+                    break;
+                case U_FLOOR: case U_CEIL: case U_TRUNC: case U_ROUND: {
+                    double d;
+                    if (!av_frnd_((double)a, in->sub, 0, &d)) return 0;
+                    r = (float)d;
+                } break;
                 default: return 0;
                 }
                 av_cpy_(&ur, &r, 4);
@@ -8626,6 +9090,10 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
             case B_USHR: r = w64 ? ux >> sh : (u64)((u32)ux >> sh); break;
             case U_NEG: r = 0 - ux; break;
             case U_NOT: r = ~ux; break;
+            case U_POPCNT:
+                if (!w64) ux = (u32)ux;
+                for (r = 0; ux; ux &= ux - 1) r++;
+                break;
             case U_CTZ: case U_CLZ: case U_BSWAP: {
                 u32 n = w64 ? 64 : 32;
                 if (!w64) ux = (u32)ux;
@@ -8702,6 +9170,18 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
             case AV_ULE: res = ua <= ub; break;
             case AV_UGT: res = ua > ub; break;
             case AV_UGE: res = ua >= ub; break;
+            case CO_ADDO: res = w64 ? (b32)((((ua + ub) ^ ua) & ((ua + ub) ^ ub)) >> 63) : sa + sb != (i32)(sa + sb); break;
+            case CO_UADDO: res = w64 ? ua + ub < ua : ua + ub > 0xffffffffu; break;
+            case CO_SUBO: res = w64 ? (b32)(((ua ^ ub) & (ua ^ (ua - ub))) >> 63) : sa - sb != (i32)(sa - sb); break;
+            case CO_MULO:
+                if (!w64) { res = sa * sb != (i32)(sa * sb); break; }
+                {
+                    u64 ma = sa < 0 ? -ua : ua, mb = sb < 0 ? -ub : ub;
+                    u64 lim = (sa < 0) != (sb < 0) ? (u64)1 << 63 : ((u64)1 << 63) - 1;
+                    res = ma && mb && (ma > UINT64_MAX / mb || ma * mb > lim);
+                }
+                break;
+            case CO_UMULO: res = w64 ? ua && (ua * ub) / ua != ub : ua * ub > 0xffffffffu; break;
             default: return 0;
             }
         }
@@ -9316,7 +9796,7 @@ static i32 av_obitins_(av_fn *f, i32 *w, av_ins *in)
     switch (in->op) {
     case O_COPY: r = wa; break;
     case O_CMP:  r = av_isint_(t) ? 1 : 64; break;
-    case O_UN:   r = in->sub == U_CTZ || in->sub == U_CLZ ? 7 : 64; break;
+    case O_UN:   r = in->sub == U_CTZ || in->sub == U_CLZ || in->sub == U_POPCNT ? 7 : 64; break;
     case O_SELECT: {
         i32 wb = av_obitw_(f, w, in->b);
         r = wa > wb ? wa : wb;
@@ -11238,7 +11718,7 @@ static void av_foldloads_(av_cg *g)
         i32 v = ld->dst;
         if (ld->op != O_LOAD || ld->sub || !v || f->vals[v].kind != V_REG || nuse[v] != 1 || ndef[v] != 1) continue;
         if (!av_isint_(ld->type) || ld->type == AV_I128 || (av_ti_(m, ld->type)->size != 4 && av_ti_(m, ld->type)->size != 8)) continue;
-        if (in->op == O_CMP && (in->a == v) != (in->b == v) && av_isint_(f->vals[in->a].type)
+        if (in->op == O_CMP && in->sub <= AV_UGE && (in->a == v) != (in->b == v) && av_isint_(f->vals[in->a].type)
                 && av_ti_(m, f->vals[in->a].type)->size == av_ti_(m, ld->type)->size
                 && av_ti_(m, f->vals[in->b].type)->size == av_ti_(m, ld->type)->size) {
             if (!g->foldld) {
@@ -11268,6 +11748,48 @@ static void av_foldloads_(av_cg *g)
     }
 }
 
+// A compare used only by the branch ending its block moves down to the
+// branch, so that the two fuse (the flags, then a jcc), when nothing
+// between redefines its operands and no call or asm lies between.
+static void av_sinkcmps_(av_module *m, av_fn *f)
+{
+    u8 *nuse = NEW(m, f->nvals, u8), *ndef = NEW(m, f->nvals, u8);
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        av_uslots u;
+        av_uslots_(f, in, &u);
+        for (i32 k = 0; k < u.n; k++) if (nuse[*u.v[k]] < 2) nuse[*u.v[k]]++;
+        for (i32 k = 0; k < u.np; k++) if (u.pp[k] > 0 && u.pp[k] < f->nvals && nuse[u.pp[k]] < 2) nuse[u.pp[k]]++;
+        if (in->dst && ndef[in->dst] < 2) ndef[in->dst]++;
+        if (in->op == O_ASM) {
+            struct av_asmrec *r = &f->asms[in->imm];
+            for (i32 k = 0; k < r->nout; k++) if (r->op[k].val && ndef[r->op[k].val] < 2) ndef[r->op[k].val] += 2;
+        }
+    }
+    for (i32 i = 1; i < f->nins; i++) {
+        av_ins *br = &f->ins[i];
+        if (br->op != O_BR || f->ins[i - 1].op == O_CMP) continue;
+        i32 j = i - 1;
+        b32 ok = 1;
+        for (; j >= 0 && ok; j--) {
+            av_ins *in = &f->ins[j];
+            if (in->op == O_CMP && in->dst == br->a) break;
+            ok = in->op != O_LABEL && in->op != O_CALL && in->op != O_ASM && !av_isterm_(in->op)
+              && in->op != O_PHI && in->dst != br->a;
+        }
+        if (!ok || j < 0) continue;
+        av_ins c = f->ins[j];
+        if (ndef[c.dst] != 1 || nuse[c.dst] != 1) continue;
+        for (i32 k = j + 1; k < i && ok; k++) {
+            i32 d = f->ins[k].dst;
+            ok = !d || (d != c.a && d != c.b);
+        }
+        if (!ok) continue;
+        for (i32 k = j; k + 1 < i; k++) f->ins[k] = f->ins[k + 1];
+        f->ins[i - 1] = c;
+    }
+}
+
 static void av_genfn_(av_out *out, av_fn *f)
 {
     av_module *m = out->m;
@@ -11284,6 +11806,7 @@ static void av_genfn_(av_out *out, av_fn *f)
         f->rotated = 1;
         av_orotate_(m, f);
     }
+    if (f->optimized && !(av_optbits_ & 8192)) av_sinkcmps_(m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_foldloads_(g);
     // no frame pointer where nothing needs one: rbp is then a register
     g->fpo = m->opt >= 2 && !out->debug && !f->variadic && !f->hasframe && !f->hasasm && !(av_optbits_ & 16384);
@@ -11999,6 +12522,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
     }
     // lowering and optimization (they may add symbols)
     for (av_fn *f = m->fns; f; f = f->next) {
+        if (f->hascpuops) av_lowercpu_(f);
         if (f->has128) {
             f->has128 = 0;
             av_lower128_(f);
@@ -14391,6 +14915,22 @@ void av_jit_free(av_jit *j)
     }
     if (j && j->mem) munmap(j->mem, j->size);
     if (j) j->mem = 0;
+}
+
+int32_t av_hostcpu(void)
+{
+    i32 r = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("popcnt")) r |= AV_POPCNT;
+    if (__builtin_cpu_supports("sse4.1")) r |= AV_SSE41;
+    if (__builtin_cpu_supports("bmi")) r |= AV_LZCNT;   // BMI1 machines all have lzcnt
+    if (__builtin_cpu_supports("bmi2")) r |= AV_BMI2;
+    if (__builtin_cpu_supports("avx")) r |= AV_AVX;
+    if (__builtin_cpu_supports("avx2")) r |= AV_AVX2;
+    if (__builtin_cpu_supports("fma")) r |= AV_FMA;
+#endif
+    return r;
 }
 
 int32_t av_printerrors(av_module *m)
