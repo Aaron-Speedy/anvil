@@ -5000,6 +5000,24 @@ static char *objname(char const *src)
 }
 
 static void *dlopen_(char const *, int);
+FILE *popen(char const *, char const *);
+int pclose(FILE *);
+
+// A file of the system's compiler and C library (crt1.o, libc.a), or 0.
+static char *sysfile(char const *name)
+{
+    FILE *p = popen(fmt("cc -print-file-name='%s'", name), "r");
+    char buf[4096];
+    if (!p) return 0;
+    char *r = fgets(buf, sizeof buf, p) ? buf : 0;
+    pclose(p);
+    if (!r || r[0] != '/') return 0;   // cc echoes the name when it finds nothing
+    r[strcspn(r, "\n")] = 0;
+    FILE *t = fopen(r, "rb");
+    if (!t) return 0;
+    fclose(t);
+    return xstrdup(r, strlen(r));
+}
 
 static uint64_t rdle(unsigned char const *p, int n)
 {
@@ -5130,6 +5148,9 @@ int main(int argc, char **argv)
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
     char *out = 0;
     int compileonly = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
+    int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
+    int shared = 0, pic = 0;
+    char *sonm = 0;
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -5158,6 +5179,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
+        else if (!strcmp(a, "-shared")) shared = pic = 1;
+        else if (!strcmp(a, "-fPIC") || !strcmp(a, "-fpic")) pic = 1;
+        else if (!strcmp(a, "-fno-PIC") || !strcmp(a, "-fno-pic")) pic = 0;
         else if (!strcmp(a, "-r")) relocatable = 1;
         else if (!strcmp(a, "-nostdlib") || !strcmp(a, "-nostartfiles")) nostart = 1;
         else if (!strncmp(a, "-l", 2)) {
@@ -5172,6 +5196,21 @@ int main(int argc, char **argv)
             if (!found || endswith(found, ".so")) push(&libs, l);
         }
         else if (!strncmp(a, "-L", 2)) push(&ldirs, a[2] ? a + 2 : argv[++i]);
+        else if (!strncmp(a, "-Wl,", 4)) {   // the linker options avcc knows
+            for (char *o = a + 4; *o;) {
+                size_t n = strcspn(o, ",");
+                if (n == 11 && !strncmp(o, "--as-needed", n)) asneeded = 1;
+                if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
+                if ((n == 7 && !strncmp(o, "-soname", n)) || (n == 2 && !strncmp(o, "-h", n))) {
+                    o += n + (o[n] == ',');
+                    n = strcspn(o, ",");
+                    sonm = xstrdup(o, n);
+                } else if (n > 8 && !strncmp(o, "-soname=", 8)) {
+                    sonm = xstrdup(o + 8, n - 8);
+                }
+                o += n + (o[n] == ',');
+            }
+        }
         else if (!strncmp(a, "-I", 2) || !strncmp(a, "-D", 2) || !strncmp(a, "-U", 2)) {
             push(&ppargs, a);
             if (!a[2] && i + 1 < argc) push(&ppargs, argv[++i]);
@@ -5311,6 +5350,7 @@ int main(int argc, char **argv)
         M = av_new(&aa);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
         av_cpu(M, cpufeat);
+        av_pic(M, pic || shared);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
@@ -5388,7 +5428,7 @@ int main(int argc, char **argv)
                           AV_ARGS(fn, av_int(f, AV_PTR, 0), av_int(f, AV_PTR, 0))));
         av_symflags(rt, AV_S("atexit"), AV_WEAK);
         objbytes[nob] = av_object(&aa, rt);
-        if (objbytes[nob].data && !isstatic) nob++;
+        if (objbytes[nob].data && !isstatic && !shared) nob++;
     }
     if (run) {
         dlopen_("libm.so.6", 0x102);
@@ -5416,30 +5456,68 @@ int main(int argc, char **argv)
         fflush(0);
         exit(r);
     }
-    // static against the system's C library: glibc's libc.a needs IFUNC
-    // resolution and static TLS setup, which the system linker does
+    // static against the system's C library, as gcc -static links it: the C
+    // library's start files and archives
     if (isstatic && !nostart && !run) {
-        char *dir = fmt("%s.avcc-static", out ? out : "a.out");
-        char *cmd = fmt("mkdir -p '%s' && cc -static -o '%s'", dir, out ? out : "a.out");
-        for (int k = 0; k <= ncomp; k++) {
-            av_str o = k < ncomp ? objbytes[k] : av_object(&aa, last);
-            if (!o.data) return av_printerrors(last) ? 1 : 1;
-            char *name = fmt("%s/%d.o", dir, k);
-            if (system(fmt("mkdir -p '%s'", dir)) || !av_writefile(name, o, 0)) {
-                fprintf(stderr, "avcc: cannot write %s\n", name);
+        static char const *const pre[] = {"crt1.o", "crti.o"}, *const post[] = {"libgcc.a",
+            "libgcc_eh.a", "libc.a", "libm.a", "crtn.o"};
+        av_str *all = xalloc(sizeof(av_str) * (size_t)(nob + libs.n + 8));
+        int n = 0;
+        for (int k = 0; k < 2 + nob + libs.n + 5; k++) {
+            char *f;
+            char const *what = k < 2 ? pre[k] : k >= 2 + nob + libs.n ? post[k - 2 - nob - libs.n] : "";
+            if (k < 2) f = sysfile(pre[k]);
+            else if (k < 2 + nob) { all[n++] = objbytes[k - 2]; continue; }
+            else if (k < 2 + nob + libs.n) {   // -l: a static library
+                char *l = libs.v[k - 2 - nob];
+                if (!strcmp(l, "c") || !strcmp(l, "m")) continue;
+                f = 0;
+                for (int d = 0; d < ldirs.n && !f; d++) {
+                    char *p = fmt("%s/lib%s.a", ldirs.v[d], l);
+                    FILE *t = fopen(p, "rb");
+                    if (t) { fclose(t); f = p; }
+                }
+                if (!f) f = sysfile(fmt("lib%s.a", l));
+                what = fmt("lib%s.a", l);
+            } else {
+                f = sysfile(what);
+            }
+            if (!f) {
+                fprintf(stderr, "avcc: cannot find %s for -static\n", what);
                 return 1;
             }
-            cmd = fmt("%s '%s'", cmd, name);
+            av_str b = av_readfile(&aa, f);
+            if (!b.data) {
+                fprintf(stderr, "avcc: cannot read %s\n", f);
+                return 1;
+            }
+            // a linker script (glibc's libm.a): the archives in its GROUP
+            int nin = 0;
+            for (ptrdiff_t i = 0; b.len > 8 && memcmp(b.data, "!<arch>\n", 8) && i + 2 < b.len; i++) {
+                if (b.data[i] != '/' || (i && !strchr(" \t(", b.data[i - 1]))) continue;
+                ptrdiff_t e = i;
+                while (e < b.len && !strchr(" \t\n)", b.data[e])) e++;
+                char *path = xstrdup(b.data + i, (size_t)(e - i));
+                if (!endswith(path, ".a") && !endswith(path, ".o")) continue;
+                all = realloc(all, sizeof(av_str) * (size_t)(nob + libs.n + 8 + ++nin));
+                all[n] = av_readfile(&aa, path);
+                if (!all[n++].data) {
+                    fprintf(stderr, "avcc: cannot read %s (from %s)\n", path, f);
+                    return 1;
+                }
+                i = e;
+            }
+            if (!nin) all[n++] = b;
         }
-        for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
-        for (int k = 0; k < ldirs.n; k++) cmd = fmt("%s '-L%s'", cmd, ldirs.v[k]);
-        for (int k = 0; k < libs.n; k++) cmd = fmt("%s '-l%s'", cmd, libs.v[k]);
-        int r = system(fmt("%s -lm", cmd));
-        system(fmt("rm -rf '%s'", dir));
-        return r != 0;
+        objbytes = all;
+        nob = n;
+        nostart = 1;
     }
     av_linkopts lo = {0};
     lo.nodynamic = isstatic;
+    lo.asneeded = asneeded;
+    lo.shared = shared;
+    if (sonm) lo.soname = avs(sonm);
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;
     lo.nobjs = nob;
