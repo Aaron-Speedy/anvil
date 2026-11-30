@@ -412,6 +412,9 @@ static av_type rect(cp_type *t, cp_node *where)
     }
     int64_t size = t->size > 0 ? t->size : 0;
     int32_t align = (int32_t)(t->align > 0 ? t->align : 1);
+    cp_type *et = t;
+    while (et && et->kind == CP_T_ARRAY) et = ST(et->base);
+    if (isvec(et) && align > 16 && et->align == align) align = 16;   // as gcc without AVX (and anvil's stack)
     if (av_sizeof(M, r) > size && t->kind != CP_T_ARRAY) {
         r = av_opaque(M, size, align);   // packed or odd layouts
     }
@@ -1131,8 +1134,13 @@ static LV lval0(cp_node *e)
         if (isvec(a->ty) || isvec(b->ty)) {   // a vector's lane
             if (!isvec(a->ty)) { cp_node *t = a; a = b; b = t; }
             av_val base = addr(a);
+            int64_t k, es = ST(ST(a->ty)->base)->size;
+            if (b->isconst == 1 && cp_constint(b, &k)) {   // a constant lane: a constant offset
+                lv.p = av_add(F, base, I64(k * es));
+                return lv;
+            }
             av_val i = isuns(b->ty) ? av_ucast(F, AV_I64, rval(b)) : av_cast(F, AV_I64, rval(b));
-            lv.p = av_add(F, base, av_mul(F, i, I64(ST(ST(a->ty)->base)->size)));
+            lv.p = av_add(F, base, av_mul(F, i, I64(es)));
             return lv;
         }
         if (!isptr(a->ty) && !isarr(a->ty)) { cp_node *t = a; a = b; b = t; }
@@ -1447,8 +1455,80 @@ static av_val vlane(av_val x, cp_type *xt, int i, cp_type *et)
     return cvt(av_load(F, sty(xe, 0), av_add(F, x, I64(i*es))), xe, et, 0);
 }
 
+// A vector anvil keeps in registers: 16 or 32 bytes of integer lanes up
+// to 8 bytes, or of floats or doubles. Its operations are anvil's; values
+// are still handled by address (a local holds each result).
+static int regvec(cp_type *t)
+{
+    t = ST(t);
+    if (!isvec(t) || (t->size != 16 && t->size != 32)) return 0;
+    cp_type *b = ST(t->base);
+    if (isflt(b)) return !iscplx(b) && (b->size == 4 || b->size == 8);
+    return isint(b) && !isbool(b) && b->size <= 8;
+}
+
+static av_val vput(av_val v, cp_type *t, cp_node *e)
+{
+    av_val r = av_local(F, rect(t, e));
+    av_store(F, r, v);
+    return r;
+}
+
+// x as a vector of type vt: loaded, or a scalar (of C type xt) in every lane
+static av_val vval(av_val x, cp_type *xt, cp_type *vt, cp_node *e)
+{
+    if (isvec(xt)) return av_load(F, rect(vt, e), x);
+    cp_type *et = ST(ST(vt)->base);
+    return av_splat(F, rect(vt, e), cvt(x, xt, et, e));
+}
+
+// the lanes of a constant vector: a compound literal of constants
+static int vconsts(cp_node *e, int32_t *k, int n)
+{
+    while (e && e->kind == CP_E_CAST) e = e->a;
+    if (!e || e->kind != CP_E_COMPOUND || !e->a || e->a->kind != CP_E_INITLIST) return 0;
+    int i = 0;
+    for (cp_node *it = e->a->list; it; it = it->next, i++) {
+        int64_t v;
+        if (i >= n || it->b || !it->a || it->a->kind == CP_E_INITLIST || !it->a->isconst || !cp_constint(it->a, &v)) return 0;
+        k[i] = (int32_t)v;
+    }
+    for (; i < n; i++) k[i] = 0;
+    return 1;
+}
+
+static av_val rvbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_type *rt, cp_node *e)
+{
+    cp_type *vt = isvec(xt) ? ST(xt) : ST(yt);   // the operands' vector type
+    int uns = isuns(ST(vt->base)), flt = isflt(ST(vt->base));
+    av_val a = vval(x, xt, vt, e), r;
+    if ((op == CP_SHL || op == CP_SHR) && !isvec(yt)) {   // one count for every lane
+        av_val c = !yt ? y : isuns(yt) ? av_ucast(F, AV_I64, y) : av_cast(F, AV_I64, y);
+        r = op == CP_SHL ? av_shl(F, a, c) : uns ? av_ushr(F, a, c) : av_shr(F, a, c);
+        return vput(r, rt, e);
+    }
+    av_val b = vval(y, yt, vt, e);
+    switch (op) {
+    case CP_PLUS: r = av_add(F, a, b); break;
+    case CP_MINUS: r = av_sub(F, a, b); break;
+    case CP_STAR: r = av_mul(F, a, b); break;
+    case CP_SLASH: r = uns && !flt ? av_udiv(F, a, b) : av_div(F, a, b); break;
+    case CP_PERCENT: r = uns ? av_urem(F, a, b) : av_rem(F, a, b); break;
+    case CP_AMP: r = av_and(F, a, b); break;
+    case CP_OR: r = av_or(F, a, b); break;
+    case CP_XOR: r = av_xor(F, a, b); break;
+    case CP_SHL: r = av_shl(F, a, b); break;
+    case CP_SHR: r = uns ? av_ushr(F, a, b) : av_shr(F, a, b); break;
+    default: r = av_cmp(F, cmpop(op, uns && !flt), a, b); break;
+    }
+    return vput(r, rt, e);
+}
+
 static av_val vbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_type *rt, cp_node *e)
 {
+    if (regvec(rt) && (!isvec(xt) || regvec(xt)) && (!isvec(yt) || regvec(yt))) {
+        return rvbinop(op, x, xt, y, yt, rt, e);
+    }
     rt = ST(rt);
     int64_t es;
     int n = vlanes(rt, &es);
@@ -1474,6 +1554,10 @@ static av_val vbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_ty
 
 static av_val vunop(int op, av_val x, cp_type *t, cp_node *e)
 {
+    if (regvec(t) && (op == CP_MINUS || op == CP_TILDE)) {
+        av_val a = av_load(F, rect(t, e), x);
+        return vput(op == CP_MINUS ? av_neg(F, a) : av_not(F, a), t, e);
+    }
     int64_t es;
     int n = vlanes(t, &es);
     cp_type *et = ST(ST(t)->base);
@@ -2254,8 +2338,52 @@ static av_val builtin(cp_node *e, int *done)
             return cvt(cnew(a0->ty, re, av_neg(F, im)), a0->ty, e->ty, e);
         }
     }
+    if (namedis(c, "__builtin_shufflevector") && a0 && a1 && isvec(e->ty)) {
+        // constant indices; -1 (any lane) as 0
+        cp_type *rt = ST(e->ty);
+        int64_t es;
+        int n = vlanes(rt, &es), na = vlanes(a0->ty, &es);
+        int32_t ix[64];
+        int k = 0, ok = n <= 64;
+        for (cp_node *x = a1->next; x && k < n && ok; x = x->next) {
+            int64_t v;
+            ok = x->isconst && cp_constint(x, &v) && v >= -1 && v < 2*na;
+            ix[k++] = (int32_t)v;
+        }
+        ok &= k == n;
+        if (!ok) {
+            error(e, "__builtin_shufflevector needs constant lane indices");
+            *done = 1;
+            return av_local(F, rect(rt, e));
+        }
+        av_val x = rval(a0), y = rval(a1);
+        *done = 1;
+        if (regvec(a0->ty) && regvec(rt)) {
+            av_type vt = rect(a0->ty, e);
+            return vput(av_shuffle(F, av_load(F, vt, x), av_load(F, vt, y), n, ix), rt, e);
+        }
+        av_val r = av_local(F, rect(rt, e));
+        for (int i = 0; i < n; i++) {
+            av_val src = ix[i] >= na ? y : x;
+            av_type vt = sty(ST(rt->base), e);
+            av_val v = ix[i] < 0 ? av_int(F, AV_I64, 0) : av_load(F, vt, av_add(F, src, I64((ix[i] % na) * es)));
+            if (ix[i] < 0) v = isflt(ST(rt->base)) ? av_float(F, vt, 0) : av_int(F, vt, 0);
+            av_store(F, av_add(F, r, I64(i*es)), v);
+        }
+        return r;
+    }
     if (namedis(c, "__builtin_shuffle") && a0 && a1 && isvec(e->ty)) {
         cp_node *mk = a2 ? a2 : a1;   // (a, mask) or (a, b, mask)
+        int32_t ix[64];
+        int64_t es0;
+        int n0 = vlanes(e->ty, &es0), na0 = vlanes(a0->ty, &es0);
+        if (regvec(a0->ty) && regvec(e->ty) && n0 <= 64 && vconsts(mk, ix, n0)) {   // a constant mask
+            for (int i = 0; i < n0; i++) ix[i] &= a2 ? 2*na0 - 1 : na0 - 1;
+            av_type vt = rect(a0->ty, e);
+            av_val x = av_load(F, vt, rval(a0)), y = a2 ? av_load(F, vt, rval(a1)) : AV_NONE;
+            *done = 1;
+            return vput(av_shuffle(F, x, y, n0, ix), e->ty, e);
+        }
         av_val x = rval(a0), y = a2 ? rval(a1) : AV_NONE, mv = rval(mk);
         cp_type *rt = ST(e->ty), *et = ST(rt->base), *mt_ = ST(ST(mk->ty)->base);
         int64_t es, ms;
@@ -2285,9 +2413,15 @@ static av_val builtin(cp_node *e, int *done)
         av_val x = rval(a0);
         int64_t es;
         int n = vlanes(rt, &es);
+        *done = 1;
+        if (regvec(rt) && regvec(a0->ty)) {   // lane for lane, as the scalar conversions
+            cp_type *fe = ST(ST(a0->ty)->base);
+            av_val v = av_load(F, rect(a0->ty, e), x);
+            int u = isflt(fe) ? isuns(et) : isuns(fe);
+            return vput(u ? av_ucast(F, rect(rt, e), v) : av_cast(F, rect(rt, e), v), rt, e);
+        }
         av_val r = av_local(F, rect(rt, e));
         for (int i = 0; i < n; i++) av_store(F, av_add(F, r, I64(i*es)), vlane(x, a0->ty, i, et));
-        *done = 1;
         return r;
     }
     if (namedis(c, "__builtin_complex") && a0 && a1) {

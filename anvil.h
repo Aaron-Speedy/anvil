@@ -3201,6 +3201,18 @@ void av_copy(av_fn *f, av_val dst, av_val src, av_type t)
         av_ferr_(f, "av_copy: bad type %d", t);
         return;
     }
+    if (av_isvec_(t)) {   // a vector: loaded and stored (a register in between)
+        i32 r = av_newval_(f, t, V_REG);
+        av_ins *in = av_emit_(f, O_LOAD);
+        in->type = t;
+        in->dst  = r;
+        in->a    = s;
+        in = av_emit_(f, O_STORE);
+        in->type = t;
+        in->a    = d;
+        in->b    = r;
+        return;
+    }
     av_ins *in = av_emit_(f, O_COPYMEM);
     in->type = t;
     in->a    = d;
@@ -5570,7 +5582,11 @@ static void av_frame_(av_cg *g)
     for (i32 i = 0; i < f->nins && !vec; i++) {
         av_ins *in = &f->ins[i];
         if (in->op == O_VOP) {
-            vec = in->sub == VO_SETLANE || in->sub == VO_SHUF || in->sub == VO_X86
+            av_type t = in->type;
+            i32 ls = in->sub == VO_SETLANE ? av_lsize_(av_vlane_(t)) : 0;
+            b32 fastset = av_vbytes_(t) == 16 && (ls == 2 || ls == 8 || (ls == 4 && !in->imm)
+                                                  || ((g->m->cpu & AV_SSE41) && !av_isflt_(av_vlane_(t))));
+            vec = (in->sub == VO_SETLANE && !fastset) || in->sub == VO_SHUF || in->sub == VO_X86
                || ((in->sub == VO_SHL || in->sub == VO_SHR || in->sub == VO_USHR) && !av_isvec_(f->vals[in->b].type)
                    && f->vals[in->b].kind != V_INT);
         } else if (in->op == O_CALL && av_isvec_(in->type)) {
@@ -7352,6 +7368,19 @@ static void av_genvop_(av_cg *g, av_ins *in)
             av_ldi_(g, RAX, in->b);
             if (ls == 2) av_vic_(g, VX(0x66, 1, 0xc4), 0, 0, d, x, av_R_(RAX), (i32)in->imm);
             else av_vic_(g, VX(0x66, 3, ls == 1 ? 0x20 : 0x22), ls == 8, 0, d, x, av_R_(RAX), (i32)in->imm);
+            av_vst_(g, in->dst, 0, d, 0);
+            return;
+        }
+        if (av_vbytes_(t) == 16 && (ls == 8 || (ls == 4 && !in->imm))) {   // movq + movsd/movss or punpcklqdq
+            i32 d = av_vdst_(g, in->dst, 0, XMM13);
+            i32 x = av_vrin_(g, in->a, 0, XMM15, 0);
+            if (flt) av_ldf_(g, XMM14, in->b);
+            else {
+                av_ldi_(g, RAX, in->b);
+                av_movqx_(a, ls == 8, XMM14, av_R_(RAX));
+            }
+            if (in->imm) av_vic_(g, VX(0x66, 1, 0x6c), 0, 0, d, x, av_R_(XMM14), -1);   // punpcklqdq
+            else av_vic_(g, VX(ls == 8 ? 0xf2 : 0xf3, 1, 0x10), 0, 0, d, x, av_R_(XMM14), -1);   // movsd/movss merge
             av_vst_(g, in->dst, 0, d, 0);
             return;
         }
@@ -10252,6 +10281,7 @@ static i32 av_onew_(av_opt *o, u8 op)
     in->op = op;
     return f->nins - 1;
 }
+
 
 static b32 av_x86pure_(av_ins *in) { (void)in; return 1; }
 

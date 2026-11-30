@@ -235,7 +235,7 @@ of `cparse.h`.
 | `_Atomic`, `<stdatomic.h>`, `__atomic_*`, `__sync_*`, `__c11_atomic_*` | yes, real atomics | atomics.c |
 | `_Complex` float, double, long double, integer complex; `__real__`, `__imag__`, `~` | yes (complex long double returns in st0/st1 as gcc) | complex.c |
 | `__int128` | yes | int128.c |
-| GNU vectors (`vector_size`), `__builtin_shuffle`, `__builtin_convertvector` | yes, lane by lane; one xmm register in calls | vector.c |
+| GNU vectors (`vector_size`), `__builtin_shuffle`, `__builtin_shufflevector`, `__builtin_convertvector` | yes: vector registers, lane by lane where the CPU has no instruction; passed as C does | vector.c |
 | x86 SIMD intrinsics (`__builtin_ia32_*`, `<immintrin.h>`) | no: would need AVX code generation | cparse simd.c fails |
 | nested functions: calls, static chain, deep nesting | yes | nested.c |
 | nested function addresses (trampolines) | yes: a per-thread pool of executable pages | nested.c |
