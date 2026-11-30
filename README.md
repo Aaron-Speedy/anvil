@@ -79,8 +79,14 @@ I/O, and the JIT (mmap, dlsym).
 - An x86-64 encoder, a linear-scan register allocator, and a linker for
   executables: static, or dynamic with an interpreter, GOT, PLT and
   DT_NEEDED. It links objects made by gcc and pulls members from `.a`
-  archives, checks imports against the shared libraries, and writes
-  `.eh_frame_hdr`.
+  archives, checks imports against the shared libraries (given their
+  contents: then data that gcc's code reaches without the GOT is copied
+  into the executable, and function addresses are PLT entries, as ld
+  does), and writes `.eh_frame_hdr`. It also makes shared libraries
+  (position-independent code, exported symbols, thread-locals by initial
+  or general dynamic access), and `av_pic` makes objects for
+  `gcc -shared`. Static executables link against glibc's `libc.a`
+  (IFUNCs through IRELATIVE relocations, static TLS).
 - A JIT with thread-local storage and unwind information registered, so
   backtraces and exceptions cross JIT code.
 - DWARF line tables, functions, variables and types (a small optional API
@@ -133,16 +139,18 @@ and leaves out the frame pointer where nothing needs it. See
 - An AFL harness for the API and the object reader (`fuzz/`), with crash
   inputs kept as regressions.
 - gdb sessions: breakpoints, backtraces, stepping, locals.
+- The linker on gcc's objects and glibc (`tests/link.sh`, through avcc).
 
 ## A C compiler
 
 `cc/avcc.c` is a C compiler made of [cparse](../cparse) as the front end
 and anvil as the back end, to show what the API takes. It compiles with
-system headers and gcc-like flags, to objects, executables, or straight
-into memory with `-run`:
+system headers and gcc-like flags, to objects, executables, shared
+libraries, or straight into memory with `-run`:
 
     cc -O2 -o avcc cc/avcc.c -lm
     ./avcc -g -o prog main.c util.c
+    ./avcc -shared -o libx.so x.c
     ./avcc -run prog.c arg1 arg2
 
 It builds real projects and runs their own tests (see `cc/CORPUS.md`:
@@ -166,10 +174,10 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
 - One target: x86-64 Linux, System V ABI, ELF.
 - No AVX code generation, so x86 SIMD intrinsics (`__builtin_ia32_*`)
   are not compiled; GNU vector code is, lane by lane.
-- Static executables cannot use glibc (it needs IFUNC relocations); musl
-  built by avcc links statically (`avcc -static -nostdlib crt1.o ...
-  libc.a`).
-- No shared library output (`-shared`).
+- The JIT does not take IFUNCs or general dynamic thread-locals from gcc
+  objects, and code that reaches shared library data without the GOT
+  (gcc's default objects) only if the data is within 2 GB of the JIT's
+  memory; `-fPIC` objects always load.
 - Inline assembly takes integer and memory operands, not x87 or SSE
   register operands; MSVC `__asm` blocks are not compiled.
 - In optimized code, variables kept in registers have no debug locations
