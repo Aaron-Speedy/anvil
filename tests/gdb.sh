@@ -1,17 +1,19 @@
 #!/bin/sh
 # Debug info under gdb: breakpoints by line and function, backtraces,
 # stepping, arguments, locals and a struct, for an executable linked by
-# anvil and the same object linked by cc.
+# anvil, the same object linked by cc, and the code run in the JIT.
 cd "$(dirname "$0")/.." || exit 1
 command -v gdb > /dev/null || { echo "gdb tests: skipped (no gdb)"; exit 0; }
 T=${TMPDIR:-/tmp}/anvil-gdb.$$
 mkdir -p $T
 cc -std=c99 -w -o $T/mk tests/dbg.c && $T/mk $T || { echo "gdb tests: build failed"; exit 1; }
 cc -o $T/dbg-cc $T/dbg.o || exit 1
+cc -std=c99 -w -DDBG_JIT -o $T/dbg-jit tests/dbg.c || exit 1
 fail=0
 check() {   # exe, description, gdb commands; expected patterns on stdin
     exe=$1; what=$2; shift 2
-    printf 'set debuginfod enabled off\nset pagination off\n%s\n' "$@" > $T/cmd
+    printf 'set debuginfod enabled off\nset pagination off\nset breakpoint pending on\nset args %s\n' "$T" > $T/cmd
+    printf '%s\n' "$@" >> $T/cmd
     gdb -batch -nx -x $T/cmd $exe > $T/out 2>&1
     while read -r pat; do
         if ! grep -q -- "$pat" $T/out; then
@@ -22,7 +24,7 @@ check() {   # exe, description, gdb commands; expected patterns on stdin
         fi
     done
 }
-for exe in $T/dbg $T/dbg-cc; do
+for exe in $T/dbg $T/dbg-cc $T/dbg-jit; do
 check $exe "break by function, backtrace, args" "break square" "run" "bt" "info locals" <<'P'
 Breakpoint 1, square (x=0) at .*dbg.c:3
 #1 .* sum (n=4) at .*dbg.c:11

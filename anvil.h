@@ -12569,7 +12569,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 {
     out->m = m;
     out->jit = jit;
-    out->debug = m->nfiles > 0 && !jit;
+    out->debug = m->nfiles > 0;   // the JIT's goes to gdb (the hosted layer)
     for (av_fn *f = m->fns; f; f = f->next) {
         if (f->nctl) {
             static char const *names[] = {"av_if", "av_else", "av_loop", "av_switch"};
@@ -14799,7 +14799,145 @@ struct av_jit {
     void     *mem;
     size_t    size;
     void     *ehframe;   // registered with the unwinder
+    struct av_gdbentry *gdb;   // registered with gdb
 };
+
+// gdb's JIT interface: gdb puts a breakpoint in __jit_debug_register_code
+// and reads the in-memory ELF files listed in __jit_debug_descriptor (weak:
+// another JIT in the program may define them too).
+struct av_gdbentry {
+    struct av_gdbentry *next, *prev;
+    char const *file;
+    uint64_t    size;
+};
+struct av_gdbdesc {
+    uint32_t version, action;
+    struct av_gdbentry *relevant, *first;
+};
+#if defined(__GNUC__) || defined(__clang__)
+#  define AV_WEAKFN __attribute__((weak, noinline))
+#  define AV_WEAKDATA __attribute__((weak))
+#else
+#  define AV_WEAKFN
+#  define AV_WEAKDATA
+#endif
+void __jit_debug_register_code(void);
+extern struct av_gdbdesc __jit_debug_descriptor;
+static volatile int av_gdbsink_;
+AV_WEAKFN void __jit_debug_register_code(void) { av_gdbsink_ = 0; }
+AV_WEAKDATA struct av_gdbdesc __jit_debug_descriptor = {1, 0, 0, 0};
+static pthread_mutex_t av_gdblock_ = PTHREAD_MUTEX_INITIALIZER;
+
+// An ELF file for gdb: the image's code as a section at its address, its
+// symbols, .eh_frame and the relocated DWARF.
+static struct av_gdbentry *av_gdbregister_(av_image *L, u8 *mem)
+{
+    av_module *m = L->m;
+    b32 dbg = 0;
+    for (i32 k = LS_NALLOC; k < L->nsecs; k++) dbg |= L->secs[k].b.len > 0;
+    if (!dbg) return 0;
+    av_arena a = av_newarena(1 << 16);
+    av_arena *save = m->arena;
+    m->arena = &a;
+    if (setjmp(m->jb)) {
+        m->arena = save;
+        av_freechain(&a);
+        return 0;
+    }
+    av_buf o = {0}, sh = {0}, shstr = {0}, sym = {0}, str = {0};
+    av_putz_(m, &o, 64);
+    av_put1_(m, &shstr, 0);
+    av_put1_(m, &str, 0);
+    av_putz_(m, &sh, 64);
+    av_putz_(m, &sym, 24);
+    u64 text = (u64)(uintptr_t)mem + L->secs[LS_TEXT].addr;
+    // 1: .text, no bits
+    av_shdr_(m, &sh, av_strtab_(m, &shstr, S(".text")), SHT_NOBITS, SHF_ALLOC|SHF_EXECINSTR, text, 0,
+             (u64)L->secs[LS_TEXT].b.len, 0, 0, 16, 0);
+    i32 nsh = 2;
+    av_lsec *eh = &L->secs[LS_EHFRAME];
+    if (eh->b.len) {
+        av_shdr_(m, &sh, av_strtab_(m, &shstr, S(".eh_frame")), SHT_PROGBITS, SHF_ALLOC,
+                 (u64)(uintptr_t)mem + eh->addr, (u64)o.len, (u64)eh->b.len, 0, 0, 8, 0);
+        av_put_(m, &o, mem + eh->addr, eh->b.len);   // as placed: relocated
+        nsh++;
+    }
+    for (i32 k = LS_NALLOC; k < L->nsecs; k++) {
+        av_lsec *d = &L->secs[k];
+        if (!d->b.len) continue;
+        av_shdr_(m, &sh, av_strtab_(m, &shstr, d->name), SHT_PROGBITS, 0, 0, (u64)o.len,
+                 (u64)d->b.len, 0, 0, 1, 0);
+        av_put_(m, &o, d->b.data, d->b.len);
+        nsh++;
+    }
+    // functions, as symbols of .text
+    i32 nsym = 1;
+    for (i32 oi = 0; oi < L->nobjs; oi++) {
+        av_obj *ob = &L->objs[oi];
+        for (i32 si = 1; si < ob->nsyms; si++) {
+            av_osym *x = &ob->syms[si];
+            if (x->type != STT_FUNC || x->sec <= 0 || av_secdropped_(ob, x->sec) || !x->name.len) continue;
+            if (ob->secs[x->sec].out != LS_TEXT) continue;
+            av_putle_(m, &sym, av_strtab_(m, &str, x->name), 4);
+            av_put1_(m, &sym, STB_GLOBAL << 4 | STT_FUNC);
+            av_put1_(m, &sym, 0);
+            av_putle_(m, &sym, 1, 2);
+            av_putle_(m, &sym, (u64)(uintptr_t)mem + av_symaddr2_(L, oi, si), 8);
+            av_putle_(m, &sym, (u64)x->size, 8);
+            nsym++;
+        }
+    }
+    while (o.len % 8) av_put1_(m, &o, 0);
+    av_shdr_(m, &sh, av_strtab_(m, &shstr, S(".symtab")), SHT_SYMTAB, 0, 0, (u64)o.len,
+             (u64)sym.len, (u32)nsh + 1, 1, 8, 24);
+    av_put_(m, &o, sym.data, sym.len);
+    av_shdr_(m, &sh, av_strtab_(m, &shstr, S(".strtab")), SHT_STRTAB, 0, 0, (u64)o.len,
+             (u64)str.len, 0, 0, 1, 0);
+    av_put_(m, &o, str.data, str.len);
+    u32 shn = av_strtab_(m, &shstr, S(".shstrtab"));
+    av_shdr_(m, &sh, shn, SHT_STRTAB, 0, 0, (u64)o.len, (u64)shstr.len, 0, 0, 1, 0);
+    av_put_(m, &o, shstr.data, shstr.len);
+    nsh += 3;
+    while (o.len % 8) av_put1_(m, &o, 0);
+    iz shoff = o.len;
+    av_put_(m, &o, sh.data, sh.len);
+    av_buf hdr = {0};
+    av_ehdr_(m, &hdr, 2, 0, 0, 0, (u64)shoff, (u16)nsh, (u16)(nsh - 1));   // ET_EXEC: addresses as they are
+    av_cpy_(o.data, hdr.data, 64);
+    m->arena = save;
+    (void)nsym;
+    struct av_gdbentry *e = (struct av_gdbentry *)malloc(sizeof(*e) + (size_t)o.len);
+    if (e) {
+        av_cpy_(e + 1, o.data, o.len);
+        e->file = (char const *)(e + 1);
+        e->size = (uint64_t)o.len;
+        pthread_mutex_lock(&av_gdblock_);
+        e->prev = 0;
+        e->next = __jit_debug_descriptor.first;
+        if (e->next) e->next->prev = e;
+        __jit_debug_descriptor.first = e;
+        __jit_debug_descriptor.relevant = e;
+        __jit_debug_descriptor.action = 1;   // register
+        __jit_debug_register_code();
+        pthread_mutex_unlock(&av_gdblock_);
+    }
+    av_freechain(&a);
+    return e;
+}
+
+static void av_gdbunregister_(struct av_gdbentry *e)
+{
+    if (!e) return;
+    pthread_mutex_lock(&av_gdblock_);
+    if (e->prev) e->prev->next = e->next;
+    else __jit_debug_descriptor.first = e->next;
+    if (e->next) e->next->prev = e->prev;
+    __jit_debug_descriptor.relevant = e;
+    __jit_debug_descriptor.action = 2;   // unregister
+    __jit_debug_register_code();
+    pthread_mutex_unlock(&av_gdblock_);
+    free(e);
+}
 
 // The unwinder (libgcc_s) learns about JIT code through __register_frame,
 // so exceptions, backtrace() and debuggers can walk through it.
@@ -14923,6 +15061,7 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
     j->mem  = mem;
     j->size = size;
     j->ehframe = 0;
+    j->gdb  = av_gdbregister_(img, (u8 *)mem);
     if (img->secs[LS_EHFRAME].b.len > 4) {
         void (*reg)(void *) = av_unwindfn_("__register_frame");
         if (reg) {
@@ -14972,6 +15111,8 @@ void av_jit_free(av_jit *j)
         if (dereg) dereg(j->ehframe);
         j->ehframe = 0;
     }
+    if (j) av_gdbunregister_(j->gdb);
+    if (j) j->gdb = 0;
     if (j && j->mem) munmap(j->mem, j->size);
     if (j) j->mem = 0;
 }
