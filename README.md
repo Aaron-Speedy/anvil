@@ -189,6 +189,8 @@ sense on Linux. `cc/CORPUS.md` has the coverage table.
   (gcc's default objects) only if the data is within 2 GB of the JIT's
   memory; `-fPIC` objects always load.
 - Inline assembly takes integer and memory operands, not x87 or SSE
-  register operands; MSVC `__asm` blocks are not compiled.
+  register operands. avcc compiles MSVC `__asm` blocks in Intel syntax
+  for anvil's assembler (registers, `[base+index*scale+disp]`, integer
+  and pointer variables, labels), not MASM's directives.
 - In optimized code, variables of inlined functions have no debug
   locations (there are no inlined-subroutine entries).
