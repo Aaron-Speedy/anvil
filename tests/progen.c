@@ -13,7 +13,8 @@
 //
 // With ANVIL_TARGET=aarch64 the anvil half is for AArch64 and the C half
 // freestanding (for clang --target=aarch64, with tests/a64rt.c's printf);
-// x links any number of objects.
+// x links any number of objects. With ANVIL_TARGET=win64 it is for Windows
+// (a COFF object; x links a PE executable).
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -561,6 +562,7 @@ int main(int argc, char **argv)
     char const *tgt = getenv("ANVIL_TARGET");
     int a64 = tgt && !strcmp(tgt, "aarch64");
     if (a64) av_target(M, AV_AARCH64);
+    if (tgt && !strcmp(tgt, "win64")) av_target(M, AV_X86_64_WIN);
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
     if (getenv("ANVIL_OPTSTOP")) av_optstop_ = atoi(getenv("ANVIL_OPTSTOP"));
     if (getenv("ANVIL_OPTBITS")) av_optbits_ = atoi(getenv("ANVIL_OPTBITS"));
