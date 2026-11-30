@@ -3246,12 +3246,39 @@ bitfield:
 
 
 // a static object: returns its symbol name (made up if name is null)
+// measures an initializer: c->size becomes the end of the last byte written
+static void mfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v)
+{
+    (void)boff; (void)bw;
+    t = ST(t);
+    int64_t n = t->size > 0 ? t->size : 0;
+    if (isarr(t) && isstrlit(v)) {
+        while (v->kind != CP_E_STRING) v = v->a;
+        if (t->size <= 0) n = v->sval.len;
+    } else if (isrec(t)) {
+        cp_node *x = v;
+        while (x->kind == CP_E_UNARY && x->op == CP_K_EXTENSION) x = x->a;
+        if (x->kind == CP_E_COMPOUND) {
+            initval(c, t, off, -1, 0, x->a);
+            return;
+        }
+    }
+    if (off + n > c->size) c->size = off + n;
+}
+
 static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *name)
 {
     t = ST(t);
     int64_t size = t->size;
     if (size < 0 && isarr(t)) size = ST(t->base)->size > 0 ? ST(t->base)->size : 1;
     if (size < 0) size = 0;
+    Mems *ms = init && isrec(t) ? members(t) : 0;
+    if (ms && ms->n && isarr(ms->m[ms->n - 1].t) && ST(ms->m[ms->n - 1].t)->size <= 0) {
+        // a flexible array member initialized (GNU C): the object grows
+        InitCtx m = {mfn, AV_NONE, 0, size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
+        initval(&m, t, 0, -1, 0, init);
+        size = m.size;
+    }
     if (!name) name = fmt(".Lc%d", nanon++);
     InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
     if (init) initval(&c, t, 0, -1, 0, init);
