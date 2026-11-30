@@ -1,4 +1,4 @@
-// anvil.h: a compiler back end for x86-64 and AArch64 Linux
+// anvil.h: a compiler back end for x86-64 and AArch64 Linux, and Windows x64
 //
 // Build functions through a small API, then get machine code three ways:
 // run it in process (JIT), write an ELF relocatable object for the system
@@ -11,7 +11,8 @@
 // breakpoints, step, and show backtraces and named variables.
 //
 // Version ANVIL_VERSION (below). Targets: x86-64 (System V ABI) and AArch64
-// (AAPCS64, see av_target), Linux ELF.
+// (AAPCS64, see av_target), Linux ELF; x86-64 Windows (the Win64 ABI, COFF
+// objects, PE executables and DLLs).
 //
 // This is a single-file library. In exactly one translation unit:
 //
@@ -107,9 +108,9 @@ void   *av_alloc(av_arena *, ptrdiff_t size, ptrdiff_t align);
 // type. I32 and I64 are sign-agnostic; operations choose signedness
 // (av_div or av_udiv, av_lt or av_ult). PTR is an untyped pointer; it
 // mixes with I64 in arithmetic and comparisons, and either can be used as
-// an address. AV_VALIST is C's va_list (24 bytes; 32 on AArch64), for use
-// with av_local. AV_F80 is the x87 80-bit float, C's long double (16 bytes
-// in memory; x86-64 only).
+// an address. AV_VALIST is C's va_list (24 bytes; 32 on AArch64, 8 on
+// Windows), for use with av_local. AV_F80 is the x87 80-bit float, C's
+// long double (16 bytes in memory; x86-64 only).
 // AV_I128 is a 128-bit integer (C's __int128), sign-agnostic like I64;
 // division and float conversions call libgcc's helpers (__divti3 and so
 // on, in libgcc_s.so.1).
@@ -183,10 +184,12 @@ void av_pic(av_module *, int32_t on);
 // bytes on AArch64). AArch64 has no x87 type (AV_F80 is an error) and no
 // inline assembly; av_cpu's features are x86's and do not apply.
 //
-// AV_X86_64_WIN is x86-64 Windows (the Win64 ABI, as mingw-w64 gcc): av_object
-// writes a COFF object (.obj, with .pdata/.xdata unwind information for
-// every function) and av_link a PE32+ executable or DLL; see "Windows"
-// below. va_list is a char * there (8 bytes).
+// AV_X86_64_WIN is x86-64 Windows, the Win64 ABI as mingw-w64's gcc has it
+// (long double the x87 type, passed by reference; __int128 returned in
+// xmm0; va_list a char *, 8 bytes): av_object writes a COFF object with
+// .pdata/.xdata unwind information for every function, av_link a PE32+
+// executable or DLL (see av_linkopts). Thread-locals go through the TEB
+// and _tls_index; frames and alloca over a page touch each page. No JIT.
 enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN };
 void av_target(av_module *, int32_t target);
 
@@ -535,6 +538,20 @@ av_str av_object(av_arena *, av_module *);
 // built-in _start calls main(argc, argv, envp) and exits with its result
 // (through __libc_start_main when linked dynamically). For AArch64 only
 // static executables, with a _start that also sets up thread-local storage.
+//
+// Windows (AV_X86_64_WIN): objs are COFF objects, archives (static
+// libraries and import libraries: mingw's libkernel32.a, libmsvcrt.a and
+// the like) and DLLs (their exports are importable). A function from a
+// DLL is called through a thunk the linker makes, its address read from
+// __imp_NAME; data from a DLL only through __imp_NAME. What is still
+// undefined is imported from libs[0] (a DLL name such as "msvcrt.dll"),
+// else an error; libbytes, when given, are those DLLs or their import
+// libraries. The built-in entry gets argc and argv from the C library's
+// __getmainargs, calls __main (anvil's, which runs the constructors,
+// unless an object defines it), main, the destructors, then exit.
+// shared makes a DLL exporting the module's global symbols, named soname.
+// The image is relocatable (base relocations), at 0x140000000 (DLLs
+// 0x180000000), a console program.
 typedef struct {
     av_str const *objs;     // extra .o files, as bytes
     int32_t       nobjs;
@@ -7679,7 +7696,7 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
         {"pause", {0xf3, 0x90}, 2}, {"mfence", {0x0f, 0xae, 0xf0}, 3},
         {"lfence", {0x0f, 0xae, 0xe8}, 3}, {"sfence", {0x0f, 0xae, 0xf8}, 3}, {"nop", {0x90}, 1},
         {"syscall", {0x0f, 0x05}, 2}, {"ud2", {0x0f, 0x0b}, 2}, {"int3", {0xcc}, 1},
-        {"hlt", {0xf4}, 1}, {"cld", {0xfc}, 1}, {"std", {0xfd}, 1},
+        {"hlt", {0xf4}, 1}, {"cld", {0xfc}, 1}, {"std", {0xfd}, 1}, {"fninit", {0xdb, 0xe3}, 2},
         {"xgetbv", {0x0f, 0x01, 0xd0}, 3}, {"cltq", {0x48, 0x98}, 2}, {"cqto", {0x48, 0x99}, 2},
         {"cqo", {0x48, 0x99}, 2}, {"cltd", {0x99}, 1}, {"cdq", {0x99}, 1}, {"leave", {0xc9}, 1},
         {"ret", {0xc3}, 1}, {"clc", {0xf8}, 1}, {"stc", {0xf9}, 1}, {"cmc", {0xf5}, 1}, {"rdpid", {0}, 0},
@@ -7693,6 +7710,11 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
                 return 1;
             }
         }
+    }
+    if (nop == 1 && av_eq_(mn, S("int")) && op[0].kind == AO_IMM && op[0].imm >= 0 && op[0].imm < 256) {
+        if (op[0].imm == 3) av_e1_(a, 0xcc);   // int $3: int3, as assemblers make it
+        else { av_e1_(a, 0xcd); av_e1_(a, op[0].imm); }
+        return 1;
     }
     // size: from a register operand, else from the suffix
     i32 sz = 0;
@@ -8057,14 +8079,21 @@ static void av_genasm_(av_cg *g, av_ins *in, i32 at)
     // the template with operands substituted
     av_buf t = {0};
     av_str tx = r->text;
+    i32 alt = 0;   // in {att|intel}: 1 in the first alternative, 2 in the others
     for (iz i = 0; i < tx.len; i++) {
         char ch = tx.data[i];
+        if (ch == '{' || (alt && (ch == '|' || ch == '}'))) {   // dialect alternatives: AT&T's
+            alt = ch == '{' ? 1 : ch == '|' ? 2 : 0;
+            continue;
+        }
+        if (alt == 2) continue;
         if (ch != '%') {
             av_put1_(m, &t, ch);
             continue;
         }
-        if (i + 1 < tx.len && (tx.data[i + 1] == '%' || tx.data[i + 1] == '=')) {
-            av_put1_(m, &t, '%');
+        if (i + 1 < tx.len && (tx.data[i + 1] == '%' || tx.data[i + 1] == '=' || tx.data[i + 1] == '{'
+                               || tx.data[i + 1] == '|' || tx.data[i + 1] == '}')) {
+            av_put1_(m, &t, tx.data[i + 1] == '=' ? '%' : tx.data[i + 1]);
             i++;
             continue;
         }
@@ -16467,9 +16496,44 @@ static av_str av_coffsec_(av_osec *s, u32 *flags)
         return S(".tls$");
     }
     if (av_eq_(n, S(".rodata"))) return S(".rdata");
-    if (s->type == SHT_INIT_ARRAY) return S(".ctors");
-    if (s->type == SHT_FINI_ARRAY) return S(".dtors");
     return n;
+}
+
+// Constructors and destructors as mingw's runtime and gcc keep them:
+// .init_array(.N) becomes .ctors(.65535-N), .fini_array(.N) .dtors(...),
+// each with its entries reversed (they run last to first)
+static void av_wctors_(av_module *m, av_obj *o)
+{
+    for (i32 i = 1; i < o->nsecs; i++) {
+        av_osec *s = &o->secs[i];
+        if (s->type != SHT_INIT_ARRAY && s->type != SHT_FINI_ARRAY) continue;
+        b32 fini = s->type == SHT_FINI_ARRAY;
+        i64 prio = -1;
+        if (s->name.len > 12 && s->name.data[11] == '.') {
+            prio = 0;
+            for (iz k = 12; k < s->name.len && s->name.data[k] >= '0' && s->name.data[k] <= '9'; k++) {
+                prio = prio * 10 + (s->name.data[k] - '0');
+            }
+        }
+        av_buf nm = {0};
+        av_putstr_(m, &nm, fini ? S(".dtors") : S(".ctors"));
+        if (prio >= 0 && prio <= 65535) {
+            av_put1_(m, &nm, '.');
+            for (i64 d = 10000; d; d /= 10) av_put1_(m, &nm, '0' + (65535 - prio) / d % 10);
+        }
+        s->name = (av_str){(char *)nm.data, nm.len};
+        s->type = SHT_PROGBITS;
+        s->flags = SHF_ALLOC | SHF_WRITE;
+        iz n = s->b.len / 8;
+        for (iz k = 0; k < n / 2; k++) {
+            for (iz b = 0; b < 8; b++) {
+                u8 t = s->b.data[8*k + b];
+                s->b.data[8*k + b] = s->b.data[8*(n - 1 - k) + b];
+                s->b.data[8*(n - 1 - k) + b] = t;
+            }
+        }
+        for (i32 r = 0; r < s->nrels; r++) s->rels[r].off = 8*(n - 1 - s->rels[r].off / 8) + s->rels[r].off % 8;
+    }
 }
 
 // Weak references through the GOT: a pointer each instead (.rdata)
@@ -16502,6 +16566,7 @@ static void av_wrefptrs_(av_module *m, av_obj *o)
 static av_str av_writecoff_(av_module *m, av_obj *o)
 {
     av_wrefptrs_(m, o);
+    av_wctors_(m, o);
     // sections: those with contents (and .text)
     i32 *secmap = NEW(m, o->nsecs, i32);
     i32 nsec = 0;
@@ -16596,7 +16661,16 @@ static av_str av_writecoff_(av_module *m, av_obj *o)
             }
             if (nrel > 0xffff) nrel = 0xffff;
         }
-        AV_CNAME(&sh, name);
+        if (name.len <= 8) {
+            AV_CNAME(&sh, name);
+        } else {   // "/123": the offset in the string table, in decimal
+            char d[8] = "/";
+            i32 nd = 1;
+            for (i64 v = strtab.len, p10 = 1000000; p10; p10 /= 10) if (v >= p10 || nd > 1) d[nd++] = (char)('0' + v / p10 % 10);
+            av_put_(m, &sh, d, 8);
+            av_putstr_(m, &strtab, name);
+            av_put1_(m, &strtab, 0);
+        }
         av_putle_(m, &sh, 0, 4);   // virtual size
         av_putle_(m, &sh, 0, 4);   // address
         av_putle_(m, &sh, (u64)size, 4);
@@ -16812,7 +16886,7 @@ static b32 av_readcoff_(av_module *m, av_str in, av_obj *o, av_str name)
         i32 s = av_addsec_(m, o, "", bss ? SHT_NOBITS : SHT_PROGBITS, flags, al ? (i64)1 << (al - 1) : 1);
         av_osec *os = &o->secs[s];
         os->name = av_coffname_(h, strtab, 1);
-        if (os->name.len > 4 && av_eq_((av_str){os->name.data, 4}, S(".tls"))) os->flags |= SHF_TLS;
+        if (os->name.len >= 4 && av_eq_((av_str){os->name.data, 4}, S(".tls"))) os->flags |= SHF_TLS;
         if (fl & 0x1000) os->comdat = 255;   // IMAGE_SCN_LNK_COMDAT: selection from its symbol
         if (bss) {
             os->size = (i64)size;
@@ -19328,14 +19402,20 @@ static i32 av_wsecclass_(av_osec *s, av_str *key)
 {
     *key = s->name;
     if (!(s->flags & SHF_ALLOC)) return -1;
-    if (s->type == SHT_INIT_ARRAY) *key = S(".ctors");
-    if (s->type == SHT_FINI_ARRAY) *key = S(".dtors");
-    if (s->flags & SHF_TLS) return WS_TLS;
+    if (s->flags & SHF_TLS) {   // as GNU ld: .tls$AAA, .tls (mingw's _tls_start), .tls$*, .tls$ZZZ
+        if (av_eq_(s->name, S(".tls$AAA"))) *key = S(".tls!");
+        else if (av_eq_(s->name, S(".tls"))) *key = S(".tls#");
+        else if (av_eq_(s->name, S(".tls$ZZZ"))) *key = S(".tls~");
+        else if (s->name.len < 5 || !av_eq_((av_str){s->name.data, 5}, S(".tls$"))) *key = S(".tls$");
+        return WS_TLS;
+    }
     if (av_eq_(s->name, S(".pdata"))) return WS_PDATA;
     if (s->flags & SHF_EXECINSTR) return WS_TEXT;
     if (s->type == SHT_NOBITS) return WS_BSS;
     if (s->name.len >= 6 && av_eq_((av_str){s->name.data, 6}, S(".idata"))) return WS_IDATA;
-    if (s->flags & SHF_WRITE || key->data != s->name.data) return WS_DATA;
+    if (s->flags & SHF_WRITE) return WS_DATA;
+    if (s->name.len >= 6 && (av_eq_((av_str){s->name.data, 6}, S(".ctors"))
+                             || av_eq_((av_str){s->name.data, 6}, S(".dtors")))) return WS_DATA;
     return WS_RDATA;
 }
 
@@ -19445,6 +19525,14 @@ static b32 av_wdllimports_(av_image *L, av_str in, av_str name)
 // the destructors (.dtors and .fini_array, when main returns), exit; and
 // __main, which runs the constructors (.ctors and .init_array, last first
 // as gcc's do), once.
+// X of __start_X or __stop_X, else empty
+static av_str av_wstartstop_(av_str n)
+{
+    if (n.len > 8 && av_eq_((av_str){n.data, 8}, S("__start_"))) return (av_str){n.data + 8, n.len - 8};
+    if (n.len > 7 && av_eq_((av_str){n.data, 7}, S("__stop_"))) return (av_str){n.data + 7, n.len - 7};
+    return (av_str){0, 0};
+}
+
 static b32 av_wstartobj_(av_image *L, av_obj *o)
 {
     av_module *m = L->m, *sm = av_new(m->arena);
@@ -19488,6 +19576,7 @@ static b32 av_wstartobj_(av_image *L, av_obj *o)
     f = av_func(sm, S("__anvil_start"), AV_VOID);
     av_val argc = av_local(f, AV_I32), argv = av_local(f, AV_PTR), env = av_local(f, AV_PTR);
     av_val si = av_local(f, AV_I32);
+    av_inlineasm(f, S("fninit"), 0, 0, 0, 0, S(""));   // x87 at 64-bit precision, as mingw's start leaves it
     av_store(f, si, av_int(f, AV_I32, 0));
     av_call(f, av_sym(f, S("__getmainargs")), AV_I32,
             AV_ARGS(argc, argv, env, av_int(f, AV_I32, 0), si));
@@ -19550,6 +19639,7 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
     av_out out = {0};
     if (!av_compile_(&out, m, 0)) return none;
     av_wrefptrs_(m, &out.o);
+    av_wctors_(m, &out.o);
     out.o.name = S("<module>");
     L->objs[L->nobjs++] = out.o;
     for (i32 i = 0; i < opt->nobjs; i++) {
@@ -19649,12 +19739,21 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
     }
     // linker-defined symbols; then what is left undefined: a weak
     // external's default, an import from libs[0], or an error
-    static char const *const synth[] = {"__ImageBase", "__image_base__", "_tls_index",
+    static char const *const synth[] = {"__ImageBase", "__image_base__", "_tls_index", "_tls_used",
         "__anvil_ctors_start", "__anvil_ctors_end", "__anvil_dtors_start", "__anvil_dtors_end",
         "__RUNTIME_PSEUDO_RELOC_LIST__", "__RUNTIME_PSEUDO_RELOC_LIST_END__"};
     for (i32 k = 0; k < countof(synth); k++) {
         i32 gi = av_findgsym_(L, av_cstr_(synth[k]));
         if (gi >= 0 && L->g[gi].obj < 0) L->g[gi].synth = 1;
+    }
+    for (i32 gi = 0; gi < L->ng; gi++) {   // __start_X and __stop_X for a section named X
+        av_gsym *g = &L->g[gi];
+        av_str x = av_wstartstop_(g->name);
+        for (i32 oi = 0; oi < L->nobjs && x.len && g->obj < 0 && !g->synth; oi++) {
+            for (i32 s = 1; s < L->objs[oi].nsecs; s++) {
+                if (L->objs[oi].secs[s].out >= 0 && av_eq_(L->objs[oi].secs[s].name, x)) g->synth = 1;
+            }
+        }
     }
     i32 ng0 = L->ng;
     for (i32 gi = 0; gi < ng0; gi++) {
@@ -19788,13 +19887,16 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
         W->size[WS_DATA] += 4;
     }
     i32 gused = av_findgsym_(L, S("_tls_used"));
-    if (W->size[WS_TLS] && (gused < 0 || L->g[gused].obj < 0)) {
+    if ((W->size[WS_TLS] && (gused < 0 || L->g[gused].obj < 0)) || (gused >= 0 && L->g[gused].synth)) {
         W->size[WS_RDATA] = av_align_(W->size[WS_RDATA], 8);
         W->tlsdir = W->size[WS_RDATA] + 1;
         W->size[WS_RDATA] += 48;   // the directory and an empty callback list
-        if (gtls < 0 || !L->g[gtls].synth) {
-            av_lerr_(L, "thread-locals without _tls_index");
-            return none;
+        if (gtls < 0 || !L->g[gtls].synth) {   // _tls_index for the directory to name
+            gtls = av_gsym_(L, S("_tls_index"));
+            L->g[gtls].synth = 1;
+            W->size[WS_DATA] = av_align_(W->size[WS_DATA], 4);
+            W->tlsindex = W->size[WS_DATA];
+            W->size[WS_DATA] += 4;
         }
     }
     // the import directory: descriptors, lookup tables, address tables, names
@@ -19920,6 +20022,20 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
         {"__anvil_dtors_start", WS_DATA, 4}, {"__anvil_dtors_end", WS_DATA, 5},
         {"__RUNTIME_PSEUDO_RELOC_LIST__", WS_RDATA, 6}, {"__RUNTIME_PSEUDO_RELOC_LIST_END__", WS_RDATA, 6},
     };
+    for (i32 gi = 0; gi < L->ng; gi++) {   // __start_X, __stop_X: around the sections named X
+        av_gsym *g = &L->g[gi];
+        av_str x = av_wstartstop_(g->name);
+        if (!g->synth || !x.len) continue;
+        b32 stop = g->name.data[2] == 's' && g->name.data[3] == 't' && g->name.data[4] == 'o';
+        b32 any = 0;
+        for (i32 k = 0; k < W->nord; k++) {
+            av_osec *s = &L->objs[W->ord[k] >> 20].secs[W->ord[k] & 0xfffff];
+            if (!av_eq_(s->name, x)) continue;
+            u64 a0 = W->rva[s->out] + (u64)s->outoff, a1 = a0 + (u64)(s->type == SHT_NOBITS ? s->size : s->b.len);
+            if (!any || (stop ? a1 > g->addr : a0 < g->addr)) g->addr = stop ? a1 : a0;
+            any = 1;
+        }
+    }
     for (i32 k = 0; k < countof(syn); k++) {
         i32 gi = av_findgsym_(L, av_cstr_(syn[k].n));
         if (gi < 0 || !L->g[gi].synth) continue;
@@ -19933,6 +20049,7 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
         }
         L->g[gi].addr = syn[k].sec < 0 ? 0 : W->rva[syn[k].sec] + v;
     }
+    if (gused >= 0 && L->g[gused].synth) L->g[gused].addr = W->rva[WS_RDATA] + W->tlsdir - 1;
     // contents: input sections, then relocations applied
     for (i32 k = 0; k < WS_N; k++) {
         if (k == WS_IDATA || k == WS_EDATA || k == WS_BSS || k == WS_RELOC || !W->size[k]) continue;

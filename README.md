@@ -6,7 +6,8 @@ process, write an ELF object for the system linker, or link an executable
 with its own linker. It targets Linux and the System V ABI, so the code it
 makes calls C and is called by C, structs and varargs included. Give it
 source locations and gdb can step through the result. It also makes
-AArch64 code (AAPCS64), as objects and static executables.
+AArch64 code (AAPCS64), as objects and static executables, and Windows
+x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -109,6 +110,20 @@ I/O, and the JIT (mmap, dlsym).
   and the linker makes static executables of them and of clang's (TLS
   descriptors relaxed to local exec; anvil's `_start` sets up the thread
   pointer and TLS block itself).
+- A third target, Windows x64 (`av_target(m, AV_X86_64_WIN)`): the x86
+  code generator with the Win64 calling convention as mingw-w64's gcc has
+  it (four register arguments by position, shadow space, aggregates of 1,
+  2, 4 or 8 bytes in registers and the rest by reference to a copy,
+  `long double` and `__int128` by reference, floats in both kinds of
+  register for variadic callees, `va_list` a `char *`), rsi, rdi and
+  xmm6-15 callee-saved, prologues Windows can unwind, stack probes past a
+  page, thread-locals through the TEB and `_tls_index`. `av_object` writes
+  COFF objects with `.pdata`/`.xdata` for every function (mingw's ld and
+  lld-link take them); the linker makes PE32+ executables and DLLs from
+  them and from mingw gcc's objects, with imports from import libraries
+  (dlltool's and the short format) or from DLL files, base relocations,
+  TLS, constructors, and a built-in entry over the C runtime's
+  `__getmainargs`.
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.
@@ -168,6 +183,15 @@ and leaves out the frame pointer where nothing needs it. See
   pairings (linked by anvil and by ld.lld), a hand-written module runs the
   same on both targets, its code all decodes (llvm-objdump), and avcc
   `-target aarch64` passes the language tests that need no C library.
+- Windows under wine (`tests/win.sh`, with mingw-w64's gcc for the C
+  halves and its import libraries; wine runs headless in a prefix of its
+  own): the random programs at each optimization level must print what
+  the Linux build prints, the random ABI tests must agree with mingw gcc
+  in all four pairings (linked by anvil and by mingw's ld), the
+  hand-written AArch64 module runs the same for Windows, `tests/win.c`
+  unwinds through anvil frames with `RtlVirtualUnwind` and `longjmp` and
+  checks the callee-saved registers, and avcc `-target x86_64-windows-gnu`
+  passes the language tests against mingw gcc.
 
 ## A C compiler
 
@@ -197,6 +221,14 @@ AArch64 C library that means freestanding programs:
 
     ./avcc -target aarch64-linux-gnu -ffreestanding -o prog prog.c rt.o
 
+With `-target x86_64-windows-gnu` (or `x86_64-w64-mingw32`) it compiles
+against mingw-w64's headers and predefined macros (asked of
+`x86_64-w64-mingw32-gcc`, or `AVCC_WINCC`), LLP64 types, and links with
+anvil's PE linker and mingw's libraries (UCRT through `libmsvcrt.a`,
+kernel32, winpthreads, libgcc, and `-l` ones); `-shared` makes a DLL:
+
+    ./avcc -target x86_64-windows-gnu -O2 -o prog.exe prog.c
+
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
@@ -213,6 +245,11 @@ AArch64 C library that means freestanding programs:
   quad), no constructors run by anvil's own `_start`, conditional branches
   within a function's first megabyte of reach (a larger function is an
   error), and avcc keeps cparse's `sizeof(va_list)` (24, not 32).
+- On Windows: no JIT, no debug information in anvil's own executables
+  (COFF objects carry DWARF for mingw's ld), data in DLLs only through
+  `__imp_` pointers (no auto-import), destructors run when main returns
+  (not from `exit`), a console subsystem, and the module's own exports
+  only in DLLs. avcc cannot run assembly files for Windows.
 - No AVX code generation, so x86 SIMD intrinsics (`__builtin_ia32_*`)
   are not compiled; GNU vector code is, lane by lane.
 - The JIT does not take IFUNCs or general dynamic thread-locals from gcc

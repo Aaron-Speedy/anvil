@@ -72,6 +72,21 @@ for o in 0 1 2; do
     ANVIL_OPT=$o $T/wtest x $T/w.exe $T/wc.o $LIBS && W $T/w.exe > $T/wout 2>&1 && grep -q '^win ok' $T/wout || { note "win.c -O$o"; head -5 $T/wout; }
     ANVIL_OPT=$o $T/wtest o $T/w.obj && $MG -o $T/w2.exe $T/wc.o $T/w.obj && W $T/w2.exe > $T/wout 2>&1 && grep -q '^win ok' $T/wout || { note "win.c -O$o, mingw's ld"; head -5 $T/wout; }
 done
+# avcc -target x86_64-windows-gnu: the language tests mingw gcc builds
+# (static, for its reference output), but those printing long double
+# (UCRT's printf takes it as a double) or assuming an 8-byte long
+if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
+    for f in cc/tests/lang/*.c; do
+        n=$(basename $f .c)
+        case $n in asm|atomics|switch|unwind|complex|int128|msasm) continue;; esac
+        if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
+        else $MG -static -std=gnu2x -w -o $T/g.exe $f && W $T/g.exe > $T/want 2>&1 || { note "avcc $n: mingw gcc failed"; continue; }; fi
+        for o in 0 2; do
+            $T/avcc -target x86_64-windows-gnu -O$o -o $T/l.exe $f > $T/lerr 2>&1 && W $T/l.exe > $T/got 2>&1 &&
+                cmp -s $T/want $T/got || { note "avcc -target x86_64-windows-gnu -O$o $n: differs"; head -3 $T/lerr; }
+        done
+    done
+fi
 wineserver -k > /dev/null 2>&1
 rm -rf $T
 echo "win tests: $count seeds, $fail failed"
