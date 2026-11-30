@@ -13319,6 +13319,13 @@ static void av_wr_(u8 *p, u64 v, i32 n)
     for (i32 i = 0; i < n; i++) p[i] = (u8)(v >> (8*i));
 }
 
+// Whether references to a global may bind elsewhere at run time.
+static b32 av_preempt_(av_image *L, av_gsym *g)
+{
+    (void)L;
+    return g && g->import && !g->copy;
+}
+
 // Output section header numbers (0 for sections left out).
 static void av_shidx_(av_image *L)
 {
@@ -13450,8 +13457,16 @@ static b32 av_linkapply_(av_image *L, u64 base)
                 case R_X86_64_PC32: case R_X86_64_PLT32:
                     v = S + (u64)A - P; n = 4; pcrel = 1; break;
                 case R_X86_64_PC64: v = S + (u64)A - P; n = 8; break;
-                case R_X86_64_GOTPCREL: case R_X86_64_GOTPCRELX:
-                case R_X86_64_REX_GOTPCRELX: case R_X86_64_GOTTPOFF:
+                case R_X86_64_GOTPCRELX: case R_X86_64_REX_GOTPCRELX:
+                    // a load of a local address from the GOT becomes a lea of it
+                    if (alloc && r->off >= 2 && p[-2] == 0x8b && !undef && !isabs
+                            && !av_istls_(L, oi, r->sym) && sym->type != STT_GNU_IFUNC
+                            && (!g || g->type != STT_GNU_IFUNC) && !av_preempt_(L, g)) {
+                        p[-2] = 0x8d;
+                        v = S + (u64)A - P; n = 4; pcrel = 1; break;
+                    }
+                    v = G + (u64)A - P; n = 4; pcrel = 1; break;
+                case R_X86_64_GOTPCREL: case R_X86_64_GOTTPOFF:
                     v = G + (u64)A - P; n = 4; pcrel = 1; break;
                 case R_X86_64_32:  v = S + (u64)A; n = 4; break;
                 case R_X86_64_32S: v = S + (u64)A; n = 4; sgn = 1; break;

@@ -54,6 +54,14 @@ int main(void)
 X
 ck "symbol versions" sh -c "$AVCC -o ver ver.c && [ \"\$(./ver)\" = ok ]"
 
+# GOT loads of addresses defined in the link become lea (mov to lea)
+cat > r1.c <<'X'
+extern int x; int *px(void);
+int main(void) { return !(px() == &x && x == 42); }
+X
+echo 'int x = 42; int *px(void) { return &x; }' > r2.c
+ck "GOTPCRELX relaxed" sh -c "$AVCC -o r r1.c r2.c && ./r && objdump -d r | grep -q 'lea .*<x>' && ! objdump -d r | grep -q 'mov .*<x>'"
+
 rm -rf $T
 echo "link tests: $pass passed, $fail failed"
 [ $fail = 0 ]
