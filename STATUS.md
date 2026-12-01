@@ -69,13 +69,70 @@ C99 inline check was quadratic (7% of -O2 samples), now linear. Splitting
 only where allocation spilled cost more (+5%: sqlite spills a lot), so it
 stays. Now 1.50x known-good in instructions, 1.36x in cycles.
 
-New goal (from Aaron): avcc 100x faster than gcc at each level, wall
-clock, executables no slower. See the 100x section as it starts.
+| gaps 0b6add4 (threads, SCCP, recfg, liveness) | | | 8302 |
+| gaps WIP (list liveness, worklist known-bits, memcpy) | 2794 / 2384 | | 6406 / 6292 |
+
+The -O2 compile is now below known-good in instructions (6406 vs 6974).
+All -O2 outputs above are byte-identical to the previous build's
+(cmp of sqlite3.o).
+
+### 100x project (paused 2026-11-30)
+
+Goal (from Aaron): avcc 100x faster than gcc at each level, wall clock,
+cold, 8 threads, no disk caching and no compile servers; executables no
+slower. gcc on sqlite3.c -c: -O0 7.8 s, -O1 32 s, -O2 64 s, so targets
+are 78, 320 and 640 ms.
+
+Measured (sqlite3.c -c, best of 3, 8 threads, machine at load 7-14 from
+other runs, so noisy): -O0 1.2 s, -O1 1.8 s, -O2 2.9 s before the last
+WIP changes; an earlier run at load 7 gave -O2 parse 526 ms, IR 431 ms,
+optimize 781 ms, codegen 422 ms. That is about 6.5x, 18x and 22x gcc.
+No milestone (30x or 100x) is reached at any level. 100x is not in
+reach with this design: the serial front end (parse about 0.5 s, IR
+building about 0.45 s) alone is above the -O0 and -O1 targets, and the
+optimizer's critical path is sqlite3VdbeExec (about 300 ms optimize, 300
+ms codegen on one thread).
+
+Done: parallel optimizer and codegen (0b6add4, byte-identical output),
+SCCP/recfg/liveness scalability, and in the WIP commit: liveness as
+per-block lists (VdbeExec liveness 51 to 8 ms), known-bits as a worklist
+(-11% instructions), hosted av_cpy_/av_zero_ through memcpy/memset (-14%).
+
+The WIP commit is not validated by tests/run.sh or deep.sh yet (t20 and
+s6 were stopped). Before building on it: run work/gtmp/runall.sh and
+deep.sh on it, then reword it into one commit per change.
+
+av_join (move one module into another, for building IR on threads) is
+written but not in the tree: work/gtmp/livejoin.patch (it also holds the
+list liveness hunk). It renames av_string symbols only; local .L statics
+from avcc (.Lc, .Lfn) would collide and need renaming too.
 
 ## Next
 
+- Validate the WIP commit (runall.sh, deep.sh), split it into commits.
+- Parallel IR building in avcc: one av_module per thread joined by
+  av_join in function order; needs avcc's ~54 globals per thread
+  (__thread) and thread-safe cparse queries (cparse-fast helper's branch
+  `fast`, paused). Deterministic diagnostics order.
+- Front end: cparse-fast branch (lexer, allocation, type queries).
+- Optimizer critical path: split huge functions' passes (sqlite3VdbeExec,
+  yy_reduce); remaining hot spots are regalloc, ognn, ossa, ocopies.
+- Helpers paused: gaps-corpus (found and fixed a scalar-replacement
+  miscompile, 10e62ed; final corpus run stopped), gaps-simd, cparse
+  fast. gaps-win and gaps-dis are merged. Merge corpus and simd after
+  their test runs; then one clean corpus run and CORPUS.md tables.
 - Merge the helpers' branches as they finish; one clean corpus run;
   CORPUS.md tables.
 - Register allocation with live-range splitting (large always_inline
   functions spill heavily: lz4 HC, luaV_execute) after the SIMD merge.
 - Windows x64 target (wine is installed), WebAssembly (node is).
+
+### cparse-fast helper (paused)
+
+Branch `fast` in work/cparse-fast: 38d830f lexer (sqlite3.c cparse
+1338M to 817M instructions) and 59558d7 on-demand preprocessor (arena
+478 to 356 MB) passed all tests; ea5dba1 interned names is WIP (about
+780M instructions, fingerprints match, tests not run). cp_parse about
+350 ms loaded. Next: snaptest.sh/avtest.sh in work/gtmp/cpf/tools on
+ea5dba1; cp_hostconfig runs cc twice (30-50 ms); then thread safety
+of tree queries for avcc. Untracked corpus/src symlink: do not commit.

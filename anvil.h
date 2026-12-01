@@ -706,6 +706,11 @@ struct av_chunk {
     iz        size;
 };
 
+#ifdef ANVIL_HOSTED
+#include <string.h>
+static void av_zero_(void *p, iz n) { if (n > 0) memset(p, 0, (size_t)n); }
+static void av_cpy_(void *dst, void const *src, iz n) { if (n > 0) memcpy(dst, src, (size_t)n); }
+#else
 static void av_zero_(void *p, iz n)
 {
     u8 *d = (u8 *)p;
@@ -718,6 +723,7 @@ static void av_cpy_(void *dst, void const *src, iz n)
     u8 const *s = (u8 const *)src;
     for (iz i = 0; i < n; i++) d[i] = s[i];
 }
+#endif
 
 void *av_alloc(av_arena *a, iz size, iz align)
 {
@@ -4512,7 +4518,8 @@ typedef struct {
     b32  falls;     // no terminator: continues into the next block
     i32  next;      // next reachable block in layout order, or -1
     i32  bstart, bend;
-    u64 *use, *def, *in, *out;
+    i32 *lin, *lout;   // values live in and out (dense numbers)
+    i32  nlin, nlout;
     iz   off;
 } av_blk;
 
@@ -4691,19 +4698,7 @@ static i32 av_def_(av_cg *g, av_ins *in)
     return 0;
 }
 
-static i32 av_ctz64_(u64 x)   // x nonzero
-{
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_ctzll(x);
-#else
-    i32 n = 0;
-    while (!(x & 1)) { x >>= 1; n++; }
-    return n;
-#endif
-}
 
-static b32 av_bitget_(u64 *s, i32 i) { return (s[i >> 6] >> (i & 63)) & 1; }
-static void av_bitset_(u64 *s, i32 i) { s[i >> 6] |= (u64)1 << (i & 63); }
 
 // Sort idx[0..n) by key[idx[i]], stably.
 static void av_sort_(av_module *m, i32 *idx, i32 n, i32 *key)
@@ -4825,23 +4820,22 @@ static void av_liveness_(av_cg *g)
             g->rv[g->nrv++] = v;
         }
     }
-    i32 W = (g->nrv + 63) / 64;
-    for (i32 k = 0; k < g->nblk; k++) {
+    // upward-exposed uses and definitions, as (value, block) pairs
+    i32 nb = g->nblk, nrv = g->nrv;
+    i32 *ust = NEW(m, nrv + 1, i32), *dst = NEW(m, nrv + 1, i32);   // stamps: block + 1
+    struct { i32 d, k; } *up = 0, *dp = 0;
+    i32 nup = 0, cup = 0, ndp = 0, cdp = 0;
+    for (i32 k = 0; k < nb; k++) {
         av_blk *b = &g->blk[k];
-        b->use = NEW(m, 4*(iz)W, u64);
-        b->def = b->use + W;
-        b->in  = b->use + 2*W;
-        b->out = b->use + 3*W;
         b->bstart = 2*b->first + 1;
         b->bend   = 2*b->last + 3;
         if (!b->reach) continue;
         if (k == 0) {
             for (i32 p = 0; p < f->nparams; p++) {
-                i32 v = f->params[p];
-                if (g->dense[v] >= 0) {
-                    av_bitset_(b->def, g->dense[v]);
-                    g->ndef[v]++;
-                }
+                i32 v = f->params[p], d = g->dense[v];
+                if (d < 0) continue;
+                g->ndef[v]++;
+                if (dst[d] != 1) { dst[d] = 1; PUSH(m, dp, ndp, cdp); dp[ndp - 1].d = d; dp[ndp - 1].k = 0; }
             }
         }
         for (i32 i = b->first; i <= b->last; i++) {
@@ -4851,18 +4845,34 @@ static void av_liveness_(av_cg *g)
                 i32 d = g->dense[g->tmp[j]];
                 if (d < 0) continue;
                 g->nuse[g->tmp[j]]++;
-                if (!av_bitget_(b->def, d)) av_bitset_(b->use, d);
+                if (dst[d] != k + 1 && ust[d] != k + 1) {
+                    ust[d] = k + 1;
+                    PUSH(m, up, nup, cup);
+                    up[nup - 1].d = d;
+                    up[nup - 1].k = k;
+                }
             }
             i32 dv = av_def_(g, in);
             if (dv) {
-                av_bitset_(b->def, g->dense[dv]);
+                i32 d = g->dense[dv];
                 g->ndef[dv]++;
+                if (dst[d] != k + 1) { dst[d] = k + 1; PUSH(m, dp, ndp, cdp); dp[ndp - 1].d = d; dp[ndp - 1].k = k; }
             }
         }
     }
-    // live sets by walking back from each use to the definitions, block by
-    // block (work in proportion to the live ranges, not blocks times values)
-    i32 nb = g->nblk, *po = NEW(m, nb + 1, i32), *pl, *stk = NEW(m, nb + 1, i32);
+    // per value: its use blocks and def blocks
+    i32 *uo = NEW(m, nrv + 1, i32), *ul = NEW(m, nup + 1, i32);
+    i32 *dO = NEW(m, nrv + 1, i32), *dl = NEW(m, ndp + 1, i32);
+    for (i32 q = 0; q < nup; q++) uo[up[q].d + 1]++;
+    for (i32 q = 0; q < ndp; q++) dO[dp[q].d + 1]++;
+    for (i32 d = 0; d < nrv; d++) { uo[d + 1] += uo[d]; dO[d + 1] += dO[d]; }
+    {
+        i32 *fu = NEW(m, nrv + 1, i32), *fd = NEW(m, nrv + 1, i32);
+        for (i32 q = 0; q < nup; q++) ul[uo[up[q].d] + fu[up[q].d]++] = up[q].k;
+        for (i32 q = 0; q < ndp; q++) dl[dO[dp[q].d] + fd[dp[q].d]++] = dp[q].k;
+    }
+    // predecessors
+    i32 *po = NEW(m, nb + 1, i32), *pl, *stk = NEW(m, nb + 1, i32);
     for (i32 k = 0; k < nb; k++) {
         av_blk *b = &g->blk[k];
         if (!b->reach) continue;
@@ -4878,30 +4888,47 @@ static void av_liveness_(av_cg *g)
             for (i32 j = 0; j < b->nsucc; j++) pl[po[b->succ[j]] + fill[b->succ[j]]++] = k;
         }
     }
-    for (i32 k = 0; k < nb; k++) {
-        av_blk *b = &g->blk[k];
-        if (!b->reach) continue;
-        for (i32 w = 0; w < W; w++) {
-            for (u64 x = b->use[w]; x; x &= x - 1) {
-                i32 d = 64*w + av_ctz64_(x);
-                if (av_bitget_(b->in, d)) continue;
-                av_bitset_(b->in, d);
-                i32 sp = 0;
-                stk[sp++] = k;
-                while (sp) {
-                    i32 t = stk[--sp];
-                    for (i32 q = po[t]; q < po[t + 1]; q++) {
-                        av_blk *p = &g->blk[pl[q]];
-                        if (av_bitget_(p->out, d)) continue;
-                        av_bitset_(p->out, d);
-                        if (av_bitget_(p->def, d) || av_bitget_(p->in, d)) continue;
-                        av_bitset_(p->in, d);
-                        stk[sp++] = pl[q];
-                    }
+    // each value: from its uses back to its definitions, block by block
+    // (work in proportion to its live range); live-in and live-out pairs
+    i32 *im = NEW(m, nb + 1, i32), *om = NEW(m, nb + 1, i32), *dm = NEW(m, nb + 1, i32);
+    struct { i32 d, k; } *lip = 0, *lop = 0;
+    i32 nli = 0, cli = 0, nlo = 0, clo = 0;
+    for (i32 d = 0; d < nrv; d++) {
+        i32 st = d + 1;
+        for (i32 q = dO[d]; q < dO[d + 1]; q++) dm[dl[q]] = st;
+        for (i32 q = uo[d]; q < uo[d + 1]; q++) {
+            i32 k = ul[q];
+            if (im[k] == st) continue;
+            im[k] = st;
+            PUSH(m, lip, nli, cli); lip[nli - 1].d = d; lip[nli - 1].k = k;
+            i32 sp = 0;
+            stk[sp++] = k;
+            while (sp) {
+                i32 t = stk[--sp];
+                for (i32 r = po[t]; r < po[t + 1]; r++) {
+                    i32 p = pl[r];
+                    if (om[p] == st) continue;
+                    om[p] = st;
+                    PUSH(m, lop, nlo, clo); lop[nlo - 1].d = d; lop[nlo - 1].k = p;
+                    if (dm[p] == st || im[p] == st) continue;
+                    im[p] = st;
+                    PUSH(m, lip, nli, cli); lip[nli - 1].d = d; lip[nli - 1].k = p;
+                    stk[sp++] = p;
                 }
             }
         }
     }
+    // into lists per block
+    for (i32 q = 0; q < nli; q++) g->blk[lip[q].k].nlin++;
+    for (i32 q = 0; q < nlo; q++) g->blk[lop[q].k].nlout++;
+    i32 *li = NEW(m, nli + 1, i32), *lo = NEW(m, nlo + 1, i32), ai = 0, ao = 0;
+    for (i32 k = 0; k < nb; k++) {
+        av_blk *b = &g->blk[k];
+        b->lin = li + ai; ai += b->nlin; b->nlin = 0;
+        b->lout = lo + ao; ao += b->nlout; b->nlout = 0;
+    }
+    for (i32 q = 0; q < nli; q++) { av_blk *b = &g->blk[lip[q].k]; b->lin[b->nlin++] = lip[q].d; }
+    for (i32 q = 0; q < nlo; q++) { av_blk *b = &g->blk[lop[q].k]; b->lout[b->nlout++] = lop[q].d; }
 }
 
 // move e's cursor past its ranges ended by position p
@@ -5039,9 +5066,10 @@ static void av_regalloc_(av_cg *g)
         // definition (or the block's start) to its last use (or the end)
         i32 no = 0;
         nbr = 0;
-        for (i32 d = 0; d < n; d++) {
-            if (!b->out[d >> 6]) { d |= 63; continue; }
-            if (av_bitget_(b->out, d)) { open[d] = b->bend; opened[no++] = d; }
+        for (i32 q = 0; q < b->nlout; q++) {
+            i32 d = b->lout[q];
+            open[d] = b->bend;
+            opened[no++] = d;
         }
         for (i32 i = b->last; i >= b->first; i--) {
             av_ins *in = &f->ins[i];
@@ -10679,17 +10707,48 @@ static void av_obits_(av_opt *o)
             if (d && f->vals[d].kind == V_REG && !av_omulti_(o, d) && av_isint_(f->vals[d].type)) w[d] = 0;
         }
     }
-    for (b32 changed = 1; changed; ) {
-        changed = 0;
-        for (i32 k = 0; k < o->nb; k++) {
-            av_ob *b = &o->b[k];
-            for (i32 j = 0; j < b->n; j++) {
-                av_ins *in = &f->ins[b->ins[j]];
-                i32 d = in->dst;
-                if (!d || d >= nv || w[d] < 0 || av_odef_(f, in) != d) continue;
-                i32 r = av_obitins_(f, w, in);
-                if (r > w[d]) { w[d] = r; changed = 1; }
+    // to a fixed point: a definition whose width grows requeues its users
+    i32 *ucnt = NEW(m, nv + 1, i32), ntot = 0;
+    av_uslots u;
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            av_uslots_(f, &f->ins[b->ins[j]], &u);
+            for (i32 q = 0; q < u.n; q++) ucnt[*u.v[q] + 1]++;
+            for (i32 q = 0; q < u.np; q++) ucnt[u.pp[q] + 1]++;
+            ntot++;
+        }
+    }
+    for (i32 v = 0; v < nv; v++) ucnt[v + 1] += ucnt[v];
+    i32 *ulist = NEW(m, ucnt[nv] + 1, i32), *ufill = NEW(m, nv, i32);
+    i32 *wl = NEW(m, ntot + 1, i32), nw = 0;
+    u8 *inw = NEW(m, f->nins, u8);
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            i32 ii = b->ins[j];
+            av_uslots_(f, &f->ins[ii], &u);
+            for (i32 q = 0; q < u.n + u.np; q++) {
+                i32 x = q < u.n ? *u.v[q] : (i32)u.pp[q - u.n];
+                ulist[ucnt[x] + ufill[x]++] = ii;
             }
+        }
+    }
+    for (i32 k = o->nb - 1; k >= 0; k--) {   // popped in block order
+        av_ob *b = &o->b[k];
+        for (i32 j = b->n - 1; j >= 0; j--) { wl[nw++] = b->ins[j]; inw[b->ins[j]] = 1; }
+    }
+    while (nw) {
+        i32 ii = wl[--nw];
+        inw[ii] = 0;
+        av_ins *in = &f->ins[ii];
+        i32 d = in->dst;
+        if (!d || d >= nv || w[d] < 0 || av_odef_(f, in) != d) continue;
+        i32 r = av_obitins_(f, w, in);
+        if (r <= w[d]) continue;
+        w[d] = r;
+        for (i32 q = ucnt[d]; q < ucnt[d + 1]; q++) {
+            if (!inw[ulist[q]]) { inw[ulist[q]] = 1; wl[nw++] = ulist[q]; }
         }
     }
     for (i32 k = 0; k < o->nb; k++) {
@@ -12965,10 +13024,10 @@ static void av_splitloops_(av_cg *g, av_module *m, av_fn *f)
         i32 hb = g->lblk[f->ins[h].imm];
         if (hb < 0) continue;
         i32 ni = 0, nx = 0;
-        for (i32 w = 0; w < nw; w++) {
-            u64 x = g->blk[hb].in[w];
-            for (u64 y = x & ~fl[w]; y; y &= y - 1) ni++;
-            for (u64 y = x & fl[w]; y; y &= y - 1) nx++;
+        for (i32 q = 0; q < g->blk[hb].nlin; q++) {
+            i32 d = g->blk[hb].lin[q];
+            if ((fl[d >> 6] >> (d & 63)) & 1) nx++;
+            else ni++;
         }
         if (ni < AV_NINTREGS - 2 && nx < AV_NFLTREGS - 2) continue;
         b32 ok = !jsw[f->ins[h].imm];
@@ -13020,7 +13079,8 @@ static void av_splitloops_(av_cg *g, av_module *m, av_fn *f)
                     i32 to = in->op == O_BR && !t ? in->b : (i32)in->imm;
                     if (at[to] >= h && at[to] <= e) continue;
                     i32 bk = to < f->nlbls && to < nl0 ? g->lblk[to] : -1;
-                    after = bk < 0 || av_bitget_(g->blk[bk].in, d);
+                    after = bk < 0;
+                    for (i32 z = 0; bk >= 0 && z < g->blk[bk].nlin && !after; z++) after = g->blk[bk].lin[z] == d;
                 }
             }
             if (after) idx[pr[k].v] = -1;
