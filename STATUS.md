@@ -78,6 +78,10 @@ All -O2 outputs above are byte-identical to the previous build's
 
 ### 100x project (paused 2026-11-30)
 
+Deferred (Aaron, 2026-12-01): the current compile speed is fine for now;
+the 100x push is set aside to try later. Resume with the parallel front
+end (parse and build IR per function on all threads) on a quiet machine.
+
 Goal (from Aaron): avcc 100x faster than gcc at each level, wall clock,
 cold, 8 threads, no disk caching and no compile servers; executables no
 slower. gcc on sqlite3.c -c: -O0 7.8 s, -O1 32 s, -O2 64 s, so targets
