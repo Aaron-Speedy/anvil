@@ -37,3 +37,19 @@ during a run do not spoil it).
 - D: speed. Seen so far: redundant reload/spill between consecutive
   calls in cold paths; eq(cmp, 0) in value context; imul by constant
   from memory.
+
+## Branch gaps-corpus (paused 2026-11-30)
+
+Corpus work: every project builds and agrees with gcc at -O0/-O1/-O2.
+Full corpus run (merged gaps, binary before 10e62ed) is in
+work/gtmp/corpus/final/ (summary: work/gtmp/corpus/sum1.txt); all
+projects pass except Redis -O2 (623/633, fixed by 10e62ed, verified by
+hand: 1079/1079) and libxml2 (old check, 0/0; new check 7/7 by hand).
+
+avcc needs cparse branch avcc-fixes (worktree work/cparse-avcc-fixes:
+a42b2ad, d2d24f5, 7530bec, 2b79187) for builtin types, statement scopes
+and typeof_unqual; build with -DAVCC_CPARSE='"path/cparse.h"', tests with
+CPARSE_H=path.
+
+Next: merge cparse avcc-fixes into cparse main; rerun redis and libxml2
+(run was stopped by the pause), then one clean full run for CORPUS.md.
