@@ -864,6 +864,18 @@ int32_t av_printerrors(av_module *);
 // The av_cpu features this machine has (0 when anvil was not built by gcc
 // or clang).
 int32_t av_hostcpu(void);
+// Fill o for linking against this machine's C library, as gcc (and
+// avcc) link: dynamic, libc.so.6 and libm.so.6 and then libs (names as -l
+// takes them; c, m, dl, pthread and rt are libc's), found in dirs and the
+// system's library directories, named by their DT_SONAME and given with
+// their contents (so undefined references are errors, as with ld), with
+// the dynamic loader and libgcc_s; static (o->nodynamic set), crt1.o,
+// crti.o, o's objects, the libs' archives, libgcc.a, libgcc_eh.a, libc.a,
+// libm.a, crtn.o, and the entry _start (crt1.o's). Runs cc
+// -print-file-name to find the start files and archives. x86-64 Linux
+// only. Returns 0 on failure, with an error on m.
+int32_t av_hostlibs(av_arena *, av_module *, av_linkopts *, char const *const *libs,
+                    int32_t nlibs, char const *const *dirs, int32_t ndirs);
 // av_threads on pthreads: n threads (0: one per processor; at most 64;
 // below 2: one thread, as av_threads(m, 0)). Threads are made for each
 // output call and joined before it returns.
@@ -25446,6 +25458,213 @@ void av_hostthreads(av_module *m, int32_t n)
     p->n = n;
     av_workers w = {av_hrunall_, av_hlock_, av_hunlock_, av_hwait_, av_hwake_, p, n};
     av_threads(m, &w);
+}
+
+// ---- av_hostlibs: the system's C library for av_link, as gcc links
+
+FILE *popen(char const *, char const *);
+int   pclose(FILE *);
+
+// A file of the C compiler's (cc -print-file-name), malloc'd, or null.
+static char *av_hsysfile_(char const *name)
+{
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "cc -print-file-name='%.900s' 2>/dev/null", name);
+    FILE *p = popen(cmd, "r");
+    char buf[4096];
+    if (!p) return 0;
+    char *r = fgets(buf, sizeof buf, p) ? buf : 0;
+    pclose(p);
+    if (!r || r[0] != '/') return 0;   // cc echoes the name when it finds nothing
+    r[strcspn(r, "\n")] = 0;
+    FILE *t = fopen(r, "rb");
+    if (!t) return 0;
+    fclose(t);
+    size_t n = strlen(r) + 1;
+    char *s = (char *)malloc(n);
+    if (s) memcpy(s, r, n);
+    return s;
+}
+
+// A shared library by name, from dirs then the system's directories,
+// following a linker script (libc.so) to the library it names.
+static av_str av_hreadso_(av_arena *a, char const *name, char const *const *dirs, i32 ndirs, i32 depth)
+{
+    static char const *const sys[] = {"/usr/lib64", "/usr/lib", "/lib64", "/lib",
+                                      "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu"};
+    av_str none = {0, 0};
+    for (i32 k = 0; k < ndirs + 6 && depth < 4; k++) {
+        char path[4096];
+        char const *d = k < ndirs ? dirs[k] : sys[k - ndirs];
+        if (name[0] == '/') snprintf(path, sizeof path, "%s", name);
+        else snprintf(path, sizeof path, "%s/%s", d, name);
+        av_str b = av_readfile(a, path);
+        if (!b.data) continue;
+        if (b.len > 4 && !memcmp(b.data, "\x7f" "ELF", 4)) return b;
+        for (iz i = 0; i + 3 < b.len; i++) {   // a linker script: the first library it names
+            if (memcmp(b.data + i, ".so", 3)) continue;
+            iz s0 = i, e = i + 3;
+            while (s0 > 0 && !strchr(" \t\n(", b.data[s0 - 1])) s0--;
+            while (e < b.len && !strchr(" \t\n)", b.data[e])) e++;
+            char p[4096];
+            snprintf(p, sizeof p, "%.*s", (int)(e - s0), b.data + s0);
+            if (!strcmp(p, name)) continue;
+            char *base = strrchr(p, '/');
+            return av_hreadso_(a, p[0] == '/' ? p : base ? base + 1 : p, dirs, ndirs, depth + 1);
+        }
+        return none;
+    }
+    return none;
+}
+
+// A shared library's DT_SONAME, in the arena, or a null string.
+static av_str av_hsoname_(av_arena *a, av_str b)
+{
+    u8 const *p = (u8 const *)b.data;
+    av_str none = {0, 0};
+    if (b.len < 64) return none;
+    u64 shoff = av_rd_(p + 40, 8), shnum = av_rd_(p + 60, 2);
+    if (shoff + 64*shnum > (u64)b.len) return none;
+    for (u64 i = 0; i < shnum; i++) {
+        u8 const *h = p + shoff + 64*i;
+        if (av_rd_(h + 4, 4) != SHT_DYNAMIC) continue;
+        u64 off = av_rd_(h + 24, 8), size = av_rd_(h + 32, 8), link = av_rd_(h + 40, 4);
+        if (link >= shnum || off + size > (u64)b.len) return none;
+        u8 const *sh = p + shoff + 64*link;
+        u64 soff = av_rd_(sh + 24, 8), ssize = av_rd_(sh + 32, 8);
+        if (soff + ssize > (u64)b.len) return none;
+        for (u64 k = 0; k + 16 <= size; k += 16) {
+            if (av_rd_(p + off + k, 8) != 14) continue;   // DT_SONAME
+            u64 at = av_rd_(p + off + k + 8, 8);
+            if (at >= ssize) return none;
+            char const *s = (char const *)p + soff + at;
+            iz n = 0;
+            while ((u64)n < ssize - at && s[n]) n++;
+            char *c = (char *)av_alloc(a, n + 1, 1);
+            if (!c) return none;
+            memcpy(c, s, (size_t)n);
+            c[n] = 0;
+            return (av_str){c, n};
+        }
+    }
+    return none;
+}
+
+int32_t av_hostlibs(av_arena *a, av_module *m, av_linkopts *o, char const *const *libs,
+                    int32_t nlibs, char const *const *dirs, int32_t ndirs)
+{
+    if (!a || !m || !o || nlibs < 0 || ndirs < 0 || (nlibs && !libs) || (ndirs && !dirs)) return 0;
+    GUARD(m, 0);
+    if (m->target != AV_X86_64) {
+        av_merr_(m, "av_hostlibs: x86-64 Linux only");
+        return 0;
+    }
+    #define AV_HSAME(x, y) (!strcmp((x), (y)))
+    #define AV_HLIBC(l) (AV_HSAME(l, "c") || AV_HSAME(l, "m") || AV_HSAME(l, "dl") || AV_HSAME(l, "pthread") || AV_HSAME(l, "rt"))
+    if (o->nodynamic) {   // gcc -static: start files, objects, archives
+        static char const *const pre[] = {"crt1.o", "crti.o"};
+        static char const *const post[] = {"libgcc.a", "libgcc_eh.a", "libc.a", "libm.a", "crtn.o"};
+        i32 cap = o->nobjs + nlibs + 16, n = 0;
+        av_str *all = (av_str *)av_alloc(a, (iz)sizeof(av_str) * cap, 8);
+        if (!all) { av_merr_(m, "av_hostlibs: out of memory"); return 0; }
+        for (i32 k = 0; k < 2 + o->nobjs + nlibs + 5; k++) {
+            char *f = 0, what[512];
+            if (k >= 2 && k < 2 + o->nobjs) { all[n++] = o->objs[k - 2]; continue; }
+            if (k < 2) snprintf(what, sizeof what, "%s", pre[k]);
+            else if (k < 2 + o->nobjs + nlibs) {
+                char const *l = libs[k - 2 - o->nobjs];
+                if (AV_HSAME(l, "c") || AV_HSAME(l, "m")) continue;
+                snprintf(what, sizeof what, "lib%s.a", l);
+                for (i32 d = 0; d < ndirs && !f; d++) {
+                    char p[4096];
+                    snprintf(p, sizeof p, "%s/%s", dirs[d], what);
+                    FILE *t = fopen(p, "rb");
+                    if (t) { fclose(t); f = (char *)malloc(strlen(p) + 1); if (f) strcpy(f, p); }
+                }
+            } else snprintf(what, sizeof what, "%s", post[k - 2 - o->nobjs - nlibs]);
+            if (!f) f = av_hsysfile_(what);
+            av_str b = f ? av_readfile(a, f) : (av_str){0, 0};
+            if (!b.data) {
+                av_merr_(m, "av_hostlibs: cannot %s %s for a static link", f ? "read" : "find", what);
+                free(f);
+                return 0;
+            }
+            free(f);
+            // a linker script (glibc's libm.a): the archives in its GROUP
+            i32 nin = 0;
+            for (iz i = 0; b.len > 8 && memcmp(b.data, "!<arch>\n", 8) && i + 2 < b.len; i++) {
+                if (b.data[i] != '/' || (i && !strchr(" \t(", b.data[i - 1]))) continue;
+                iz e = i;
+                while (e < b.len && !strchr(" \t\n)", b.data[e])) e++;
+                char p[4096];
+                snprintf(p, sizeof p, "%.*s", (int)(e - i), b.data + i);
+                i = e;
+                iz pl = (iz)strlen(p);
+                if (pl < 2 || p[pl - 2] != '.' || (p[pl - 1] != 'a' && p[pl - 1] != 'o')) continue;
+                if (n + 1 >= cap) {
+                    av_str *na = (av_str *)av_alloc(a, (iz)sizeof(av_str) * cap * 2, 8);
+                    if (!na) { av_merr_(m, "av_hostlibs: out of memory"); return 0; }
+                    memcpy(na, all, sizeof(av_str) * (size_t)n);
+                    all = na;
+                    cap *= 2;
+                }
+                all[n] = av_readfile(a, p);
+                if (!all[n++].data) { av_merr_(m, "av_hostlibs: cannot read %s", p); return 0; }
+                nin++;
+            }
+            if (!nin) {
+                if (n + 1 >= cap) { av_merr_(m, "av_hostlibs: too many inputs"); return 0; }
+                all[n++] = b;
+            }
+        }
+        o->objs = all;
+        o->nobjs = n;
+        o->entry = S("_start");   // crt1.o's
+        return 1;
+    }
+    // dynamic: libc and libm (gcc inlines fabs and friends, so programs
+    // call them without -lm), then the others, read for the import check
+    // and named by their DT_SONAME
+    i32 cap = nlibs + 2, n = 0;
+    av_str *ls = (av_str *)av_alloc(a, (iz)sizeof(av_str) * cap, 8);
+    av_str *lb = (av_str *)av_alloc(a, (iz)sizeof(av_str) * cap, 8);
+    av_str *also = (av_str *)av_alloc(a, (iz)sizeof(av_str) * 2, 8);
+    if (!ls || !lb || !also) { av_merr_(m, "av_hostlibs: out of memory"); return 0; }
+    b32 all = 1;
+    for (i32 k = -2; k < nlibs; k++) {
+        char name[512];
+        if (k < 0) snprintf(name, sizeof name, "%s", k == -2 ? "libc.so.6" : "libm.so.6");
+        else if (AV_HLIBC(libs[k])) continue;
+        else snprintf(name, sizeof name, "lib%s.so", libs[k]);
+        lb[n] = av_hreadso_(a, name, dirs, ndirs, 0);
+        if (!lb[n].data && k >= 0) {
+            av_merr_(m, "av_hostlibs: cannot find -l%s", libs[k]);
+            return 0;
+        }
+        av_str so = lb[n].data ? av_hsoname_(a, lb[n]) : (av_str){0, 0};
+        if (!so.data) {
+            iz nl = (iz)strlen(name);
+            char *c = (char *)av_alloc(a, nl + 1, 1);
+            if (!c) { av_merr_(m, "av_hostlibs: out of memory"); return 0; }
+            memcpy(c, name, (size_t)nl + 1);
+            so = (av_str){c, nl};
+        }
+        ls[n] = so;
+        all &= lb[n].data != 0;
+        n++;
+    }
+    also[0] = av_hreadso_(a, "ld-linux-x86-64.so.2", dirs, ndirs, 0);
+    also[1] = av_hreadso_(a, "libgcc_s.so.1", dirs, ndirs, 0);
+    o->libs = ls;
+    o->nlibs = n;
+    if (all && also[0].data && also[1].data) {
+        o->libbytes = lb;
+        o->alsobytes = also;
+        o->nalso = 2;
+    }
+    #undef AV_HSAME
+    #undef AV_HLIBC
+    return 1;
 }
 
 int32_t av_hostcpu(void)
