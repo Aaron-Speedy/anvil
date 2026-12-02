@@ -50,7 +50,19 @@
 #ifndef ANVIL_H
 #define ANVIL_H
 
-#define ANVIL_VERSION "0.1.0"
+// Version: 0.9 is the 1.0 candidate. From 1.0 on, within one major
+// version: every name declared here keeps its meaning and its value (enum
+// constants included), and code written for an earlier minor version
+// compiles and works unchanged; minor versions only add (functions, enum
+// constants, fields at the end of the option structs: zero-initialize
+// those). Not promised: the exact machine code, object bytes and layout
+// (they improve), error message text, the av_dump format, and anything
+// beyond the documented behavior (undefined behavior in the input stays
+// undefined). A patch version only fixes bugs.
+#define ANVIL_VERSION_MAJOR 0
+#define ANVIL_VERSION_MINOR 9
+#define ANVIL_VERSION_PATCH 0
+#define ANVIL_VERSION "0.9.0"
 
 #include <stddef.h>
 #include <stdint.h>
