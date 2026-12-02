@@ -49,7 +49,6 @@ int shuffles(void)
     printf("%d %d %d %d %g\n", r[0], r[3], s[1], s[3], f[2] / 2);
     return 0;
 }
-__attribute__((constructor)) static void init(void) { shuffles(); }
 // every operation on each lane type, 16 and 32 bytes, vector and scalar operands
 typedef signed char v16qi __attribute__((vector_size(16)));
 typedef unsigned short v8hu __attribute__((vector_size(16)));
@@ -141,4 +140,5 @@ int lanes(void)
     printf("%d %d %g\n", sb[5], sb[15], zz[7] * 2);
     return 0;
 }
-__attribute__((constructor)) static void init2(void) { lanes(); }
+// one constructor: the order of two is unspecified (mingw's gcc runs them last first)
+__attribute__((constructor)) static void init(void) { shuffles(); lanes(); }

@@ -1573,6 +1573,7 @@ av_type av_vector(av_module *m, av_type elem, int32_t count)
     i64 size = m->types[t].size;
     i32 al = size >= 16 ? 16 : size >= 8 ? 8 : (i32)(size ? size : 1);
     if (size > 16 && size <= 64) al = (i32)size;   // like gcc: aligned to its size
+    if (m->target == AV_X86_64_WIN && al > 16) al = 16;   // Win64 stack objects: 16 at most
     t = av_aligned(m, t, al);
     m->types[t].vec = 1;
     return t;
