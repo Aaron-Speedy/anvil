@@ -14928,23 +14928,72 @@ static b32 av_retwice_(av_module *m, av_fn *f)
 // narrower access is a shift and mask of it, a float one a bitcast. A
 // register assigned once, from a slot's address, stands for the slot.
 typedef struct { i32 slot, ins; i64 off; } av_pacc;
-typedef struct { i64 lo, hi; i32 var; av_type vt; } av_pgrp;
+typedef struct { i64 lo, hi; i32 var; av_type vt, fl; b32 notfl; } av_pgrp;   // fl: see below
 
 static av_type av_intofsize_(i64 n) { return n == 1 ? AV_I8 : n == 2 ? AV_I16 : n <= 4 ? AV_I32 : AV_I64; }
 
-static void av_opromote_(av_module *m, av_fn *f)
+// Pieces of a whole-aggregate copy: the fields of t (recursively; arrays
+// element by element) at their offsets, and the bytes between and after
+// them (padding; unions, opaque types, long doubles, long arrays) in
+// integer chunks no wider than the alignment. -1 past max pieces.
+typedef struct { i64 off; av_type t; } av_cpiece;
+
+static i32 av_pchunks_(i64 lo, i64 hi, i64 al, av_cpiece *p, i32 n, i32 max)
 {
-    i32 ns = f->nslots, nv = f->nvals;
-    if (!ns || ns > 0x7ffff || av_retwice_(m, f)) return;
-    i32 *ndef = NEW(m, nv, i32), *alias = NEW(m, nv, i32);
-    u8 *ok = NEW(m, ns, u8);
-    b32 any = 0;
-    for (i32 s = 0; s < ns; s++) {
-        av_slot *sl = &f->slots[s];
-        ok[s] = !sl->param && !sl->gone && sl->size > 0 && sl->size <= 4096;
-        any |= ok[s];
+    while (lo < hi && n >= 0) {
+        i64 sz = 8;
+        while (sz > 1 && (sz > hi - lo || lo % sz || sz > al)) sz >>= 1;
+        if (n >= max) return -1;
+        p[n].off = lo;
+        p[n++].t = sz == 8 ? AV_I64 : sz == 4 ? AV_I32 : sz == 2 ? AV_I16 : AV_I8;
+        lo += sz;
     }
-    if (!any) return;
+    return n;
+}
+
+static i32 av_cpieces_(av_module *m, av_type t, i64 off, av_cpiece *p, i32 n, i32 max)
+{
+    av_tinfo *ti = av_ti_(m, t);
+    if (n < 0) return -1;
+    if (!av_isagg_(t) && t != AV_F80 && t != AV_I128) {   // a scalar or a vector value
+        if (n >= max) return -1;
+        p[n].off = off;
+        p[n++].t = t;
+        return n;
+    }
+    if (t != AV_VALIST && ti->kind == TK_STRUCT) {
+        i64 at = 0;
+        for (i32 i = 0; i < ti->nfields && n >= 0; i++) {
+            i64 fo = ti->foff[i];
+            if (fo < at) return -1;
+            n = av_pchunks_(off + at, off + fo, ti->align, p, n, max);
+            n = av_cpieces_(m, ti->ftype[i], off + fo, p, n, max);
+            at = fo + m->types[ti->ftype[i]].size;
+        }
+        return av_pchunks_(off + at, off + ti->size, ti->align, p, n, max);
+    }
+    if (t != AV_VALIST && ti->kind == TK_ARRAY && ti->count <= max) {
+        i64 es = m->types[ti->elem].size;
+        for (i64 i = 0; i < ti->count && n >= 0; i++) n = av_cpieces_(m, ti->elem, off + i*es, p, n, max);
+        return n;
+    }
+    return av_pchunks_(off, off + ti->size, ti->align, p, n, max);
+}
+
+// up to 16 pieces of an aggregate of up to 256 bytes, or -1
+static i32 av_aggpieces_(av_module *m, av_type t, av_cpiece *p)
+{
+    if (t == AV_VALIST || !av_isagg_(t) || m->types[t].size <= 0 || m->types[t].size > 256) return -1;
+    i32 n = av_cpieces_(m, t, 0, p, 0, 16);
+    return n >= 0 ? n : av_pchunks_(0, m->types[t].size, m->types[t].align, p, 0, 16);
+}
+
+// Registers assigned once, from a slot's address (or such a register):
+// alias[v] is the slot value v stands for.
+static i32 *av_palias_(av_module *m, av_fn *f)
+{
+    i32 nv = f->nvals;
+    i32 *ndef = NEW(m, nv, i32), *alias = NEW(m, nv, i32);
     for (i32 p = 0; p < f->nparams; p++) ndef[f->params[p]]++;
     for (i32 i = 0; i < f->nins; i++) {
         i32 d = av_odef_(f, &f->ins[i]);
@@ -14960,6 +15009,167 @@ static void av_opromote_(av_module *m, av_fn *f)
             if (src && f->vals[src].type == AV_PTR) { alias[in->dst] = src; more = 1; }
         }
     }
+    return alias;
+}
+
+// whether use (an operand of in) of slot s, through w (its address, or a
+// register standing for it), is a load or store promotion can take
+static b32 av_paccok_(av_module *m, av_fn *f, av_ins *in, i32 *use, i32 w, i32 s)
+{
+    av_type t = in->type;
+    i64 off = f->vals[w].imm + in->imm;
+    av_type bt = in->op == O_STORE ? f->vals[in->b].type : t;   // a store may truncate its value
+    return (in->op == O_LOAD || in->op == O_STORE) && use == &in->a
+        && f->vals[w].type == AV_PTR && !in->sub && !in->idx
+        && !av_isagg_(t) && t != AV_F80 && t != AV_I128 && t != AV_VOID
+        && (bt == t || (av_isint_(bt) && av_isint_(t) && bt != AV_I128))
+        && off >= 0 && off + m->types[t].size <= f->slots[s].size;
+}
+
+// A whole-aggregate copy: an aggregate load (into its value's slot), an
+// aggregate store (from its value's slot) or a copy of memory. Its
+// destination and source: the value used as the address (an aggregate
+// value: the address of its slot) and, for the address operand of a load
+// or store, the instruction's index and offset.
+typedef struct { i32 v, idx; u8 scale; i64 imm; b32 isval; } av_pend;
+
+static b32 av_paggcopy_(av_fn *f, av_ins *in, av_pend *d, av_pend *s)
+{
+    av_zero_(d, (iz)sizeof(*d));
+    av_zero_(s, (iz)sizeof(*s));
+    if (in->op == O_COPYMEM) {
+        d->v = in->a;
+        s->v = in->b;
+        return in->type != AV_VALIST;
+    }
+    if ((in->op != O_LOAD && in->op != O_STORE) || !av_isagg_(in->type) || in->sub) return 0;
+    av_pend *mem = in->op == O_LOAD ? s : d, *val = in->op == O_LOAD ? d : s;
+    mem->v = in->a;
+    mem->idx = in->idx;
+    mem->scale = in->scale;
+    mem->imm = in->imm;
+    val->v = in->op == O_LOAD ? in->dst : in->b;
+    val->isval = 1;
+    return val->v && f->vals[val->v].kind == V_SLOT;
+}
+
+// Whole-aggregate copies (av_copy, aggregate loads and stores, and the
+// copies inlining makes of aggregate arguments and results) to or from a
+// slot that scalar replacement can split are done a piece at a time (a
+// load and a store per field, all loads first), so that the slot is
+// reached by scalar accesses only.
+static void av_osplitagg_(av_module *m, av_fn *f)
+{
+    i32 ns = f->nslots;
+    b32 any = 0;
+    for (i32 i = 0; i < f->nins && !any; i++) {
+        av_ins *in = &f->ins[i];
+        any = (in->op == O_COPYMEM || ((in->op == O_LOAD || in->op == O_STORE) && av_isagg_(in->type)))
+              && in->type != AV_VALIST;
+    }
+    if (!any) return;
+    i32 *alias = av_palias_(m, f);
+    u8 *ok = NEW(m, ns, u8), *cp = NEW(m, f->nins, u8);
+    for (i32 s = 0; s < ns; s++) {
+        av_slot *sl = &f->slots[s];
+        ok[s] = !sl->param && !sl->gone && sl->size > 0 && sl->size <= 4096;
+    }
+    av_cpiece pc[16];
+    av_uslots u;
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        av_pend e[2];
+        if (in->op == O_ASM) {
+            struct av_asmrec *r = &f->asms[in->imm];
+            for (i32 k = 0; k < r->nout; k++) if (r->op[k].slot) ok[f->vals[r->op[k].slot].ref] = 0;
+        }
+        if (av_paggcopy_(f, in, &e[0], &e[1]) && av_aggpieces_(m, in->type, pc) >= 0) {
+            cp[i] = 1;
+            for (i32 k = 0; k < 2; k++) {
+                i32 w = f->vals[e[k].v].kind == V_SLOT ? e[k].v : alias[e[k].v];
+                if (!w) continue;
+                i32 s = f->vals[w].ref;
+                i64 off = f->vals[w].imm + e[k].imm;
+                if (e[k].idx || off < 0 || off + m->types[in->type].size > f->slots[s].size) ok[s] = 0;
+            }
+            continue;
+        }
+        if (in->dst && f->vals[in->dst].kind == V_SLOT) ok[f->vals[in->dst].ref] = 0;   // written whole
+        av_uslots_(f, in, &u);
+        for (i32 k = 0; k < u.n + u.np; k++) {
+            i32 v = k < u.n ? *u.v[k] : (i32)u.pp[k - u.n];
+            i32 w = f->vals[v].kind == V_SLOT ? v : alias[v];
+            if (!w || (in->op == O_COPY && alias[in->dst])) continue;
+            i32 s = f->vals[w].ref;
+            if (!av_paccok_(m, f, in, k < u.n ? u.v[k] : 0, w, s)) ok[s] = 0;
+        }
+    }
+    // which copies to split: those with a slot to promote at either end
+    i32 nsplit = 0;
+    for (i32 i = 0; i < f->nins; i++) {
+        if (!cp[i]) continue;
+        av_pend e[2];
+        av_paggcopy_(f, &f->ins[i], &e[0], &e[1]);
+        b32 want = 0;
+        for (i32 k = 0; k < 2; k++) {
+            i32 w = f->vals[e[k].v].kind == V_SLOT ? e[k].v : alias[e[k].v];
+            if (w && ok[f->vals[w].ref]) want = 1;
+        }
+        cp[i] = (u8)want;
+        nsplit += want;
+    }
+    if (!nsplit) return;
+    av_ins *old = f->ins;
+    i32 nold = f->nins;
+    f->ins = 0;
+    f->nins = f->cins = 0;
+    GROW(m, f->ins, f->nins, f->cins, nold + 31*nsplit);
+    for (i32 i = 0; i < nold; i++) {
+        av_ins in = old[i];
+        if (!cp[i]) {
+            *PUSH(m, f->ins, f->nins, f->cins) = in;
+            continue;
+        }
+        av_pend e[2];
+        av_paggcopy_(f, &in, &e[0], &e[1]);
+        for (i32 k = 0; k < 2; k++) if (e[k].isval) e[k].v = av_slotaddr_(f, e[k].v);
+        i32 np = av_aggpieces_(m, in.type, pc), r[16];
+        for (i32 q = 0; q < 2*np; q++) {   // the loads, then the stores
+            av_cpiece *p = &pc[q % np];
+            av_pend *x = &e[q < np];
+            av_ins *c = PUSH(m, f->ins, f->nins, f->cins);
+            av_zero_(c, (iz)sizeof(*c));
+            c->op = q < np ? O_LOAD : O_STORE;
+            c->type = p->t;
+            c->a = x->v;
+            c->idx = x->idx;
+            c->scale = x->scale;
+            c->imm = x->imm + p->off;
+            c->alias = in.alias;
+            c->line = in.line;
+            c->col = in.col;
+            c->file = in.file;
+            if (q < np) c->dst = r[q] = av_newval_(f, p->t, V_REG);
+            else c->b = r[q - np];
+        }
+    }
+    for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
+}
+
+static void av_opromote_(av_module *m, av_fn *f)
+{
+    i32 ns = f->nslots;
+    if (!ns || ns > 0x7ffff || av_retwice_(m, f)) return;
+    u8 *ok = NEW(m, ns, u8);
+    b32 any = 0;
+    for (i32 s = 0; s < ns; s++) {
+        av_slot *sl = &f->slots[s];
+        ok[s] = !sl->param && !sl->gone && sl->size > 0 && sl->size <= 4096;
+        any |= ok[s];
+    }
+    if (!any) return;
+    av_osplitagg_(m, f);
+    i32 *alias = av_palias_(m, f);
     // the accesses; anything else done with a slot's address keeps it in memory
     av_pacc *acc = 0;
     i32 nacc = 0, cacc = 0;
@@ -14978,19 +15188,12 @@ static void av_opromote_(av_module *m, av_fn *f)
             if (!w) continue;
             i32 s = f->vals[w].ref;
             if (in->op == O_COPY && alias[in->dst]) continue;   // a register standing for it
-            av_type t = in->type;
-            i64 off = f->vals[w].imm + in->imm;
-            av_type bt = in->op == O_STORE ? f->vals[in->b].type : t;   // a store may truncate its value
-            if ((in->op == O_LOAD || in->op == O_STORE) && k < u.n && u.v[k] == &in->a
-                    && f->vals[w].type == AV_PTR && !in->sub && !in->idx
-                    && !av_isagg_(t) && t != AV_F80 && t != AV_I128 && t != AV_VOID
-                    && (bt == t || (av_isint_(bt) && av_isint_(t) && bt != AV_I128))
-                    && off >= 0 && off + m->types[t].size <= f->slots[s].size) {
+            if (av_paccok_(m, f, in, k < u.n ? u.v[k] : 0, w, s)) {
                 if (ok[s]) {
                     av_pacc *pa = PUSH(m, acc, nacc, cacc);
                     pa->slot = s;
                     pa->ins = i;
-                    pa->off = off;
+                    pa->off = f->vals[w].imm + in->imm;
                 }
             } else {
                 ok[s] = 0;
@@ -15017,12 +15220,28 @@ static void av_opromote_(av_module *m, av_fn *f)
                 g->lo = pa->off;
                 g->hi = end;
                 g->vt = t;
+                g->fl = 0;
+                g->notfl = 0;
             } else {
                 av_pgrp *g = &grp[ngrp - 1];
                 if (pa->off != g->lo || end != g->hi || t != g->vt) g->vt = AV_VOID;   // mixed
                 if (end > g->hi) g->hi = end;
             }
             grpof[ord[k]] = ngrp - 1;
+        }
+        // a group of one size read and written as one float type, but for
+        // integer constants stored (C's zeroing before initializers), is
+        // held as that float type
+        for (i32 j = k0; j < k; j++) {
+            av_pgrp *g = &grp[grpof[ord[j]]];
+            av_ins *x = &f->ins[acc[ord[j]].ins];
+            if (g->vt != AV_VOID || g->hi - g->lo > 8) continue;
+            if (acc[ord[j]].off != g->lo || m->types[x->type].size != g->hi - g->lo) g->notfl = 1;
+            else if (av_isflt_(x->type)) {
+                if (g->fl && g->fl != x->type) g->notfl = 1;
+                g->fl = x->type;
+            }
+            else if (x->op != O_STORE || f->vals[x->b].kind != V_INT) g->notfl = 1;
         }
         for (i32 g = g0; g < ngrp; g++) {
             if (grp[g].hi - grp[g].lo <= 8) continue;
@@ -15054,7 +15273,7 @@ static void av_opromote_(av_module *m, av_fn *f)
     }
     if (!ngrp) return;
     for (i32 g = 0; g < ngrp; g++) {
-        if (grp[g].vt == AV_VOID) grp[g].vt = av_intofsize_(grp[g].hi - grp[g].lo);
+        if (grp[g].vt == AV_VOID) grp[g].vt = grp[g].fl && !grp[g].notfl ? grp[g].fl : av_intofsize_(grp[g].hi - grp[g].lo);
         grp[g].var = av_newval_(f, grp[g].vt, V_REG);
     }
     for (i32 s = 0; s < ns; s++) if (ok[s]) f->slots[s].gone = 1;
