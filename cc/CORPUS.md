@@ -184,18 +184,22 @@ one), then avcc's time divided by gcc's and clang's at the same level.
   three levels.
 - make: one test of 132 fails at every level (a test of make's own
   output timing).
-- Redis: the server tests ran flaky in the parallel corpus runs (gcc's
-  -O1 and -O2 builds failed there too); built alone, avcc's -O0, -O1 and
-  -O2 builds pass and agree.
+- Redis: built by one make in src/ (three top-level goals ran three makes
+  that raced building deps/, which made earlier runs fail at random); its
+  own tests are a part of its tcl suite (data types, expiry, keyspace,
+  sort).
 - mbedTLS: AES-NI is turned off for all compilers (its inline assembly
   uses SSE instructions avcc's assembler lacks).
 - musl: built as a static libc, its x86-64 math in C (the assembly
   versions use x87 and SSE register operands); a test program links
   statically against it.
-- CPython: builds; `Programs/_freeze_module` (avcc -O0) crashes in
-  dictionary lookups. The miscompiled object is Objects/dictobject.o
-  (found by linking gcc's and avcc's objects in halves); not yet narrowed
-  to the function.
+- CPython: extension modules are built into the interpreter
+  (MODULE_BUILDTYPE=static, for every compiler: avcc links no `-shared`),
+  so the tests find math, _struct and the rest; test_long stands in for
+  test_int, which needs the _testcapi test module.
+- busybox: its own testsuite; gcc's build fails the same 192 of 914 tests
+  (applets left out of defconfig, the environment).
+- curl: its test runner needs one line patched for perl 5.44.
 - libxml2: builds and agrees; its test runner reports no counts in this
   harness.
 - Projects that predate C23 build with -std=gnu17 for every compiler
@@ -206,13 +210,11 @@ one), then avcc's time divided by gcc's and clang's at the same level.
 At -O0, -O1 and -O2 unless noted:
 
 - c-testsuite: 220 of 220 (run as gnu17: its tests predate C23).
-- tcc's tests2: 109 of 139 run. The failures are tcc's own matters
-  (arm64, riscv and Windows tests, bound checking, tcc's diagnostics,
-  `-run` and linker tests, multi-file tests: 22) and avcc limits:
-  designator chains followed by positional values (152), VLA space reused
-  in loops (122), libatomic not linked as needed (151), MS bit-field
-  layout (95), `typeof_unqual` on arrays (156), and tests needing pre-C23
-  rules with a C23 default (46, as gcc 15 rejects it too).
+- tcc's tests2: 115 of 139 run (as gnu17, as tcc's tests predate C23;
+  156 as C23). The failures are tcc's own matters (arm64, riscv and
+  Windows tests, bound checking, tcc's diagnostics and warnings, `-run`
+  and linker tests, multi-file tests: 22) and avcc limits: libatomic not
+  linked as needed (151) and MS bit-field promotion (95).
 - csmith: 781 programs in batches at all levels during the phase, two
   failures (seeds 20262, 21234, an unsigned bit-field promotion), fixed
   and kept as cc/tests/lang/bitpromote.c; batches since: 0 failures.

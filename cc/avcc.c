@@ -37,7 +37,11 @@
 #define _POSIX_C_SOURCE 200809L   // clock_gettime (AVCC_TIME)
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
+#ifdef AVCC_CPARSE   // another cparse: cc -DAVCC_CPARSE='"path/cparse.h"'
+#include AVCC_CPARSE
+#else
 #include "../../cparse/cparse.h"
+#endif
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -722,7 +726,8 @@ static av_val mcvt(av_val v, MT from, MT to)
 typedef struct { int mem; av_val v; } Local;   // mem: v is the address
 static Map locals;       // cp_sym -> Local
 static Map labels;       // label/case statement node -> av_label id
-static Map vlasz;        // VLA semantic type -> I64 variable with its size
+static Map vlasz;        // VLA semantic type (its length expression, which copies share) -> I64 variable with its size
+static void *vlakey(cp_type *t) { return t->expr ? (void *)t->expr : (void *)t; }
 static Map gnames;       // cp_sym -> link name
 static Map addrlabels;   // label statement -> index for computed goto
 static Map asmmem;       // variables named by asm memory operands
@@ -758,13 +763,28 @@ static av_label gotolbl;   // and the one block that dispatches on it
 static av_val vlasp[256];          // stack saves of blocks holding VLAs
 static int nvlasp, brkh, conth;   // and the depth a break/continue returns to
 // cleanup attributes: calls owed when their block is left
-typedef struct { av_val fn, addr; int depth; cp_node *fin; } Cleanup;   // fin: a __finally block
+// blk: the statement whose end runs it (a block, a for with declarations, a __try)
+typedef struct { av_val fn, addr; cp_node *blk, *fin; } Cleanup;   // fin: a __finally block
 static Cleanup cln[512];
-static int ncln, bdepth, brkc, contc;
+static cp_node *curblk;   // the innermost block or for statement being compiled
+// VLAs allocated so far in the blocks being compiled, with the stack before
+// each: a goto to a label they do not reach gives their space back
+typedef struct { cp_node *blk; int32_t tok; av_val sp; } Vla;
+static Vla vlas[256];
+static int nvlas;
+static int ncln, brkc, contc;
 static av_label leavelbl;   // __leave: the end of the __try block
 static int leavec;
 
 static void stmt(cp_node *s);
+
+static int encloses(cp_node *b, cp_node *n)
+{
+    for (; n; n = n->parent) {
+        if (n == b) return 1;
+    }
+    return 0;
+}
 
 static void runcleanups(int downto)
 {
@@ -819,7 +839,7 @@ static av_val sizeval(cp_type *t, cp_node *where)
 {
     t = ST(t);
     if (isvla(t)) {
-        void *p = mapget(&vlasz, t);
+        void *p = mapget(&vlasz, vlakey(t));
         if (p) return vh(p);
         // an array of VLAs whose length is known
         if (t->len >= 0 && t->base) return av_mul(F, I64(t->len), sizeval(t->base, where));
@@ -836,12 +856,12 @@ static void evalvla(cp_type *syn)
         if (syn->kind == CP_T_ARRAY) {
             evalvla(syn->base);
             cp_type *sem = ST(syn->sem);
-            if (syn->expr && sem && isvla(sem) && !mapget(&vlasz, sem)) {
+            if (syn->expr && sem && isvla(sem) && !mapget(&vlasz, vlakey(sem))) {
                 av_val n0 = rval(syn->expr);
                 av_val n = isuns(syn->expr->ty) ? av_ucast(F, AV_I64, n0) : av_cast(F, AV_I64, n0);
                 av_val sz = av_var(F, AV_I64);
                 av_set(F, sz, av_mul(F, n, sizeval(sem->base, syn->expr)));
-                mapput(&vlasz, sem, hv(sz));
+                mapput(&vlasz, vlakey(sem), hv(sz));
             }
             return;
         }
@@ -868,6 +888,11 @@ static cp_attr *symattr(cp_sym *s, char const *name)
     for (cp_symref *r = s ? s->decls : 0; r; r = r->next) {
         cp_node *n = r->node;
         cp_attr *a = n ? cp_findattr(U, n->attrs, name) : 0;
+        if (a) return a;
+        // after a '*' of the declarator, as in char *__attribute__((cleanup(f))) s
+        for (cp_type *t = n ? n->type : 0; t && (t->kind == CP_T_POINTER || t->kind == CP_T_BLOCKPTR) && !a; t = t->base) {
+            a = cp_findattr(U, t->attrs, name);
+        }
         if (a) return a;
         cp_node *d = n ? cp_ancestor(n, CP_D_DECL) : 0;
         if (!d && n) d = cp_ancestor(n, CP_D_FUNC);
@@ -3069,6 +3094,7 @@ struct InitCtx {
     int nseen;       // the first element's, kept for the others
     cp_node *seen[32];
     av_val seenv[32];
+    cp_node *lead;   // an item whose designator an unbraced initagg takes
 };
 
 static int isstrlit(cp_node *v)
@@ -3173,6 +3199,19 @@ static void initval(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, c
     c->fn(c, t, off, boff, bw, v);
 }
 
+// a designator chain: the rest of it designates inside the subobject t,
+// and the items after it continue there, as far as t goes
+static cp_node *initchain(InitCtx *c, cp_type *t, int64_t off, cp_node *it, cp_node *d)
+{
+    cp_node *first = it, *keep = it->b;
+    first->b = d->next;
+    c->lead = first;
+    it = initagg(c, t, off, it, 0);
+    first->b = keep;
+    if (it == first) it = it->next;   // not taken: never loop on it
+    return it;
+}
+
 static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int braced)
 {
     t = ST(t);
@@ -3182,9 +3221,14 @@ static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int br
         while (it) {
             cp_node *v = it->a, *d = it->b;
             if (d) {
-                if (!braced) return it;
+                if (!braced && it != c->lead) return it;
                 if (d->kind != CP_E_DINDEX) { error(d, "bad designator"); return 0; }
                 int64_t lo = constof(d->a), hi = d->b ? constof(d->b) : lo;
+                if (d->next && hi == lo && isagg(et)) {   // [1].x = v, w: w follows v inside
+                    it = initchain(c, et, off + lo*es, it, d);
+                    idx = lo + 1;
+                    continue;
+                }
                 int outer = c->inrange;
                 if (hi > lo && !outer) { c->inrange = 1; c->nseen = 0; }
                 for (int64_t k = lo; k <= hi; k++) designated(c, et, off + k*es, -1, 0, d->next, v);
@@ -3214,12 +3258,17 @@ static cp_node *initagg(InitCtx *c, cp_type *t, int64_t off, cp_node *it, int br
     while (it) {
         cp_node *v = it->a, *d = it->b;
         if (d) {
-            if (!braced) return it;
+            if (!braced && it != c->lead) return it;
             if (d->kind != CP_E_DFIELD) { error(d, "bad designator"); return 0; }
             int direct = 1;
             int j = findmem(ms, d->text, &direct);
             if (j < 0) { error(d, "no member '%.*s'", (int)d->text.len, d->text.data); return 0; }
             Mem *m = &ms->m[j];
+            if (direct && d->next && isagg(m->t)) {   // .s.c = v, w: w follows v inside
+                it = initchain(c, m->t, off + m->off, it, d);
+                i = j + 1;
+                continue;
+            }
             if (!direct) designated(c, m->t, off + m->off, -1, 0, d, v);
             else designated(c, m->t, off + m->off, m->boff >= 0 ? off*8 + m->boff : -1, m->bw, d->next, v);
             i = j + 1;
@@ -3530,14 +3579,41 @@ bitfield:
 
 
 // a static object: returns its symbol name (made up if name is null)
+// measures an initializer: c->size becomes the end of the last byte written
+static void mfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_node *v)
+{
+    (void)boff; (void)bw;
+    t = ST(t);
+    int64_t n = t->size > 0 ? t->size : 0;
+    if (isarr(t) && isstrlit(v)) {
+        while (v->kind != CP_E_STRING) v = v->a;
+        if (t->size <= 0) n = v->sval.len;
+    } else if (isrec(t)) {
+        cp_node *x = v;
+        while (x->kind == CP_E_UNARY && x->op == CP_K_EXTENSION) x = x->a;
+        if (x->kind == CP_E_COMPOUND) {
+            initval(c, t, off, -1, 0, x->a);
+            return;
+        }
+    }
+    if (off + n > c->size) c->size = off + n;
+}
+
 static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *name)
 {
     t = ST(t);
     int64_t size = t->size;
     if (size < 0 && isarr(t)) size = ST(t->base)->size > 0 ? ST(t->base)->size : 1;
     if (size < 0) size = 0;
+    Mems *ms = init && isrec(t) ? members(t) : 0;
+    if (ms && ms->n && isarr(ms->m[ms->n - 1].t) && ST(ms->m[ms->n - 1].t)->size <= 0) {
+        // a flexible array member initialized (GNU C): the object grows
+        InitCtx m = {mfn, AV_NONE, 0, size, 0, 0, 0, 1, 0, 0, {0}, {{0}}, 0};
+        initval(&m, t, 0, -1, 0, init);
+        size = m.size;
+    }
     if (!name) name = fmt(".Lc%d", nanon++);
-    InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
+    InitCtx c = {sfn, AV_NONE, xalloc((size_t)size + 1), size, 0, 0, 0, 1, 0, 0, {0}, {{0}}, 0};
     if (init) initval(&c, t, 0, -1, 0, init);
     if (c.nr) flags &= ~AV_RDONLY;
     av_data *d = av_global(M, avs(name), flags);
@@ -3616,7 +3692,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
 static void initlocal(av_val base, cp_type *t, cp_node *init)
 {
     t = ST(t);
-    InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1, 0, 0, {0}, {{0}}};
+    InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1, 0, 0, {0}, {{0}}, 0};
     if (init->kind == CP_E_INITLIST || (isagg(t) && !fits(init, t))
             || (isarr(t) && isstrlit(init))) {
         zerofill(base, t->size);
@@ -3653,6 +3729,7 @@ static void localdecl(cp_node *d)
         if (isvla(t)) {
             evalvla(m->type);
             l->mem = 1;
+            if (nvlas < 256) vlas[nvlas++] = (Vla){curblk, m->tok, av_stacksave(F)};
             l->v = av_alloca(F, sizeval(t, m), 16);
         } else if (curenv && mapget(&curenv->off, s)) {   // used by nested functions
             evalvla(m->type);
@@ -3690,7 +3767,7 @@ static void localdecl(cp_node *d)
         if (cf && ncln < 512) {   // called with the variable's address when its block ends
             cln[ncln].fn = av_sym(F, avs(linkname(cf)));
             cln[ncln].addr = l->v;
-            cln[ncln++].depth = bdepth;
+            cln[ncln++].blk = curblk;
         }
     }
 }
@@ -4192,12 +4269,14 @@ static void stmt(cp_node *s)
     case CP_S_COMPOUND: {
         int vla = hasvla(s) && nvlasp < 256;
         if (vla) vlasp[nvlasp++] = av_stacksave(F);
-        int mark = ncln;
-        bdepth++;
+        int mark = ncln, vmark = nvlas;
+        cp_node *outer = curblk;
+        curblk = s;
         for (cp_node *x = s->list; x; x = x->next) stmt(x);
         runcleanups(mark);
         ncln = mark;
-        bdepth--;
+        nvlas = vmark;
+        curblk = outer;
         if (vla) av_stackrestore(F, vlasp[--nvlasp]);
         return;
     }
@@ -4249,6 +4328,9 @@ static void stmt(cp_node *s)
     case CP_S_FOR: {
         av_label top = av_newlabel(F), body = av_newlabel(F), next = av_newlabel(F),
                  done = av_newlabel(F);
+        int mark = ncln;   // the declaration's cleanups run when the loop ends
+        cp_node *outer = curblk;
+        curblk = s;
         if (s->d) stmt(s->d);
         av_place(F, top);
         if (s->a) {
@@ -4264,6 +4346,9 @@ static void stmt(cp_node *s)
         }
         av_jmp(F, top);
         av_place(F, done);
+        runcleanups(mark);
+        ncln = mark;
+        curblk = outer;
         return;
     }
     case CP_S_SWITCH: switchstmt(s); return;
@@ -4281,11 +4366,12 @@ static void stmt(cp_node *s)
         return;
     case CP_S_GOTO:
         if (s->ref) {
-            int ld = 0;   // the label's block depth: cleanups deeper than it run
-            for (cp_node *k = cp_ancestor(s->ref, CP_S_COMPOUND); k; k = cp_ancestor(k, CP_S_COMPOUND)) ld++;
-            int i = ncln;
-            while (i > 0 && cln[i - 1].depth > ld) i--;
+            int i = 0;   // the cleanups of statements not around the label run
+            while (i < ncln && encloses(cln[i].blk, s->ref)) i++;
             runcleanups(i);
+            int v = 0;   // VLAs before the label in blocks around it stay
+            while (v < nvlas && encloses(vlas[v].blk, s->ref) && vlas[v].tok < s->ref->tok) v++;
+            if (v < nvlas) av_stackrestore(F, vlas[v].sp);
             av_jmp(F, lbl(s->ref));
         } else error(s, "goto to an unknown label");
         deadend();
@@ -4327,7 +4413,7 @@ static void stmt(cp_node *s)
         if (fin) {
             memset(&cln[ncln], 0, sizeof(cln[ncln]));
             cln[ncln].fin = h->b;
-            cln[ncln++].depth = bdepth;
+            cln[ncln++].blk = s;
         }
         stmt(s->a);
         av_jmp(F, end);
@@ -4560,7 +4646,8 @@ static void blockfn(Block *b)
     mapclear(&vlasz);
     returns_twice = builtin_setjmp = 0;
     nvlasp = brkh = conth = 0;
-    ncln = bdepth = brkc = contc = 0;
+    ncln = brkc = contc = nvlas = 0;
+    curblk = 0;
     curenv = 0;
     chainv = AV_NONE;
     gotovar = AV_NONE;
@@ -4782,7 +4869,8 @@ static void funcdef(cp_node *d)
     mapclear(&asmmem);
     returns_twice = builtin_setjmp = 0;
     nvlasp = brkh = conth = 0;
-    ncln = bdepth = brkc = contc = 0;
+    ncln = brkc = contc = nvlas = 0;
+    curblk = 0;
     cp_walk(d->a, prescan, 0);
     if (builtin_setjmp) av_symflags(M, avs(name), (inlfl & ~AV_INLINE) | AV_NOINLINE);
     loc(d);

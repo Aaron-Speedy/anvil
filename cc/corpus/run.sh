@@ -9,18 +9,22 @@
 #   work          a deterministic workload; its output is compared
 #   bench         a benchmark command (timed)
 #   jitwork       optional: the workload compiled into memory (avcc -run)
-# Results go to results/PROJECT.txt (key=value); mktable.sh makes the
-# tables in cc/CORPUS.md. Needs AVCC, and DL (downloads) and WORK (build
-# trees, deleted after) directories.
+# Results go to $RESULTS/PROJECT.txt (key=value; RESULTS defaults to
+# results/ here); mktable.sh makes the tables in cc/CORPUS.md. Needs AVCC,
+# and DL (downloads) and WORK (build trees, deleted after) directories.
+# One run at a time per WORK (a lock there), since runs share its trees.
 HERE=$(cd "$(dirname "$0")" && pwd)
-: ${AVCC:?} ${DL:?} ${WORK:?}
-VARIANTS="avcc0 avcc1 avcc2 gcc0 gcc1 gcc2 clang1 clang2"
+: ${AVCC:?} ${DL:?} ${WORK:?} ${RESULTS:=$HERE/results}
+mkdir -p $WORK $RESULTS
+exec 9> $WORK/.corpus.lock
+flock -n 9 || { echo "another corpus run holds $WORK/.corpus.lock"; exit 1; }
+: ${VARIANTS:="avcc0 avcc1 avcc2 gcc0 gcc1 gcc2 clang1 clang2"}   # a subset for checking (gcc0 makes the reference output)
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 for p in "$@"; do
     unset url; unset -f jitwork; . $HERE/projects/$p.sh
     mkdir -p $DL/$p
     [ -f $DL/$p/src.tar ] || curl -fsSL -o $DL/$p/src.tar "$url" || { echo "$p: download failed"; continue; }
-    R=$HERE/results/$p.txt
+    R=$RESULTS/$p.txt
     : > $R
     rec() { echo "$1=$2" >> $R; }
     for v in $VARIANTS; do

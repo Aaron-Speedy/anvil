@@ -6,9 +6,13 @@
 # run.sh builds it (into WORK/PROJECT-VARIANT, kept for profiling, built
 # again only for avcc), then its bench runs three times: instructions,
 # and the fewest cycles. Results replace ins_VARIANT and cyc_VARIANT (in
-# millions) in results/PROJECT.txt; mktable.sh puts them in CORPUS.md.
+# millions) in $RESULTS/PROJECT.txt (default results/ here); mktable.sh
+# puts them in CORPUS.md. It takes run.sh's lock on WORK.
 HERE=$(cd "$(dirname "$0")" && pwd)
-: ${DL:?} ${WORK:?}
+: ${DL:?} ${WORK:?} ${RESULTS:=$HERE/results}
+mkdir -p $WORK $RESULTS
+exec 9> $WORK/.corpus.lock
+flock -n 9 || { echo "another corpus run holds $WORK/.corpus.lock"; exit 1; }
 PMU=$WORK/pmu
 [ -x $PMU ] || cc -O2 -o $PMU $HERE/pmu.c || exit 1
 v=$1; shift
@@ -35,7 +39,7 @@ for p in "$@"; do
         c=$(echo $r | awk '{printf "%d", $1}'); ins=$(echo $r | awk '{printf "%d", $3}')
         [ -z "$best" ] || [ $c -lt $best ] && best=$c
     done
-    R=$HERE/results/$p.txt
+    R=$RESULTS/$p.txt
     touch $R
     sed -i "/^ins_$v=/d; /^cyc_$v=/d" $R
     echo "ins_$v=$ins" >> $R

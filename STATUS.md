@@ -207,7 +207,11 @@ from avcc (.Lc, .Lfn) would collide and need renaming too.
 
 ## Next
 
-- Validate the WIP commit (runall.sh, deep.sh), split it into commits.
+- The WIP commit 55a830c is validated (run.sh maint4, deep.sh maint1);
+  it stays one commit: splitting it would rewrite seven later commits
+  whose hashes are recorded (the installed avcc is df4430d). Its three
+  changes: liveness as per-block lists, known-bits as a worklist, hosted
+  av_cpy_/av_zero_ through memcpy/memset.
 - Parallel IR building in avcc: one av_module per thread joined by
   av_join in function order; needs avcc's ~54 globals per thread
   (__thread) and thread-safe cparse queries (cparse-fast helper's branch
@@ -234,3 +238,20 @@ Branch `fast` in work/cparse-fast: 38d830f lexer (sqlite3.c cparse
 350 ms loaded. Next: snaptest.sh/avtest.sh in work/gtmp/cpf/tools on
 ea5dba1; cp_hostconfig runs cc twice (30-50 ms); then thread safety
 of tree queries for avcc. Untracked corpus/src symlink: do not commit.
+
+## Branch gaps-corpus (merged into gaps 2026-12-02)
+
+Corpus work: every project builds and agrees with gcc at -O0/-O1/-O2.
+Full corpus run (merged gaps, binary before 10e62ed) is in
+work/gtmp/corpus/final/ (summary: work/gtmp/corpus/sum1.txt); all
+projects pass except Redis -O2 (623/633, fixed by 10e62ed, verified by
+hand: 1079/1079) and libxml2 (old check, 0/0; new check 7/7 by hand).
+
+avcc needs cparse branch avcc-fixes (worktree work/cparse-avcc-fixes:
+a42b2ad, d2d24f5, 7530bec, 2b79187) for builtin types, statement scopes
+and typeof_unqual; build with -DAVCC_CPARSE='"path/cparse.h"', tests with
+CPARSE_H=path.
+
+cparse avcc-fixes is merged into cparse main (4cef205), so the default
+../cparse has them. Next: rerun redis and libxml2, then one clean full
+run for CORPUS.md.

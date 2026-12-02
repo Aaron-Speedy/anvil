@@ -1,6 +1,24 @@
 // regression: a computed goto with more than 64 targets and many values
-// live across the dispatch (phis with many arguments)
+// live across the dispatch (phis with many arguments); a goto back before
+// a VLA's declaration gives its space back (tcc's tests2/122_vla_reuse.c),
+// as does one out of its block
 #include <stdio.h>
+__attribute__((noinline)) static int vlareuse(void)
+{
+    int n = 0, same = 1;
+    char *first = 0;
+again:;
+    char x[n % 7 + 50];
+    if (!first) first = x;
+    same &= x == first;
+    x[0] = (char)n;
+    {
+        char y[n % 5 + 20];
+        y[0] = x[0];
+        if (++n < 200000 && y[0] >= 0) goto again;
+    }
+    return same;
+}
 __attribute__((noinline)) long run(const unsigned char *pc)
 {
     static void *tab[] = {&&l0, &&l1, &&l2, &&l3, &&l4, &&l5, &&l6, &&l7, &&l8, &&l9, &&l10, &&l11, &&l12, &&l13, &&l14, &&l15, &&l16, &&l17, &&l18, &&l19, &&l20, &&l21, &&l22, &&l23, &&l24, &&l25, &&l26, &&l27, &&l28, &&l29, &&l30, &&l31, &&l32, &&l33, &&l34, &&l35, &&l36, &&l37, &&l38, &&l39, &&l40, &&l41, &&l42, &&l43, &&l44, &&l45, &&l46, &&l47, &&l48, &&l49, &&l50, &&l51, &&l52, &&l53, &&l54, &&l55, &&l56, &&l57, &&l58, &&l59, &&l60, &&l61, &&l62, &&l63, &&l64, &&l65, &&l66, &&l67, &&l68, &&l69, &&l70, &&l71};
@@ -82,6 +100,7 @@ l71: return a + b * 3 + c * 5 + d * 7 + e * 11 + f * 13 + g * 17 + h * 19 + step
 }
 int main(void)
 {
+    printf("vla %d\n", vlareuse());
     unsigned char code[400];
     unsigned x = 12345;
     for (int i = 0; i < 399; i++) { x = x * 1103515245 + 12345; code[i] = (unsigned char)((x >> 16) % 71); }
