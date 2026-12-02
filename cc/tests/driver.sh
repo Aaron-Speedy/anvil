@@ -10,6 +10,8 @@
 # - SIMD: SSE2 on x86-64 Linux; elsewhere none advertised, one clear error
 # - an error is labelled error: (promoted cparse warnings too)
 # - __has_builtin is true for every builtin avcc's builtin() tests for
+# - atomic memory orders (x86-64 mov or xchg; AArch64 str/stlr/ldr/ldar),
+#   -rdynamic, undeclared names in sizeof/_Alignof (max_align_t in C99)
 AVCC=$(realpath "$1")
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
 T=${TMPDIR:-/tmp}/avcc-driver.$$
@@ -106,6 +108,38 @@ sed -n '/^static av_val builtin(cp_node \*e, int \*done)$/,/^}/p' $SRC/cc/avcc.c
     grep -o 'namedis(c, "__builtin_[a-z0-9_]*")' | grep -o '__builtin_[a-z0-9_]*' | sort -u |
     while read n; do printf '#if !__has_builtin(%s)\n#error no %s\n#endif\n' $n $n; done > hb.c
 if [ -s hb.c ] && $AVCC -E -o /dev/null hb.c > err 2>&1; then pass=$((pass+1)); else bad "__has_builtin:"; head -5 err; fi
+
+# atomic stores and loads by memory order: relaxed and release stores are a
+# plain mov on x86-64 (only seq_cst is xchg); AArch64 str, stlr, ldr, ldar
+cat > ao.c <<'EOF'
+unsigned long x;
+void rlx(unsigned long v) { __atomic_store_n(&x, v, __ATOMIC_RELAXED); }
+void rel(unsigned long v) { __atomic_store_n(&x, v, __ATOMIC_RELEASE); }
+void sc(unsigned long v) { __atomic_store_n(&x, v, __ATOMIC_SEQ_CST); }
+unsigned long lrlx(void) { return __atomic_load_n(&x, __ATOMIC_RELAXED); }
+unsigned long lacq(void) { return __atomic_load_n(&x, __ATOMIC_ACQUIRE); }
+EOF
+$AVCC -O2 -S -o ao.s ao.c > err 2>&1 && [ "$(grep -c 'xchg' ao.s)" = 1 ] && [ "$(grep -c 'mov %rdx,x(%rip)' ao.s)" = 2 ] &&
+    pass=$((pass+1)) || { bad "x86-64 atomic store orders:"; grep -E 'xchg|x\(%rip\)' ao.s | head -5; }
+if command -v llvm-objdump > /dev/null; then
+    $AVCC -O2 -target aarch64 -c -o ao.o ao.c > err 2>&1 && llvm-objdump -d ao.o > ao.d &&
+        [ "$(grep -cw stlr ao.d) $(grep -cw str ao.d) $(grep -cw ldar ao.d) $(grep -cw ldr ao.d)" = "2 1 1 1" ] &&
+        pass=$((pass+1)) || { bad "AArch64 atomic orders:"; grep -wE 'stlr|str|ldar|ldr' ao.d | head -5; }
+fi
+# -rdynamic: dlsym finds the executable's own functions
+cat > rd.c <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+void hello(void) {}
+int main(void) { printf("%s\n", dlsym(RTLD_DEFAULT, "hello") ? "found" : "not found"); return 0; }
+EOF
+rm -f x; $AVCC -rdynamic -o x rd.c -ldl > err 2>&1 && [ "$(./x)" = found ] && pass=$((pass+1)) || { bad "-rdynamic:"; head -3 err; }
+rm -f x; $AVCC -o x rd.c -ldl > err 2>&1 && [ "$(./x)" = "not found" ] && pass=$((pass+1)) || bad "exported without -rdynamic"
+# an undeclared name in sizeof or _Alignof is an error (max_align_t in C99)
+printf '#include <stddef.h>\nint a = _Alignof(max_align_t);\n' > ma.c
+if $AVCC -std=c99 -c -o x.o ma.c > err 2>&1; then bad "max_align_t accepted in C99"
+else grep -q 'error: undeclared identifier max_align_t' err && pass=$((pass+1)) || bad "max_align_t: $(head -1 err)"; fi
+$AVCC -std=c11 -c -o x.o ma.c > err 2>&1 && pass=$((pass+1)) || bad "max_align_t in C11: $(head -1 err)"
 
 cd / && rm -rf $T
 echo "avcc driver tests: $pass passed, $fail failed"

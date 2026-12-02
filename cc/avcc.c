@@ -2081,6 +2081,15 @@ static char const *libcbuiltins[] = {
 
 static int64_t constof(cp_node *);
 
+// A memory order argument (__ATOMIC_RELAXED 0 ... __ATOMIC_SEQ_CST 5) as
+// anvil's; not a constant: sequentially consistent
+static int memorder(cp_node *o)
+{
+    int64_t v = 5;
+    if (!o || !cp_constint(o, &v)) return AV_SEQCST;
+    return v == 0 ? AV_RELAXED : v == 1 || v == 2 ? AV_ACQUIRE : v == 3 ? AV_RELEASE : v == 4 ? AV_ACQREL : AV_SEQCST;
+}
+
 // The __sync, __atomic and __c11_atomic builtins, on anvil's atomics.
 // Every memory order is treated as sequentially consistent.
 static av_val atomicop(cp_node *e, cp_str name, int *done)
@@ -2176,7 +2185,9 @@ static av_val atomicop(cp_node *e, cp_str name, int *done)
     }
     if (!strcmp(n, "__atomic_load_n") || !strcmp(n, "__atomic_load")) {
         av_val p = rval(a0);
-        av_val v = av_aload(F, t, p);
+        cp_node *ord = !strcmp(n, "__atomic_load") ? a2 : a1;
+        int o = memorder(ord);
+        av_val v = av_aloado(F, t, p, o == AV_RELAXED || o == AV_ACQUIRE ? o : AV_SEQCST);
         *done = 1;
         if (!strcmp(n, "__atomic_load")) {   // (p, ret, order)
             av_store(F, rval(a1), v);
@@ -2192,12 +2203,14 @@ static av_val atomicop(cp_node *e, cp_str name, int *done)
         av_val v;
         if (!strcmp(n, "__sync_lock_release") || !strcmp(n, "__atomic_clear")) {
             v = av_int(F, t, 0);
+            int o = !strcmp(n, "__atomic_clear") ? memorder(a1) : AV_RELEASE;
             if (a1) discard(a1);
-            av_vstore(F, p, v);   // a release store: plain on x86
+            av_astoreo(F, p, v, o == AV_RELAXED || o == AV_RELEASE ? o : AV_SEQCST);
         } else {
             v = !strcmp(n, "__atomic_store") ? av_load(F, t, rval(a1)) : VALUE(a1);
+            int o = memorder(a2);
             if (a2) discard(a2);
-            av_astore(F, p, v);
+            av_astoreo(F, p, v, o == AV_RELAXED || o == AV_RELEASE ? o : AV_SEQCST);
         }
         *done = 1;
         return I32(0);
@@ -6492,6 +6505,7 @@ int main(int argc, char **argv)
     char *out = 0;
     int compileonly = 0, asmout = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
     int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
+    int rdynamic = 0;   // -rdynamic, -Wl,-E: the executable exports its globals
     int shared = 0, pic = 0;
     char *sonm = 0;
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
@@ -6541,6 +6555,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
         else if (!strcmp(a, "-shared")) shared = pic = 1;
+        else if (!strcmp(a, "-rdynamic")) rdynamic = 1;
         else if (!strcmp(a, "-fPIC") || !strcmp(a, "-fpic")) pic = 1;
         else if (!strcmp(a, "-fno-PIC") || !strcmp(a, "-fno-pic")) pic = 0;
         else if (!strcmp(a, "-r")) relocatable = 1;
@@ -6561,6 +6576,7 @@ int main(int argc, char **argv)
             for (char *o = a + 4; *o;) {
                 size_t n = strcspn(o, ",");
                 if (n == 11 && !strncmp(o, "--as-needed", n)) asneeded = 1;
+                if ((n == 2 && !strncmp(o, "-E", n)) || (n == 16 && !strncmp(o, "--export-dynamic", n))) rdynamic = 1;
                 if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
                 if ((n == 7 && !strncmp(o, "-soname", n)) || (n == 2 && !strncmp(o, "-h", n))) {
                     o += n + (o[n] == ',');
@@ -6717,9 +6733,10 @@ int main(int argc, char **argv)
             // compiler must reject those, as gcc does
             static char const *const fatal[] = {"unknown type name", "no member named ",
                 "member access on incomplete type", "array size is negative", "conflicting types for ",
-                "lvalue required as increment", "too many arguments to function", "too few arguments to function"};
+                "lvalue required as increment", "too many arguments to function", "too few arguments to function",
+                "undeclared identifier "};   // the last: in sizeof and _Alignof (unevaluated) nothing else catches it
             int guess = 0;
-            for (int f = 0; f < 8; f++) guess |= contains(m, fatal[f]);
+            for (int f = 0; f < 9; f++) guess |= contains(m, fatal[f]);
             for (ptrdiff_t k = 0; k + 46 < m.len && !guess; k++) {
                 guess = !memcmp(m.data + k, "unknown name taken for an attribute macro: ", 43)
                         && m.data[k + 43] != '_';   // reserved names: extensions (__block)
@@ -6967,6 +6984,7 @@ int main(int argc, char **argv)
     lo.nodynamic = isstatic;
     lo.asneeded = asneeded;
     lo.shared = shared;
+    lo.exportdynamic = rdynamic;
     if (sonm) lo.soname = avs(sonm);
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;

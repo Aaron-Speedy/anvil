@@ -584,6 +584,15 @@ av_val av_cmpxchg(av_fn *, av_val addr, av_val expected, av_val desired);
 av_val av_aload(av_fn *, av_type, av_val addr);
 void   av_astore(av_fn *, av_val addr, av_val);
 void   av_fence(av_fn *);
+// Atomic loads and stores of a weaker order (C11's memory_order; AV_SEQCST
+// is av_aload and av_astore). x86-64: a store other than AV_SEQCST is a
+// plain mov (not xchg); loads are always a mov. AArch64: relaxed is ldr
+// and str, the others ldar and stlr. A load's order is relaxed, acquire
+// (consume too) or seq_cst; a store's relaxed, release or seq_cst (the
+// others are an error). Never removed or moved by the optimizer.
+enum { AV_SEQCST, AV_RELAXED, AV_ACQUIRE, AV_RELEASE, AV_ACQREL };
+av_val av_aloado(av_fn *, av_type, av_val addr, int32_t order);
+void   av_astoreo(av_fn *, av_val addr, av_val, int32_t order);
 // Address of field i of the struct or union of type t at addr, or of
 // element i of the array (or vector) type t.
 av_val av_field(av_fn *, av_val addr, av_type t, int32_t i);
@@ -796,6 +805,9 @@ typedef struct {
     // given; undefined symbols are imports. soname is its DT_SONAME.
     int32_t       shared;
     av_str        soname;
+    // A dynamic executable that also exports the global symbols it
+    // defines (ld -E, gcc -rdynamic), for dlsym and its libraries.
+    int32_t       exportdynamic;
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -3467,11 +3479,36 @@ av_val av_aload(av_fn *f, av_type t, av_val addr)
 
 void av_astore(av_fn *f, av_val addr, av_val v)
 {
+    av_astoreo(f, addr, v, AV_SEQCST);
+}
+
+// O_ATOMIC AT_STORE: scale is the order (AV_SEQCST, AV_RELAXED, AV_RELEASE)
+void av_astoreo(av_fn *f, av_val addr, av_val v, int32_t order)
+{
     FGUARD(f, );
     i32 a = av_addrarg_(f, addr, "av_astore");
     i32 x = av_use_(f, v, "av_astore");
     if (!a || !x) return;
+    if (order != AV_SEQCST && order != AV_RELAXED && order != AV_RELEASE) {
+        av_ferr_(f, "av_astoreo: bad order %d for a store", order);
+        return;
+    }
+    i32 n = f->nins;
     av_atomic_(f, AT_STORE, a, x, 0, "av_astore");
+    if (f->nins > n && f->ins[f->nins - 1].op == O_ATOMIC) f->ins[f->nins - 1].scale = (u8)order;
+}
+
+av_val av_aloado(av_fn *f, av_type t, av_val addr, int32_t order)
+{
+    if (f && order != AV_SEQCST && order != AV_RELAXED && order != AV_ACQUIRE) {
+        av_ferr_(f, "av_aloado: bad order %d for a load", order);
+        return av_mkh_(f, av_dummy_(f, t));
+    }
+    av_val r = av_aload(f, t, addr);
+    if (f && r.id && order == AV_RELAXED && f->nins && f->ins[f->nins - 1].op == O_LOAD) {
+        f->ins[f->nins - 1].sub = 1;   // volatile: AArch64 ldr
+    }
+    return r;
 }
 
 void av_fence(av_fn *f)
@@ -6953,6 +6990,10 @@ static void av_genatomic_(av_cg *g, av_ins *in)
     av_rm x = av_addr_(g, in->a, RCX, 0);
     switch (in->sub) {
     case AV_AXCHG: case AT_STORE:
+        if (in->sub == AT_STORE && in->scale != AV_SEQCST) {   // relaxed, release: a plain store
+            av_store_(a, sz, x, RDX);
+            break;
+        }
         av_xop_(a, sz, 0x86, 0x87, RDX, x, 0);   // xchg locks by itself
         av_mov_rr_(a, 8, RAX, RDX);
         break;
@@ -17457,7 +17498,8 @@ static void av_agenatomic_(av_cg *g, av_ins *in)
         i64 d;
         i32 b = av_avaddr_(g, in->a, 0, &d);
         if (b != A_AT || d) av_aaddk_(g, 1, A_AT, b, d);
-        av_a4_(g, 0x089ffc00u | s << 30 | AR(A_AT) << 5 | AR(rv));   // stlr
+        if (in->scale == AV_RELAXED) av_a4_(g, 0x39000000u | s << 30 | AR(A_AT) << 5 | AR(rv));   // str
+        else av_a4_(g, 0x089ffc00u | s << 30 | AR(A_AT) << 5 | AR(rv));   // stlr
         return;
     } else {
         i64 d;
@@ -21735,6 +21777,7 @@ struct av_image {
     av_str     *groups; i32 ngroups, cgroups;
     b32         jit, dynamic;
     b32         shared;     // a shared library (base 0)
+    b32         expdyn;     // an executable exporting its globals (-rdynamic)
     b32         statictls;  // initial exec thread-locals (DF_STATIC_TLS)
     b32         ownstart;   // static with the built-in _start (no C library)
     av_str      soname;
@@ -22174,7 +22217,7 @@ static b32 av_linkprep_(av_image *L)
         }
     }
     // a shared library exports what it defines, but hidden symbols
-    for (i32 gi = 0; gi < L->ng && L->shared; gi++) {
+    for (i32 gi = 0; gi < L->ng && (L->shared || (L->expdyn && L->dynamic)); gi++) {
         av_gsym *g = &L->g[gi];
         if (g->obj < 0) continue;
         av_osym *d = &L->objs[g->obj].syms[g->sym];
@@ -24785,6 +24828,7 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
     u64 base = shared ? 0 : 0x400000;
     if (L) {
         L->shared = shared;
+        L->expdyn = opt->exportdynamic != 0;
         L->soname = opt->soname;
         L->libs = opt->libs;
         L->libbytes = opt->libbytes;
