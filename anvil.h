@@ -7321,7 +7321,9 @@ static u64 av_vlane0_(av_fn *f, i32 v)
 // apart lane by lane first (av_lowervec_). VO_X86 always is.
 static b32 av_vnative_(av_module *m, av_ins *in, av_fn *f)
 {
-    av_type t = in->type, e = av_vlane_(t);
+    av_type t = in->type;
+    if (!av_isvec_(t)) return 1;   // VO_LANE, VO_X86 with a scalar or no result
+    av_type e = av_vlane_(t);
     i32 ls = av_lsize_(e);
     b32 flt = av_isflt_(e), s41 = (m->cpu & AV_SSE41) != 0, avx2 = (m->cpu & AV_AVX2) != 0;
     switch (in->sub) {
