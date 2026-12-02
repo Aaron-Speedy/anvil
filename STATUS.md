@@ -38,6 +38,10 @@ new file in build/, mv over; the previous one stays as build/avcc.prev).
 - Inline assembler: jmp/call *%reg were encoded as jmp *0 (wrong code,
   silently); call 1f and lea 1f(%rip) to local labels added.
 - __AVCC__ (1) and __AVCC_MINOR__ (1) predefined; --version says 1.1.
+- -g: a record first reached through a typedef'd pointer it contains
+  (typedef struct N *P; struct N { P next; }) failed in av_dt_field;
+  the record is now made before the pointer. Debug record names are the
+  tag alone (gdb printed "struct struct N"); anonymous ones have none.
 - cparse warnings that avcc makes fatal (member access on an incomplete
   type, unknown type name, ...) print as error:, not warning:.
 - Known interop caveat (unchanged): avcc compiles with -mno-sse, so

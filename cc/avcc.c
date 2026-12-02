@@ -466,12 +466,47 @@ static cp_type *ptarget(cp_type *t)
 
 static Map dtmap;
 
+static av_dtype dtype(cp_type *t);
+
+// a record's debug type, its fields still to add (dtfields)
+static av_dtype dtrecord(cp_type *t)
+{
+    cp_str name = cp_typename(&CA, U, t);   // "struct tag": the tag alone, none if anonymous
+    for (int k = 0; k < 2; k++) {
+        cp_str kw = k ? cp_cstr("union ") : cp_cstr("struct ");
+        if (name.len >= kw.len && !memcmp(name.data, kw.data, (size_t)kw.len)) {
+            name.data += kw.len;
+            name.len -= kw.len;
+        }
+    }
+    if (name.len && name.data[0] == '<') name.len = 0;
+    av_dtype d = av_dt_record(M, (av_str){name.data, name.len}, t->kind == CP_T_UNION, t->size);
+    mapput(&dtmap, t, (void *)(intptr_t)d);
+    return d;
+}
+
+static void dtfields(cp_type *t, av_dtype d)
+{
+    cp_field *f;
+    int32_t n = cp_fields(&CA, t, &f);
+    for (int32_t i = 0; i < n; i++) {
+        av_dtype ft = dtype(f[i].type);
+        if (ft <= 0) continue;
+        if (f[i].bitwidth >= 0) {
+            av_dt_field(M, d, (av_str){f[i].name.data, f[i].name.len}, ft,
+                        f[i].bitoffset / 8, (int32_t)(f[i].bitoffset % 8), f[i].bitwidth);
+        } else {
+            av_dt_field(M, d, (av_str){f[i].name.data, f[i].name.len}, ft, f[i].offset, 0, 0);
+        }
+    }
+}
+
 static av_dtype dtype(cp_type *t)
 {
     t = ST(t);
     if (!t || isvoid(t)) return 0;
     void *c = mapget(&dtmap, t);
-    if (c) return (av_dtype)(intptr_t)c;
+    if (c) return c == (void *)(intptr_t)-1 ? 0 : (av_dtype)(intptr_t)c;
     av_dtype d = 0;
     cp_str name = cp_typename(&CA, U, t);
     av_str nm = {name.data, name.len};
@@ -481,30 +516,28 @@ static av_dtype dtype(cp_type *t)
                                        || t->basic == CP_BT_INT128 || t->basic == CP_BT_UINT128)) break;
         d = av_dt_scalar(M, nm, sty(t, 0));
         break;
-    case CP_T_POINTER:
-        mapput(&dtmap, t, (void *)(intptr_t)-1);   // a cycle through this pointer: void *
+    case CP_T_POINTER: {
+        cp_type *b = ST(t->base);
+        if (b && (b->kind == CP_T_STRUCT || b->kind == CP_T_UNION) && !mapget(&dtmap, b)) {
+            // a pointer to a record: the record first, so a field of it that
+            // is this pointer (struct N { P next; }, P a typedef) finds both
+            av_dtype r = dtrecord(b);
+            d = av_dt_pointer(M, r);
+            mapput(&dtmap, t, (void *)(intptr_t)d);
+            dtfields(b, r);
+            return d;
+        }
+        mapput(&dtmap, t, (void *)(intptr_t)-1);   // a cycle through this pointer: no type
         d = av_dt_pointer(M, isfunc(t->base) ? 0 : dtype(t->base));
-        break;
+    } break;
     case CP_T_ARRAY: {
         av_dtype e = dtype(t->base);
         if (e) d = av_dt_array(M, e, t->len);
     } break;
-    case CP_T_STRUCT: case CP_T_UNION: {
-        d = av_dt_record(M, nm, t->kind == CP_T_UNION, t->size);
-        mapput(&dtmap, t, (void *)(intptr_t)d);
-        cp_field *f;
-        int32_t n = cp_fields(&CA, t, &f);
-        for (int32_t i = 0; i < n; i++) {
-            av_dtype ft = dtype(f[i].type);
-            if (!ft) continue;
-            if (f[i].bitwidth >= 0) {
-                av_dt_field(M, d, (av_str){f[i].name.data, f[i].name.len}, ft,
-                            f[i].bitoffset / 8, (int32_t)(f[i].bitoffset % 8), f[i].bitwidth);
-            } else {
-                av_dt_field(M, d, (av_str){f[i].name.data, f[i].name.len}, ft, f[i].offset, 0, 0);
-            }
-        }
-    } break;
+    case CP_T_STRUCT: case CP_T_UNION:
+        d = dtrecord(t);
+        dtfields(t, d);
+        break;
     }
     if (mapget(&dtmap, t) == (void *)(intptr_t)-1 && d) mapput(&dtmap, t, (void *)(intptr_t)d);
     else if (!mapget(&dtmap, t)) mapput(&dtmap, t, (void *)(intptr_t)d);

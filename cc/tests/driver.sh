@@ -6,6 +6,7 @@
 #   (merged with the target's ld -r) and -r
 # - a file-scope asm that does not assemble fails the compile: exit
 #   status 1 and no object
+# - -g on a self-referential record through a typedef'd pointer
 # - an error is labelled error: (promoted cparse warnings too)
 # - __has_builtin is true for every builtin avcc's builtin() tests for
 AVCC=$(realpath "$1")
@@ -80,6 +81,10 @@ for f in inc.c unk.c; do
     elif grep -q 'warning:' err || ! grep -q 'error:' err; then bad "$f: $(head -1 err)"
     else pass=$((pass+1)); fi
 done
+
+# -g: a record first reached through a typedef'd pointer it contains
+printf 'typedef struct N *P;\nstruct N { P next; };\nint f(P n) { return n->next != 0; }\n' > rec.c
+$AVCC -g -c -o x.o rec.c > err 2>&1 && pass=$((pass+1)) || { bad "-g rec.c:"; head -3 err; }
 
 # every builtin avcc tests for by name, __has_builtin has
 sed -n '/^static av_val builtin(cp_node \*e, int \*done)$/,/^}/p' $SRC/cc/avcc.c |

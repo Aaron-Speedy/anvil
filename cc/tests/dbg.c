@@ -27,3 +27,11 @@ int main(int argc, char **argv)
     printf("%d %g %s\n", t, ratio, argc > 1 ? argv[1] : "-");
     return t != 88;
 }
+
+// debug types: a record reached first through a typedef'd pointer to it
+// that it contains; record names without struct/union; an anonymous one
+typedef struct node *nodep;
+struct node { nodep next; int v; };
+struct node chain2 = {0, 2}, chain1 = {&chain2, 1};
+struct { int a; } anon = {3};
+int walk(nodep n) { return n->next ? walk(n->next) + n->v : n->v; }

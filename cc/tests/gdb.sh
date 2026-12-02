@@ -48,6 +48,12 @@ argc = 1
 #0 .*main .* at .*dbg.c:27
 28	    return t != 88;
 P
+check "recursive and anonymous records" "ptype walk" "ptype chain1" "print chain1.next->v" "ptype anon" <<'P'
+type = int (struct node \*)
+    struct node \*next;
+= 2
+type = struct {
+P
 rm -rf $T
 [ $fail = 0 ] && echo "avcc gdb tests: ok"
 [ $fail = 0 ]
