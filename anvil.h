@@ -1041,9 +1041,12 @@ struct av_fn {
 };
 
 struct av_module {
-    av_arena   *arena;
+    av_arena   *arena;   // where allocation goes now: home, or an output arena
+    av_arena   *home;    // the module's own (a worker copy's: its arena)
     jmp_buf     jb;
     b32         oom;
+    b32         inplace; // changing the module itself (lowering, optimizing)
+    b32         outoom;  // oomerr is an output function's: dropped by the next
     av_error   *errors, *lasterr;
     i32         nerrors;
     av_error    oomerr;
@@ -1277,6 +1280,8 @@ static av_str av_bufstr_(av_module *m, av_buf *b)
 static void av_adderr_(av_module *m, av_str func, i32 block, i32 inst,
                        i32 line, i32 file, char const *fmt, va_list ap)
 {
+    av_arena *save = m->arena;   // errors outlive an output arena
+    m->arena = m->home;
     av_buf b = {0};
     if (func.len) {
         av_putstr_(m, &b, func);
@@ -1301,6 +1306,7 @@ static void av_adderr_(av_module *m, av_str func, i32 block, i32 inst,
     av_vfmt_(m, &b, fmt, ap);
     av_error *e = NEW(m, 1, av_error);
     e->msg   = av_bufstr_(m, &b);
+    m->arena = save;
     e->func  = func;
     e->block = block;
     e->inst  = inst;
@@ -1335,10 +1341,32 @@ av_error *av_errors(av_module *m)
     return m ? m->errors : 0;
 }
 
-// Output functions allocate from an arena of the caller's choosing. If
-// that runs out, the module stays usable: errors added meanwhile are
-// dropped and, if report, a single "out of memory" error is added.
+// Output functions allocate from an arena of the caller's choosing; what
+// changes the module itself (lowering and optimizing its functions, new
+// symbols, errors) comes from its home arena, so the output arena may be
+// freed after. If the output arena runs out, the module stays usable:
+// errors added meanwhile are dropped and, if report, a single "out of
+// memory" error is added, which the next output call drops again. If
+// memory runs out while the module itself is changed, it is unusable.
 typedef struct { av_error *errors, *last; i32 n; } av_errstate;
+
+// On entry to an output function: drop an earlier output's out of memory.
+static void av_outbegin_(av_module *m)
+{
+    if (!m || !m->outoom) return;
+    m->outoom = 0;
+    av_error *prev = 0, *e = m->errors;
+    while (e && e != &m->oomerr) {
+        prev = e;
+        e = e->next;
+    }
+    if (!e) return;
+    if (prev) prev->next = e->next;
+    else m->errors = e->next;
+    if (m->lasterr == e) m->lasterr = prev;
+    e->next = 0;
+    m->nerrors--;
+}
 
 static av_errstate av_errsave_(av_module *m)
 {
@@ -1348,7 +1376,13 @@ static av_errstate av_errsave_(av_module *m)
 
 static void av_outfail_(av_module *m, av_errstate e, b32 report)
 {
-    m->oom = 0;
+    if (m->inplace) {   // half changed: unusable, with the one error
+        m->inplace = 0;
+        report = 1;
+    } else {
+        m->oom = 0;
+        m->outoom = report;
+    }
     m->errors  = e.errors;
     m->lasterr = e.last;
     m->nerrors = e.n;
@@ -1650,12 +1684,19 @@ static i32 av_intern_(av_module *m, av_str name)
         if (av_eq_((*t)->name, name)) return (*t)->sym;
         t = &(*t)->child[h >> 62];
     }
-    *t = NEW(m, 1, av_symtrie);
+    // in the home arena (also when output adds symbols), and linked in
+    // only when complete
+    av_arena *save = m->arena;
+    m->arena = m->home;
+    av_symtrie *n = NEW(m, 1, av_symtrie);
+    av_str nm = av_strdup_(m, name);
     av_symbol *s = PUSH(m, m->syms, m->nsyms, m->csyms);
-    s->name = av_strdup_(m, name);
+    s->name = nm;
     s->osym = -1;
-    (*t)->name = s->name;
-    (*t)->sym  = m->nsyms - 1;
+    n->name = nm;
+    n->sym  = m->nsyms - 1;
+    *t = n;
+    m->arena = save;
     return m->nsyms - 1;
 }
 
@@ -1719,6 +1760,7 @@ av_module *av_new(av_arena *a)
                                          (iz)av_alignof_(av_module));
     if (!m) return 0;
     m->arena = a;
+    m->home = a;
     if (setjmp(m->jb)) {
         av_reset(a, mk);
         return 0;
@@ -4410,13 +4452,14 @@ static av_str av_dump_(av_module *m)
 av_str av_dump(av_arena *a, av_module *m)
 {
     av_str none = {0, 0};
+    av_outbegin_(m);
     if (!m || m->oom || !a) return none;
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
     m->arena = a;
     if (setjmp(m->jb)) {
         m->arena = save;
-        av_outfail_(m, es, 0);
+        av_outfail_(m, es, 1);
         return none;
     }
     av_str r = av_dump_(m);
@@ -15103,6 +15146,7 @@ static void av_parinit_(av_par *P, av_module *m)
         av_worker *w = &P->w[k];
         w->m = *m;
         w->m.arena = &w->a;
+        w->m.home = &w->a;
         w->m.errors = w->m.lasterr = 0;
         w->m.nerrors = 0;
         w->m.oom = 0;
@@ -19166,7 +19210,11 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
                      fname, names[k->kind], k->line);
         }
     }
-    // lowering and optimization (they may add symbols)
+    // lowering and optimization (they may add symbols): changes to the
+    // module itself, in its home arena; running out there leaves it unusable
+    av_arena *outa = m->arena;
+    m->arena = m->home;
+    m->inplace = 1;
     for (av_fn *f = m->fns; f; f = f->next) {
         if (m->target != AV_X86_64) {   // vector values are x86-64 Linux's (elsewhere av_vector makes aggregates)
             b32 vec = f->hasvec || av_isvec_(f->ret);
@@ -19182,6 +19230,8 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         }
     }
     if (m->opt) av_optall_(m);
+    m->inplace = 0;
+    m->arena = outa;
     if (m->errors) return 0;
     av_obj *o = &out->o;
     av_addsec_(m, o, "", SHT_NULL, 0, 0);
@@ -19732,6 +19782,7 @@ static av_str av_object_(av_module *m)
 av_str av_object(av_arena *a, av_module *m)
 {
     av_str none = {0, 0};
+    av_outbegin_(m);
     if (!m || m->oom || m->errors || !a) return none;
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
@@ -21500,6 +21551,7 @@ static av_str av_list_(av_module *m, av_obj *o)
 av_str av_listing(av_arena *a, av_module *m, av_str obj)
 {
     av_str none = {0, 0};
+    av_outbegin_(m);
     if (!m || m->oom || !a || (!obj.data && m->errors)) return none;
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
@@ -24729,6 +24781,7 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
 av_str av_link(av_arena *a, av_module *m, av_linkopts const *opt)
 {
     av_str none = {0, 0};
+    av_outbegin_(m);
     if (!m || m->oom || m->errors || !a) return none;
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
@@ -24759,6 +24812,7 @@ static av_image *av_image_new_(av_module *m, av_str const *objs, i32 nobjs,
 av_image *av_image_new(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs,
                        av_resolver resolve, void *ctx)
 {
+    av_outbegin_(m);
     if (!m || m->oom || m->errors || !a || nobjs < 0 || (nobjs && !objs)) return 0;
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
@@ -24883,6 +24937,7 @@ struct av_jit {
     av_image *img;
     void     *mem;
     size_t    size;
+    struct av_jittls *tls;   // its key, if the image has thread-locals
     void     *ehframe;   // registered with the unwinder
     struct av_gdbentry *gdb;   // registered with gdb
 };
@@ -24923,9 +24978,11 @@ static struct av_gdbentry *av_gdbregister_(av_image *L, u8 *mem)
     if (!dbg) return 0;
     av_arena a = av_newarena(1 << 16);
     av_arena *save = m->arena;
+    av_errstate es = av_errsave_(m);
     m->arena = &a;
-    if (setjmp(m->jb)) {
+    if (setjmp(m->jb)) {   // out of memory: no registration, the module as it was
         m->arena = save;
+        av_outfail_(m, es, 0);
         av_freechain(&a);
         return 0;
     }
@@ -25055,7 +25112,7 @@ static void *av_dlresolve_(void *ctx, av_str name)
 
 // thread-local storage for JIT code: a block per thread, made from the
 // image's TLS template on first use
-typedef struct {
+typedef struct av_jittls {
     pthread_key_t key;
     u8   *tmpl;
     iz    tdata, size;
@@ -25092,10 +25149,14 @@ static void av_gettlsinfo_(void)
 av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs,
                     av_resolver resolve, void *ctx)
 {
-    if (!m) return 0;
+    av_outbegin_(m);
+    if (!m || m->oom || m->errors || !a) return 0;
     av_jittls *tls = (av_jittls *)av_alloc(a, (iz)sizeof(av_jittls), (iz)av_alignof_(av_jittls));
-    if (!tls) return 0;
-    av_zero_(tls, (iz)sizeof(*tls));
+    av_jit *j = (av_jit *)av_alloc(a, (iz)sizeof(av_jit), (iz)av_alignof_(av_jit));
+    if (!tls || !j) {   // reported as av_image_new would
+        av_outfail_(m, av_errsave_(m), 1);
+        return 0;
+    }
     m->jittlsfn = av_jittls_;
     m->jittlsctx = tls;
     // x86-64 glibc and musl: pthread_self() is the thread pointer (fs:0)
@@ -25134,14 +25195,11 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
     size_t text = (size_t)av_image_textsize(img);
     if (text && mprotect(mem, text, 5)) {   // R|X
         munmap(mem, size);
+        if (img->tlsend) pthread_key_delete(tls->key);
         av_merr_(m, "mprotect failed");
         return 0;
     }
-    av_jit *j = (av_jit *)av_alloc(a, (iz)sizeof(av_jit), (iz)av_alignof_(av_jit));
-    if (!j) {
-        munmap(mem, size);
-        return 0;
-    }
+    j->tls  = img->tlsend ? tls : 0;
     j->img  = img;
     j->mem  = mem;
     j->size = size;
@@ -25202,6 +25260,12 @@ void av_jit_free(av_jit *j)
     if (j) j->gdb = 0;
     if (j && j->mem) munmap(j->mem, j->size);
     if (j) j->mem = 0;
+    if (j && j->tls) {   // the key (there are few); this thread's block too
+        free(pthread_getspecific(j->tls->key));
+        pthread_setspecific(j->tls->key, 0);
+        pthread_key_delete(j->tls->key);
+        j->tls = 0;
+    }
 }
 
 // av_hostthreads: a run makes its threads and joins them (a few per

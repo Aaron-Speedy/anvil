@@ -269,7 +269,15 @@ static void run(unsigned char const *data, size_t len)
     apifuzz(AV_AARCH64);
 }
 
-#ifdef __AFL_FUZZ_TESTCASE_LEN
+#if defined(APIFUZZ_LIBFUZZER)
+// libFuzzer (clang -fsanitize=fuzzer,address,undefined -DAPIFUZZ_LIBFUZZER)
+int LLVMFuzzerTestOneInput(unsigned char const *data, size_t len);
+int LLVMFuzzerTestOneInput(unsigned char const *data, size_t len)
+{
+    run(data, len);
+    return 0;
+}
+#elif defined(__AFL_FUZZ_TESTCASE_LEN)
 // AFL++ persistent mode (fuzz/build.sh)
 #include <unistd.h>
 __AFL_FUZZ_INIT();

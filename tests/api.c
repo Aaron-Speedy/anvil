@@ -1,6 +1,8 @@
 // api: checks of API features one by one, in the JIT, from several threads.
 // tests/run.sh builds it with -fsanitize=thread (modules compiled in
 // parallel threads must share nothing) and runs it; it prints "api ok".
+// With the argument oom it also fails allocations at every point (run.sh:
+// under ASan and UBSan).
 //   cc -O1 -g -rdynamic -fsanitize=thread -o api tests/api.c -lm && ./api
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
@@ -893,7 +895,225 @@ static void errors(void)
     av_freechain(&a);
 }
 
-int main(void)
+// Allocation failure at every allocation point. An arena whose grow hook
+// hands out blocks of exactly the size asked (so nearly every allocation
+// grows it) fails its k-th grow, for every k a clean run makes; a fixed
+// arena (no grow) is exhausted at sizes across the range. Building: the
+// module must come back null or report one "out of memory" and refuse
+// output. Output: one "out of memory", then (the failed arena freed, so
+// ASan sees stale pointers into it) the module either gives the same
+// bytes as a clean run or is reported unusable: still that one error.
+typedef struct { long n, fail, live; } oomctx;
+static void *oomgrow(void *ctx, ptrdiff_t *size)
+{
+    oomctx *c = (oomctx *)ctx;
+    if (++c->n == c->fail) return 0;
+    void *p = malloc((size_t)*size);
+    if (p) c->live++;
+    return p;
+}
+static void oomdrop(void *ctx, void *p, ptrdiff_t size)
+{
+    (void)size;
+    ((oomctx *)ctx)->live--;
+    free(p);
+}
+static av_arena oomarena(oomctx *c, long fail)
+{
+    c->n = c->live = 0;
+    c->fail = fail;
+    av_arena a = {0, 0, oomgrow, oomdrop, c, 0};
+    return a;
+}
+
+// a module of most features: debug info, aggregates, a switch, I128
+// (lowered to calls), sqrt (lowered without SSE4.1... to a call or not),
+// data with relocations, strings, a static function inlined at -O2
+static void oommod(av_module *m)
+{
+    av_srcfile(m, AV_S("oom.c"));
+    av_type pt = av_struct(m, 3, (av_type[]){AV_I32, AV_F64, AV_I8});
+    av_dtype di = av_dt_scalar(m, AV_S("int"), AV_I32);
+    av_data *d = av_global(m, AV_S("tab"), 0);
+    av_dint(d, AV_I32, 7);
+    av_dzero(d, 4);
+    av_daddr(d, AV_S("main"), 0);
+    av_fn *f = av_func(m, AV_S("half"), AV_F64);
+    av_symflags(m, AV_S("half"), AV_STATIC);
+    av_loc(f, 3, 1);
+    av_val x = av_param(f, AV_F64);
+    av_ret(f, av_sqrt(f, av_mul(f, x, av_float(f, AV_F64, 0.25))));
+    f = av_func(m, AV_S("main"), AV_I32);
+    av_loc(f, 10, 1);
+    av_val argc = av_param(f, AV_I32);
+    av_name(f, argc, AV_S("argc"));
+    av_dt_value(f, argc, di);
+    av_val p = av_local(f, pt);
+    av_store(f, av_field(f, p, pt, 0), argc);
+    av_store(f, av_field(f, p, pt, 1), av_call(f, av_sym(f, AV_S("half")), AV_F64,
+                                                AV_ARGS(av_cast(f, AV_F64, argc))));
+    av_val r = av_var(f, AV_I32);
+    av_set(f, r, av_int(f, AV_I32, 0));
+    av_loc(f, 12, 3);
+    av_switch(f, argc);
+    for (int c = 0; c < 6; c++) {
+        av_case(f, c);
+        av_set(f, r, av_add(f, r, av_int(f, AV_I32, c * 3 + 1)));
+        av_break(f);
+    }
+    av_default(f);
+    av_set(f, r, av_load(f, AV_I32, av_sym(f, AV_S("tab"))));
+    av_end(f);
+    av_val w = av_cast(f, AV_I128, av_load(f, AV_I32, av_field(f, p, pt, 0)));
+    w = av_udiv(f, av_mul(f, w, av_int(f, AV_I128, 1000000007)), av_int(f, AV_I128, 13));
+    av_set(f, r, av_add(f, r, av_cast(f, AV_I32, w)));
+    av_call(f, av_sym(f, AV_S("puts")), AV_I32, AV_ARGS(av_string(f, AV_S("hi"))));
+    av_ret(f, av_add(f, r, av_cast(f, AV_I32, av_load(f, AV_F64, av_field(f, p, pt, 1)))));
+}
+
+enum { OOM_OBJ, OOM_LINK, OOM_JIT, OOM_DUMP };
+static int oomerrs(av_module *m)   // 1 if the errors are exactly one "out of memory"
+{
+    av_error *e = av_errors(m);
+    return e && !e->next && !strcmp(e->msg.data, "out of memory");
+}
+// One output into arena a; its bytes (malloc'd copy), or null on failure.
+static unsigned char *oomout(av_arena *a, av_module *m, int kind, ptrdiff_t *len)
+{
+    av_str s = {0, 0};
+    unsigned char *r = 0;
+    if (kind == OOM_JIT) {
+        av_jit *j = av_jit_new(a, m, 0, 0);
+        if (!j) return 0;
+        long (*fn)(long) = (long (*)(long))av_jit_fn(j, AV_S("sumsq"));
+        long v = fn ? fn(10) : -1;
+        av_jit_free(j);
+        *len = sizeof(v);
+        r = malloc(sizeof(v));
+        memcpy(r, &v, sizeof(v));
+        return r;
+    }
+    if (kind == OOM_OBJ) s = av_object(a, m);
+    if (kind == OOM_LINK) s = av_link(a, m, 0);
+    if (kind == OOM_DUMP) s = av_dump(a, m);
+    if (!s.data) return 0;
+    *len = s.len;
+    r = malloc((size_t)s.len);
+    memcpy(r, s.data, (size_t)s.len);
+    return r;
+}
+
+static void oomone(void (*mk)(av_module *), int target, int level, int threads, int kind, char const *what)
+{
+    oomctx c;
+    // building: every allocation point
+    av_arena a = oomarena(&c, 0);
+    av_module *m = av_new(&a);
+    av_target(m, target);
+    mk(m);
+    long nb = c.n;
+    av_freechain(&a);
+    for (long k = 1; k <= nb; k++) {
+        a = oomarena(&c, k);
+        m = av_new(&a);
+        if (m) {
+            av_target(m, target);
+            mk(m);
+            CHECK(oomerrs(m), "%s: building, allocation %ld of %ld fails: not one out of memory", what, k, nb);
+            av_arena o = av_newarena(1 << 16);
+            CHECK(!av_object(&o, m).data, "%s: output after out of memory while building", what);
+            av_freechain(&o);
+        }
+        av_freechain(&a);
+        CHECK(c.live == 0, "%s: building: %ld blocks not given back", what, c.live);
+    }
+    // output: every allocation point of the output arena
+    av_arena ma = av_newarena(1 << 16);
+    m = av_new(&ma);
+    av_target(m, target);
+    if (threads) av_hostthreads(m, threads);
+    av_optlevel(m, level);
+    mk(m);
+    a = oomarena(&c, 0);
+    ptrdiff_t rlen = 0, len = 0;
+    unsigned char *ref = oomout(&a, m, kind, &rlen);
+    long no = c.n;
+    av_freechain(&a);
+    av_freechain(&ma);
+    CHECK(ref, "%s: no clean output", what);
+    if (!ref) { av_printerrors(m); return; }
+    int same = 0, unusable = 0;
+    for (long k = 1; k <= no + 1; k++) {
+        ma = av_newarena(1 << 16);
+        m = av_new(&ma);
+        av_target(m, target);
+        if (threads) av_hostthreads(m, threads);
+        av_optlevel(m, level);
+        mk(m);
+        a = oomarena(&c, k);
+        unsigned char *got = oomout(&a, m, kind, &len);
+        av_freechain(&a);
+        CHECK(c.live == 0, "%s: output: %ld blocks not given back", what, c.live);
+        if (got) {   // k past the last allocation (or one it does without)
+            CHECK(len == rlen && !memcmp(got, ref, (size_t)len), "%s: output differs", what);
+            free(got);
+        } else {
+            CHECK(oomerrs(m), "%s: output, allocation %ld of %ld fails: not one out of memory", what, k, no);
+            a = av_newarena(1 << 16);
+            got = oomout(&a, m, kind, &len);
+            if (got) {
+                same++;
+                CHECK(len == rlen && !memcmp(got, ref, (size_t)len), "%s: output after out of memory (allocation %ld) differs", what, k);
+                CHECK(!av_errors(m), "%s: errors left after a good output", what);
+            } else {
+                unusable++;
+                CHECK(oomerrs(m), "%s: output after out of memory (allocation %ld): not one out of memory", what, k);
+            }
+            free(got);
+            av_freechain(&a);
+        }
+        av_freechain(&ma);
+    }
+    // fixed arenas, exhausted at sizes across the range (building and output)
+    static char mem[1 << 21];
+    for (long sz = 0; sz < (long)sizeof(mem); sz = sz * 9 / 8 + 64) {
+        av_arena fa = {mem, mem + sz, 0, 0, 0, 0};
+        m = av_new(&fa);
+        if (!m) continue;
+        av_target(m, target);
+        mk(m);
+        if (av_errors(m)) CHECK(oomerrs(m), "%s: fixed arena of %ld: not one out of memory", what, sz);
+        ma = av_newarena(1 << 16);
+        m = av_new(&ma);
+        av_target(m, target);
+        av_optlevel(m, level);
+        mk(m);
+        fa.beg = mem;
+        unsigned char *got = oomout(&fa, m, kind, &len);
+        if (got) CHECK(len == rlen && !memcmp(got, ref, (size_t)len), "%s: output in a fixed arena differs", what);
+        else CHECK(oomerrs(m), "%s: output in a fixed arena of %ld: not one out of memory", what, sz);
+        free(got);
+        av_freechain(&ma);
+    }
+    free(ref);
+    if (getenv("API_VERBOSE"))
+        printf("%s: %ld build and %ld output allocations; after failure %d usable, %d unusable\n", what, nb, no, same, unusable);
+}
+
+static void oom(void)
+{
+    oomone(build, AV_X86_64, 0, 0, OOM_JIT, "JIT -O0");
+    oomone(build, AV_X86_64, 2, 0, OOM_JIT, "JIT -O2");
+    oomone(oommod, AV_X86_64, 0, 0, OOM_OBJ, "object -O0");
+    oomone(oommod, AV_X86_64, 2, 0, OOM_OBJ, "object -O2");
+    oomone(oommod, AV_X86_64, 2, 2, OOM_OBJ, "object -O2, 2 threads");
+    oomone(oommod, AV_X86_64, 1, 0, OOM_LINK, "executable -O1");
+    oomone(oommod, AV_AARCH64, 1, 0, OOM_OBJ, "AArch64 object -O1");
+    oomone(oommod, AV_X86_64_WIN, 1, 0, OOM_OBJ, "Windows object -O1");
+    oomone(oommod, AV_X86_64, 0, 0, OOM_DUMP, "dump");
+}
+
+int main(int argc, char **argv)
 {
     enum { N = 6 };
     pthread_t t[N];
@@ -905,6 +1125,7 @@ int main(void)
     vcalls();
     x86ops();
     errors();
+    if (argc > 1 && !strcmp(argv[1], "oom")) oom();   // slow: run.sh runs it under ASan
     if (!fails) printf("api ok\n");
     return fails != 0;
 }

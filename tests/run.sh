@@ -17,14 +17,22 @@ fail=0
 note() { printf '%-34s %s\n' "$1" "$2"; case "$2" in ok*|skipped*) ;; *) fail=1;; esac; }
 last() { tail -1 "$1"; }
 
-# the library, strictly, with both compilers
+# the library (core and hosted) and avcc, pedantic C99, with both compilers
+# (avcc.c's own lines: cparse.h's warnings are cparse's)
 W="-std=c99 -pedantic -Wall -Wextra -Wconversion -Werror"
 for cc in gcc clang; do
     command -v $cc > /dev/null || { note "$cc build" "skipped"; continue; }
     if $cc $W -O2 -c -x c -DANVIL_IMPLEMENTATION -DANVIL_HOSTED -o $T/a.o anvil.h 2>$T/err &&
-       $cc $W -O0 -c -x c -DANVIL_IMPLEMENTATION -o $T/a.o anvil.h 2>>$T/err; then note "$cc -Wall -Wextra -Wconversion" ok
-    else note "$cc -Wall -Wextra -Wconversion" "warnings"; head -5 $T/err; fi
+       $cc $W -O0 -c -x c -DANVIL_IMPLEMENTATION -o $T/a.o anvil.h 2>>$T/err; then note "$cc -std=c99 -pedantic -W...: anvil.h" ok
+    else note "$cc -std=c99 -pedantic -W...: anvil.h" "warnings"; head -5 $T/err; fi
+    if [ -f ../cparse/cparse.h ]; then
+        $cc ${W%-Werror} -O2 -c -o $T/avcc.o cc/avcc.c > $T/err 2>&1
+        if grep -q '^cc/avcc.c:[0-9:]* warning' $T/err; then note "$cc -std=c99 -pedantic -W...: avcc.c" "warnings"; grep -A2 '^cc/avcc.c:[0-9:]* warning' $T/err | head -9
+        else note "$cc -std=c99 -pedantic -W...: avcc.c" ok; fi
+    fi
 done
+SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
+export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1
 
 # examples
 cc -std=c99 -o $T/fact examples/fact.c && [ "$($T/fact)" = "10! = 3628800" ] && note "example: JIT" ok || note "example: JIT" FAIL
@@ -48,6 +56,12 @@ if cc -std=c99 -O1 -g -rdynamic -fsanitize=thread -w -o $T/api tests/api.c -lm 2
 else
     note "API checks" "FAIL (build)"
 fi
+# and under ASan and UBSan, with allocation failure at every point
+if cc -std=c99 -O1 -g -rdynamic $SAN -w -o $T/apis tests/api.c -lm 2>/dev/null; then
+    r=$($T/apis oom 2>&1); [ "$(echo "$r" | tail -1)" = "api ok" ] && note "API checks, out of memory (ASan)" ok || { note "API checks (ASan)" FAIL; echo "$r" | head -20; }
+else
+    note "API checks (ASan)" "skipped (no sanitizers)"
+fi
 
 # fuzz regressions and random API use, under sanitizers
 if cc -std=c99 -g -O1 -DANVIL_DEBUG -fsanitize=address,undefined -fno-sanitize-recover=all -w -o $T/apifuzz fuzz/apifuzz.c 2>/dev/null; then
@@ -57,6 +71,15 @@ if cc -std=c99 -g -O1 -DANVIL_DEBUG -fsanitize=address,undefined -fno-sanitize-r
     [ $ok = 1 ] && note "API fuzz regressions + $F random" ok || note "API fuzz" FAIL
 else
     note "API fuzz" "skipped (no sanitizers)"
+fi
+# a short coverage-guided run (the long one: fuzz/run.sh)
+FT=20; [ $full = 1 ] && FT=300
+if clang -std=gnu99 -g -O1 -DANVIL_DEBUG $SAN -fsanitize=fuzzer -DAPIFUZZ_LIBFUZZER -w -o $T/lfuzz fuzz/apifuzz.c 2>/dev/null; then
+    mkdir -p $T/fcorp
+    (cd $T && ./lfuzz -max_total_time=$FT -timeout=10 -rss_limit_mb=3000 fcorp $OLDPWD/fuzz/seeds > lfuzz.log 2>&1) &&
+        note "API fuzz, libFuzzer (${FT}s)" ok || { note "API fuzz, libFuzzer" FAIL; grep -m3 'ERROR\|SUMMARY' $T/lfuzz.log; ls $T/crash-* 2>/dev/null; }
+else
+    note "API fuzz, libFuzzer" "skipped (no clang -fsanitize=fuzzer)"
 fi
 
 # QBE's test suite, QBE as the oracle
@@ -70,6 +93,13 @@ fi
 if [ -f ../cparse/cparse.h ]; then
     # CPARSE_H=path: build avcc against that cparse.h instead
     cc -std=c99 -O2 -w ${CPARSE_H:+"-DAVCC_CPARSE=\"$CPARSE_H\""} -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
+    # avcc and the random programs' generator under ASan and UBSan
+    if cc -std=c99 -O1 -g $SAN -w ${CPARSE_H:+"-DAVCC_CPARSE=\"$CPARSE_H\""} -o $T/avccs cc/avcc.c -lm 2>/dev/null; then
+        cc/tests/lang.sh $T/avccs > $T/langs 2>&1; r=$(last $T/langs); case "$r" in *" 0 failed") note "avcc (ASan): language tests" "ok: ${r#language tests: }";; *) note "avcc (ASan): language tests" "$r"; grep -v '^language' $T/langs | head;; esac
+        PROGCFLAGS="-g $SAN" tests/prog.sh 1 $((P / 5)) > $T/progs 2>&1; r=$(last $T/progs); case "$r" in *" 0 failed") note "random programs (ASan, $((P / 5)))" ok;; *) note "random programs (ASan)" "$r";; esac
+    else
+        note "avcc (ASan)" "skipped (no sanitizers)"
+    fi
     cc/tests/gdb.sh $T/avcc > $T/cgdb 2>&1; note "avcc: gdb" "$(last $T/cgdb | sed 's/avcc gdb tests: //')"
     tests/link.sh $T/avcc > $T/link 2>&1; r=$(last $T/link); case "$r" in *" 0 failed") note "linker (avcc, gcc objects)" ok;; *) note "linker" "$r"; head -20 $T/link;; esac
     cc/tests/lang.sh $T/avcc > $T/lang 2>&1; r=$(last $T/lang); case "$r" in *" 0 failed") note "avcc: language tests" "ok: ${r#language tests: }";; *) note "avcc: language tests" "$r"; grep -v '^language' $T/lang | head;; esac
