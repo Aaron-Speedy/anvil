@@ -14,7 +14,9 @@
 //     -I -D -U -include -std=   as for cc (cparse's preprocessor)
 //     -l NAME       link against libNAME (shared)
 //     -static       a static executable (only for programs not using libc)
-//     -O*, -W*, -f*, -m*, -pipe and other cc flags are accepted and ignored
+//     -O0 -O1 -O2   optimization (-O3 and the like: -O2)
+//     -march= -mavx2 -msse4.1 ...   CPU features: code and feature macros
+//     -W*, -f*, other -m*, -pipe and other cc flags are accepted and ignored
 //
 // Supported: C89 to C23 as cparse parses it, K&R definitions, structs,
 // unions (anonymous members too), bit-fields, VLAs, compound literals,
@@ -30,9 +32,10 @@
 // Executables are linked against libc and libm.
 //
 // long double is the x87 80-bit type. The atomic builtins and _Atomic
-// objects are real atomics (sequentially consistent). Not supported:
-// x86 SIMD intrinsics (__builtin_ia32_*), MSVC inline assembly, catching
-// hardware exceptions with __except. Bit-field types promote as cparse
+// objects are real atomics (sequentially consistent). GNU vectors and
+// gcc's x86 intrinsics (SSE to AVX2 and FMA) are anvil's vector
+// operations. Not supported: MMX intrinsics, MSVC inline assembly,
+// catching hardware exceptions with __except. Bit-field types promote as cparse
 // types them, which for fields wider than int differs from gcc.
 #define _POSIX_C_SOURCE 200809L   // clock_gettime (AVCC_TIME)
 #define CPARSE_IMPLEMENTATION
@@ -438,6 +441,9 @@ static av_type rect(cp_type *t, cp_node *where)
     }
     int64_t size = t->size > 0 ? t->size : 0;
     int32_t align = (int32_t)(t->align > 0 ? t->align : 1);
+    cp_type *et = t;
+    while (et && et->kind == CP_T_ARRAY) et = ST(et->base);
+    if (isvec(et) && align > 16 && et->align == align) align = 16;   // as gcc without AVX (and anvil's stack)
     if (av_sizeof(M, r) > size && t->kind != CP_T_ARRAY) {
         r = av_opaque(M, size, align);   // packed or odd layouts
     }
@@ -665,8 +671,16 @@ static av_val cvt0(av_val v, cp_type *from, cp_type *to, cp_node *where)
         MT fm = {ft, 0};
         return isrec(to) ? v : mcvt(re, fm, mt(to, where));
     }
+    if (isvec(to) && from && !isrec(from) && !isarr(from) && !isfunc(from) && ST(from)->size == ST(to)->size) {
+        av_val p = av_local(F, rect(to, where));   // a scalar's bits as a vector
+        av_store(F, p, v);
+        return p;
+    }
+    if (isvec(from) && !isrec(to) && !isvoid(to) && ST(from)->size == ST(to)->size) {
+        return av_load(F, vty(to, where), v);   // a vector's bits as a scalar
+    }
     if (isrec(to) || isrec(from)) return v;
-    av_type ft = vty(from, where), tt = vty(to, where);
+    av_type ft = from ? vty(from, where) : av_typeof(F, v), tt = vty(to, where);   // no type: a builtin's value
     if (isbool(to) && !isbool(from)) {
         av_val z = isflt(from) ? av_float(F, ft, 0) : av_int(F, ft, 0);
         return av_cast(F, AV_U8, av_ne(F, v, z));
@@ -1214,8 +1228,13 @@ static LV lval0(cp_node *e)
         if (isvec(a->ty) || isvec(b->ty)) {   // a vector's lane
             if (!isvec(a->ty)) { cp_node *t = a; a = b; b = t; }
             av_val base = addr(a);
+            int64_t k, es = ST(ST(a->ty)->base)->size;
+            if (b->isconst == 1 && cp_constint(b, &k)) {   // a constant lane: a constant offset
+                lv.p = av_add(F, base, I64(k * es));
+                return lv;
+            }
             av_val i = isuns(b->ty) ? av_ucast(F, AV_I64, rval(b)) : av_cast(F, AV_I64, rval(b));
-            lv.p = av_add(F, base, av_mul(F, i, I64(ST(ST(a->ty)->base)->size)));
+            lv.p = av_add(F, base, av_mul(F, i, I64(es)));
             return lv;
         }
         if (!isptr(a->ty) && !isarr(a->ty)) { cp_node *t = a; a = b; b = t; }
@@ -1530,8 +1549,80 @@ static av_val vlane(av_val x, cp_type *xt, int i, cp_type *et)
     return cvt(av_load(F, sty(xe, 0), av_add(F, x, I64(i*es))), xe, et, 0);
 }
 
+// A vector anvil keeps in registers: 16 or 32 bytes of integer lanes up
+// to 8 bytes, or of floats or doubles. Its operations are anvil's; values
+// are still handled by address (a local holds each result).
+static int regvec(cp_type *t)
+{
+    t = ST(t);
+    if (a64 || win || !isvec(t) || (t->size != 16 && t->size != 32)) return 0;   // AArch64, Windows: aggregates
+    cp_type *b = ST(t->base);
+    if (isflt(b)) return !iscplx(b) && (b->size == 4 || b->size == 8);
+    return isint(b) && !isbool(b) && b->size <= 8;
+}
+
+static av_val vput(av_val v, cp_type *t, cp_node *e)
+{
+    av_val r = av_local(F, rect(t, e));
+    av_store(F, r, v);
+    return r;
+}
+
+// x as a vector of type vt: loaded, or a scalar (of C type xt) in every lane
+static av_val vval(av_val x, cp_type *xt, cp_type *vt, cp_node *e)
+{
+    if (isvec(xt)) return av_load(F, rect(vt, e), x);
+    cp_type *et = ST(ST(vt)->base);
+    return av_splat(F, rect(vt, e), cvt(x, xt, et, e));
+}
+
+// the lanes of a constant vector: a compound literal of constants
+static int vconsts(cp_node *e, int32_t *k, int n)
+{
+    while (e && e->kind == CP_E_CAST) e = e->a;
+    if (!e || e->kind != CP_E_COMPOUND || !e->a || e->a->kind != CP_E_INITLIST) return 0;
+    int i = 0;
+    for (cp_node *it = e->a->list; it; it = it->next, i++) {
+        int64_t v;
+        if (i >= n || it->b || !it->a || it->a->kind == CP_E_INITLIST || !it->a->isconst || !cp_constint(it->a, &v)) return 0;
+        k[i] = (int32_t)v;
+    }
+    for (; i < n; i++) k[i] = 0;
+    return 1;
+}
+
+static av_val rvbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_type *rt, cp_node *e)
+{
+    cp_type *vt = isvec(xt) ? ST(xt) : ST(yt);   // the operands' vector type
+    int uns = isuns(ST(vt->base)), flt = isflt(ST(vt->base));
+    av_val a = vval(x, xt, vt, e), r;
+    if ((op == CP_SHL || op == CP_SHR) && !isvec(yt)) {   // one count for every lane
+        av_val c = !yt ? y : isuns(yt) ? av_ucast(F, AV_I64, y) : av_cast(F, AV_I64, y);
+        r = op == CP_SHL ? av_shl(F, a, c) : uns ? av_ushr(F, a, c) : av_shr(F, a, c);
+        return vput(r, rt, e);
+    }
+    av_val b = vval(y, yt, vt, e);
+    switch (op) {
+    case CP_PLUS: r = av_add(F, a, b); break;
+    case CP_MINUS: r = av_sub(F, a, b); break;
+    case CP_STAR: r = av_mul(F, a, b); break;
+    case CP_SLASH: r = uns && !flt ? av_udiv(F, a, b) : av_div(F, a, b); break;
+    case CP_PERCENT: r = uns ? av_urem(F, a, b) : av_rem(F, a, b); break;
+    case CP_AMP: r = av_and(F, a, b); break;
+    case CP_OR: r = av_or(F, a, b); break;
+    case CP_XOR: r = av_xor(F, a, b); break;
+    case CP_SHL: r = av_shl(F, a, b); break;
+    case CP_SHR: r = uns ? av_ushr(F, a, b) : av_shr(F, a, b); break;
+    default: r = av_cmp(F, cmpop(op, uns && !flt), a, b); break;
+    }
+    return vput(r, rt, e);
+}
+
 static av_val vbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_type *rt, cp_node *e)
 {
+    if (regvec(rt) && (!isvec(xt) || regvec(xt)) && (!isvec(yt) || regvec(yt))) {
+        return rvbinop(op, x, xt, y, yt, rt, e);
+    }
     rt = ST(rt);
     int64_t es;
     int n = vlanes(rt, &es);
@@ -1557,6 +1648,10 @@ static av_val vbinop(int op, av_val x, cp_type *xt, av_val y, cp_type *yt, cp_ty
 
 static av_val vunop(int op, av_val x, cp_type *t, cp_node *e)
 {
+    if (regvec(t) && (op == CP_MINUS || op == CP_TILDE)) {
+        av_val a = av_load(F, rect(t, e), x);
+        return vput(op == CP_MINUS ? av_neg(F, a) : av_not(F, a), t, e);
+    }
     int64_t es;
     int n = vlanes(t, &es);
     cp_type *et = ST(ST(t)->base);
@@ -2233,6 +2328,646 @@ static av_val mathop(cp_node *e)
     return mcvt(r, rm, mt(e->ty, e));
 }
 
+// ---------------------------------------------------------------- x86 intrinsics
+//
+// gcc's <immintrin.h> is mostly vector extension code; the rest calls
+// __builtin_ia32_* builtins, done here as anvil's vector operations, or
+// as one instruction (av_x86) where anvil has no operation for it. The
+// name is looked up without "__builtin_ia32_" and a final 128 or 256.
+// A table entry: the operation (an instruction for av_x86, or one of the
+// generic ones below starting with '.'), the lanes (b w d q: signed
+// integers, B W D Q unsigned, s f32, f f64), and the result and arguments:
+// v a vector (the result: as big as the first argument), x one of 16 bytes
+// and y of 32, i an int, l a long, k a constant, p a pointer, F a float, G
+// a double, 0 nothing.
+
+typedef struct { char const *name, *op, *lanes, *sig; } X86B;
+static const X86B x86b[] = {
+    // one instruction
+    {"packsswb", "packsswb", "w", "vvv"}, {"packssdw", "packssdw", "d", "vvv"}, {"packuswb", "packuswb", "w", "vvv"},
+    {"packusdw", "packusdw", "d", "vvv"}, {"pavgb", "pavgb", "B", "vvv"}, {"pavgw", "pavgw", "W", "vvv"},
+    {"pmulhuw", "pmulhuw", "W", "vvv"}, {"pmulhw", "pmulhw", "w", "vvv"}, {"pmuludq", "pmuludq", "d", "vvv"},
+    {"pmuldq", "pmuldq", "d", "vvv"}, {"pmaddwd", "pmaddwd", "w", "vvv"}, {"pmaddubsw", "pmaddubsw", "b", "vvv"},
+    {"pmulhrsw", "pmulhrsw", "w", "vvv"}, {"psadbw", "psadbw", "B", "vvv"}, {"mpsadbw", "mpsadbw", "B", "vvvk"},
+    {"paddsb", "paddsb", "b", "vvv"}, {"paddsw", "paddsw", "w", "vvv"}, {"paddusb", "paddusb", "B", "vvv"},
+    {"paddusw", "paddusw", "W", "vvv"}, {"psubsb", "psubsb", "b", "vvv"}, {"psubsw", "psubsw", "w", "vvv"},
+    {"psubusb", "psubusb", "B", "vvv"}, {"psubusw", "psubusw", "W", "vvv"},
+    {"addsubps", "addsubps", "s", "vvv"}, {"addsubpd", "addsubpd", "f", "vvv"}, {"haddps", "haddps", "s", "vvv"},
+    {"haddpd", "haddpd", "f", "vvv"}, {"hsubps", "hsubps", "s", "vvv"}, {"hsubpd", "hsubpd", "f", "vvv"},
+    {"phaddw", "phaddw", "w", "vvv"}, {"phaddd", "phaddd", "d", "vvv"}, {"phaddsw", "phaddsw", "w", "vvv"},
+    {"phsubw", "phsubw", "w", "vvv"}, {"phsubd", "phsubd", "d", "vvv"}, {"phsubsw", "phsubsw", "w", "vvv"},
+    {"pshufb", "pshufb", "b", "vvv"}, {"psignb", "psignb", "b", "vvv"}, {"psignw", "psignw", "w", "vvv"},
+    {"psignd", "psignd", "d", "vvv"}, {"dpps", "dpps", "s", "vvvk"}, {"dppd", "dppd", "f", "vvvk"},
+    {"insertps", "insertps", "s", "vvvk"}, {"cmpps", "cmpps", "s", "vvvk"}, {"cmppd", "cmppd", "f", "vvvk"},
+    {"cmpss", "cmpss", "s", "vvvk"}, {"cmpsd", "cmpsd", "f", "vvvk"}, {"roundss", "roundss", "s", "vvvk"},
+    {"roundsd", "roundsd", "f", "vvvk"}, {"minps", "minps", "s", "vvv"}, {"maxps", "maxps", "s", "vvv"},
+    {"minpd", "minpd", "f", "vvv"}, {"maxpd", "maxpd", "f", "vvv"}, {"minss", "minss", "s", "vvv"},
+    {"maxss", "maxss", "s", "vvv"}, {"minsd", "minsd", "f", "vvv"}, {"maxsd", "maxsd", "f", "vvv"},
+    {"rcpss", "rcpss", "s", "vv="}, {"rsqrtss", "rsqrtss", "s", "vv="},
+    {"aesenc", "aesenc", "q", "vvv"}, {"aesenclast", "aesenclast", "q", "vvv"}, {"aesdec", "aesdec", "q", "vvv"},
+    {"aesdeclast", "aesdeclast", "q", "vvv"}, {"pclmulqdq", "pclmulqdq", "q", "vvvk"},
+    {"vpermilvarps", "vpermilps", "s", "vvv"}, {"vpermilvarpd", "vpermilpd", "f", "vvv"},
+    {"permvarsf", "vpermps", "s", "vvv:"}, {"permvarsi", "vpermd", "d", "vvv:"},
+    {"rcpps", "rcpps", "s", "vv"}, {"rsqrtps", "rsqrtps", "s", "vv"}, {"pabsb", "pabsb", "b", "vv"},
+    {"pabsw", "pabsw", "w", "vv"}, {"pabsd", "pabsd", "d", "vv"}, {"phminposuw", "phminposuw", "W", "vv"},
+    {"pmovsxbw", "pmovsxbw", "b", "Mx"}, {"pmovsxbd", "pmovsxbd", "b", "Mx"}, {"pmovsxbq", "pmovsxbq", "b", "Mx"},
+    {"pmovsxwd", "pmovsxwd", "w", "Mx"}, {"pmovsxwq", "pmovsxwq", "w", "Mx"}, {"pmovsxdq", "pmovsxdq", "d", "Mx"},
+    {"pmovzxbw", "pmovzxbw", "b", "Mx"}, {"pmovzxbd", "pmovzxbd", "b", "Mx"}, {"pmovzxbq", "pmovzxbq", "b", "Mx"},
+    {"pmovzxwd", "pmovzxwd", "w", "Mx"}, {"pmovzxwq", "pmovzxwq", "w", "Mx"}, {"pmovzxdq", "pmovzxdq", "d", "Mx"},
+    {"roundps", "roundps", "s", "vvk"}, {"roundpd", "roundpd", "f", "vvk"},
+    {"cvtps2dq", "cvtps2dq", "s", "vv"}, {"cvtpd2dq", "cvtpd2dq", "f", "xv"}, {"cvttpd2dq", "cvttpd2dq", "f", "xv"},
+    {"cvtdq2pd", "cvtdq2pd", "d", "xx"}, {"cvtpd2ps", "cvtpd2ps", "f", "xv"}, {"cvtps2pd", "cvtps2pd", "s", "xx"},
+    {"aesimc", "aesimc", "q", "vv"}, {"aeskeygenassist", "aeskeygenassist", "q", "vvk"},
+    {"movmskps", "movmskps", "s", "iv"}, {"movmskpd", "movmskpd", "f", "iv"}, {"pmovmskb", "pmovmskb", "b", "iv"},
+    {"cvtss2si", "cvtss2si", "s", "iv"}, {"cvtss2si64", "cvtss2si", "s", "lv"}, {"cvtsd2si", "cvtsd2si", "f", "iv"},
+    {"cvtsd2si64", "cvtsd2si", "f", "lv"}, {"cvttss2si", "cvttss2si", "s", "iv"}, {"cvttss2si64", "cvttss2si", "s", "lv"},
+    {"cvttsd2si", "cvttsd2si", "f", "iv"}, {"cvttsd2si64", "cvttsd2si", "f", "lv"},
+    {"cvtsi2ss", "cvtsi2ss", "s", "vvi"}, {"cvtsi642ss", "cvtsi2ss", "s", "vvl"},
+    {"cvtsi2sd", "cvtsi2sd", "f", "vvi"}, {"cvtsi642sd", "cvtsi2sd", "f", "vvl"},
+    {"ptestz", "ptestz", "q", "ivv"}, {"ptestc", "ptestc", "q", "ivv"}, {"ptestnzc", "ptestnzc", "q", "ivv"},
+    {"vtestzps", "vtestzps", "s", "ivv"}, {"vtestcps", "vtestcps", "s", "ivv"}, {"vtestnzcps", "vtestnzcps", "s", "ivv"},
+    {"vtestzpd", "vtestzpd", "f", "ivv"}, {"vtestcpd", "vtestcpd", "f", "ivv"}, {"vtestnzcpd", "vtestnzcpd", "f", "ivv"},
+    {"pcmpistri", "pcmpistri", "b", "ivvk"}, {"pcmpistrm", "pcmpistrm", "b", "vvvk"},
+    {"pcmpistria", "pcmpistria", "b", "ivvk"}, {"pcmpistric", "pcmpistric", "b", "ivvk"},
+    {"pcmpistrio", "pcmpistrio", "b", "ivvk"}, {"pcmpistris", "pcmpistris", "b", "ivvk"},
+    {"pcmpistriz", "pcmpistriz", "b", "ivvk"},
+    {"cvtps2dq", "cvtps2dq", "s", "vv"},
+    // anvil's operations
+    {"addss", ".add0", "s", "vvv"}, {"subss", ".sub0", "s", "vvv"}, {"mulss", ".mul0", "s", "vvv"},
+    {"divss", ".div0", "s", "vvv"}, {"addsd", ".add0", "f", "vvv"}, {"subsd", ".sub0", "f", "vvv"},
+    {"mulsd", ".mul0", "f", "vvv"}, {"divsd", ".div0", "f", "vvv"}, {"sqrtss", ".sqrt0", "s", "vv"},
+    {"sqrtsd", ".sqrt0", "f", "vv"}, {"sqrtps", ".sqrt", "s", "vv"}, {"sqrtpd", ".sqrt", "f", "vv"},
+    {"andps", ".and", "s", "vvv"}, {"andnps", ".andn", "s", "vvv"}, {"orps", ".or", "s", "vvv"},
+    {"xorps", ".xor", "s", "vvv"}, {"andpd", ".and", "f", "vvv"}, {"andnpd", ".andn", "f", "vvv"},
+    {"orpd", ".or", "f", "vvv"}, {"xorpd", ".xor", "f", "vvv"}, {"pandn", ".andn", "q", "vvv"},
+    {"andnotsi", ".andn", "q", "vvv"},
+    {"pmaxsb", ".max", "b", "vvv"}, {"pmaxub", ".max", "B", "vvv"}, {"pmaxsw", ".max", "w", "vvv"},
+    {"pmaxuw", ".max", "W", "vvv"}, {"pmaxsd", ".max", "d", "vvv"}, {"pmaxud", ".umax", "d", "vvv"},
+    {"pminsb", ".min", "b", "vvv"}, {"pminub", ".min", "B", "vvv"}, {"pminsw", ".min", "w", "vvv"},
+    {"pminuw", ".min", "W", "vvv"}, {"pminsd", ".min", "d", "vvv"}, {"pminud", ".umin", "d", "vvv"},
+    {"psllwi", ".shl", "w", "vvi"}, {"pslldi", ".shl", "d", "vvi"}, {"psllqi", ".shl", "q", "vvi"},
+    {"psrlwi", ".ushr", "w", "vvi"}, {"psrldi", ".ushr", "d", "vvi"}, {"psrlqi", ".ushr", "q", "vvi"},
+    {"psrawi", ".shr", "w", "vvi"}, {"psradi", ".shr", "d", "vvi"},
+    {"psllw", ".shlx", "w", "vvx"}, {"pslld", ".shlx", "d", "vvx"}, {"psllq", ".shlx", "q", "vvx"},
+    {"psrlw", ".ushrx", "w", "vvx"}, {"psrld", ".ushrx", "d", "vvx"}, {"psrlq", ".ushrx", "q", "vvx"},
+    {"psraw", ".shrx", "w", "vvx"}, {"psrad", ".shrx", "d", "vvx"},
+    {"psllv2di", ".shl", "q", "vvv"}, {"psllv4di", ".shl", "q", "vvv"}, {"psllv4si", ".shl", "d", "vvv"},
+    {"psllv8si", ".shl", "d", "vvv"}, {"psrlv2di", ".ushr", "q", "vvv"}, {"psrlv4di", ".ushr", "q", "vvv"},
+    {"psrlv4si", ".ushr", "d", "vvv"}, {"psrlv8si", ".ushr", "d", "vvv"}, {"psrav4si", ".shr", "d", "vvv"},
+    {"psrav8si", ".shr", "d", "vvv"},
+    {"cvtdq2ps", ".cvt", "ds", "vv"}, {"cvttps2dq", ".cvt", "sd", "vv"},
+    {"cvtdq2pd256", ".cvt", "df", "yx"}, {"cvtps2pd256", ".cvt", "sf", "yx"},
+    {"cvtpd2ps256", ".cvt", "fs", "xy"}, {"cvttpd2dq256", ".cvt", "fd", "xy"},
+    {"cvtpd2dq256", "cvtpd2dq", "f", "xy"}, {"cvtps2dq256", "cvtps2dq", "s", "vv"},
+    {"cvtss2sd", ".cvt0", "f", "vvv"}, {"cvtsd2ss", ".cvt0", "s", "vvv"},
+    {"comieq", ".comi", "s", "ivv="}, {"comilt", ".comi", "s", "ivv<"}, {"comile", ".comi", "s", "ivv{"},
+    {"comigt", ".comi", "s", "ivv>"}, {"comige", ".comi", "s", "ivv}"}, {"comineq", ".comi", "s", "ivv!"},
+    {"ucomieq", ".comi", "s", "ivv="}, {"ucomilt", ".comi", "s", "ivv<"}, {"ucomile", ".comi", "s", "ivv{"},
+    {"ucomigt", ".comi", "s", "ivv>"}, {"ucomige", ".comi", "s", "ivv}"}, {"ucomineq", ".comi", "s", "ivv!"},
+    {"comisdeq", ".comi", "f", "ivv="}, {"comisdlt", ".comi", "f", "ivv<"}, {"comisdle", ".comi", "f", "ivv{"},
+    {"comisdgt", ".comi", "f", "ivv>"}, {"comisdge", ".comi", "f", "ivv}"}, {"comisdneq", ".comi", "f", "ivv!"},
+    {"ucomisdeq", ".comi", "f", "ivv="}, {"ucomisdlt", ".comi", "f", "ivv<"}, {"ucomisdle", ".comi", "f", "ivv{"},
+    {"ucomisdgt", ".comi", "f", "ivv>"}, {"ucomisdge", ".comi", "f", "ivv}"}, {"ucomisdneq", ".comi", "f", "ivv!"},
+    {"cmpeqps", ".cmp", "s", "vvv="}, {"cmpltps", ".cmp", "s", "vvv<"}, {"cmpleps", ".cmp", "s", "vvv{"},
+    {"cmpgtps", ".cmp", "s", "vvv>"}, {"cmpgeps", ".cmp", "s", "vvv}"}, {"cmpneqps", ".cmp", "s", "vvv!"},
+    {"cmpnltps", ".cmp", "s", "vvv1"}, {"cmpnleps", ".cmp", "s", "vvv2"}, {"cmpngtps", ".cmp", "s", "vvv3"},
+    {"cmpngeps", ".cmp", "s", "vvv4"}, {"cmpordps", ".cmp", "s", "vvvo"}, {"cmpunordps", ".cmp", "s", "vvvu"},
+    {"cmpeqpd", ".cmp", "f", "vvv="}, {"cmpltpd", ".cmp", "f", "vvv<"}, {"cmplepd", ".cmp", "f", "vvv{"},
+    {"cmpgtpd", ".cmp", "f", "vvv>"}, {"cmpgepd", ".cmp", "f", "vvv}"}, {"cmpneqpd", ".cmp", "f", "vvv!"},
+    {"cmpnltpd", ".cmp", "f", "vvv1"}, {"cmpnlepd", ".cmp", "f", "vvv2"}, {"cmpngtpd", ".cmp", "f", "vvv3"},
+    {"cmpngepd", ".cmp", "f", "vvv4"}, {"cmpordpd", ".cmp", "f", "vvvo"}, {"cmpunordpd", ".cmp", "f", "vvvu"},
+    {"cmpeqss", ".cmp0", "s", "vvv="}, {"cmpltss", ".cmp0", "s", "vvv<"}, {"cmpless", ".cmp0", "s", "vvv{"},
+    {"cmpneqss", ".cmp0", "s", "vvv!"}, {"cmpnltss", ".cmp0", "s", "vvv1"}, {"cmpnless", ".cmp0", "s", "vvv2"},
+    {"cmpordss", ".cmp0", "s", "vvvo"}, {"cmpunordss", ".cmp0", "s", "vvvu"},
+    {"cmpeqsd", ".cmp0", "f", "vvv="}, {"cmpltsd", ".cmp0", "f", "vvv<"}, {"cmplesd", ".cmp0", "f", "vvv{"},
+    {"cmpneqsd", ".cmp0", "f", "vvv!"}, {"cmpnltsd", ".cmp0", "f", "vvv1"}, {"cmpnlesd", ".cmp0", "f", "vvv2"},
+    {"cmpordsd", ".cmp0", "f", "vvvo"}, {"cmpunordsd", ".cmp0", "f", "vvvu"},
+    {"vec_ext_v16qi", ".lane", "b", "ivk"}, {"vec_ext_v8hi", ".lane", "W", "ivk"}, {"vec_ext_v4si", ".lane", "d", "ivk"},
+    {"vec_ext_v2di", ".lane", "q", "lvk"}, {"vec_ext_v4sf", ".lane", "s", "Fvk"},
+    {"vec_set_v16qi", ".setlane", "b", "vvik"}, {"vec_set_v8hi", ".setlane", "w", "vvik"},
+    {"vec_set_v4si", ".setlane", "d", "vvik"}, {"vec_set_v2di", ".setlane", "q", "vvlk"},
+    {"blendvps", ".blendv", "s", "vvvv"}, {"blendvpd", ".blendv", "f", "vvvv"}, {"pblendvb", ".blendv", "b", "vvvv"},
+    {"pbroadcastb", ".splat", "b", "Mx"}, {"pbroadcastw", ".splat", "w", "Mx"}, {"pbroadcastd", ".splat", "d", "Mx"},
+    {"pbroadcastq", ".splat", "q", "Mx"}, {"vbroadcastss_ps", ".splat", "s", "Mx"}, {"vbroadcastsd_pd256", ".splat", "f", "yx"},
+    {"vbroadcastss", ".splatp", "s", "xp"}, {"vbroadcastss256", ".splatp", "s", "yp"}, {"vbroadcastsd256", ".splatp", "f", "yp"},
+    {"vbroadcastf128_ps256", ".bcast128", "s", "yp"}, {"vbroadcastf128_pd256", ".bcast128", "f", "yp"},
+    {"vbroadcastsi256", ".bcastv", "q", "yx"},
+    {"vfmaddps", ".fma", "s", "vvvv"}, {"vfmaddpd", ".fma", "f", "vvvv"}, {"vfmsubps", ".fms", "s", "vvvv"},
+    {"vfmsubpd", ".fms", "f", "vvvv"}, {"vfnmaddps", ".fnma", "s", "vvvv"}, {"vfnmaddpd", ".fnma", "f", "vvvv"},
+    {"vfnmsubps", ".fnms", "s", "vvvv"}, {"vfnmsubpd", ".fnms", "f", "vvvv"},
+    {"vfmaddsubps", ".fmas", "s", "vvvv"}, {"vfmaddsubpd", ".fmas", "f", "vvvv"},
+    {"vfmsubaddps", ".fmsa", "s", "vvvv"}, {"vfmsubaddpd", ".fmsa", "f", "vvvv"},
+    {"vfmaddss3", ".fma0", "s", "vvvv"}, {"vfmaddsd3", ".fma0", "f", "vvvv"}, {"vfmsubss3", ".fms0", "s", "vvvv"},
+    {"vfmsubsd3", ".fms0", "f", "vvvv"}, {"vfnmaddss3", ".fnma0", "s", "vvvv"}, {"vfnmaddsd3", ".fnma0", "f", "vvvv"},
+    {"vfnmsubss3", ".fnms0", "s", "vvvv"}, {"vfnmsubsd3", ".fnms0", "f", "vvvv"},
+    // shuffles with constant lanes
+    {"shufps", ".shufps", "s", "vvvk"}, {"shufpd", ".shufpd", "f", "vvvk"}, {"pshufd", ".pshufd", "d", "vvk"},
+    {"pshuflw", ".pshuflw", "w", "vvk"}, {"pshufhw", ".pshufhw", "w", "vvk"},
+    {"unpcklps", ".unpckl", "s", "vvv"}, {"unpckhps", ".unpckh", "s", "vvv"}, {"unpcklpd", ".unpckl", "f", "vvv"},
+    {"unpckhpd", ".unpckh", "f", "vvv"}, {"punpcklbw", ".unpckl", "b", "vvv"}, {"punpckhbw", ".unpckh", "b", "vvv"},
+    {"punpcklwd", ".unpckl", "w", "vvv"}, {"punpckhwd", ".unpckh", "w", "vvv"}, {"punpckldq", ".unpckl", "d", "vvv"},
+    {"punpckhdq", ".unpckh", "d", "vvv"}, {"punpcklqdq", ".unpckl", "q", "vvv"}, {"punpckhqdq", ".unpckh", "q", "vvv"},
+    {"movss", ".move0", "s", "vvv"}, {"movsd", ".move0", "f", "vvv"}, {"movhlps", ".movhlps", "s", "vvv"},
+    {"movlhps", ".movlhps", "s", "vvv"}, {"movshdup", ".movshdup", "s", "vv"}, {"movsldup", ".movsldup", "s", "vv"},
+    {"movddup256", ".movddup", "f", "vv"}, {"movq", ".movq", "q", "vv"},
+    {"palignr", ".palignr", "B", "vvvk"}, {"pslldqi", ".pslldq", "B", "vvk"}, {"psrldqi", ".psrldq", "B", "vvk"},
+    {"blendps", ".blend", "s", "vvvk"}, {"blendpd", ".blend", "f", "vvvk"}, {"pblendw", ".blend", "w", "vvvk"},
+    {"pblendd", ".blend", "d", "vvvk"},
+    {"vperm2f128_ps256", ".perm2", "s", "vvvk"}, {"vperm2f128_pd256", ".perm2", "f", "vvvk"},
+    {"vperm2f128_si256", ".perm2", "d", "vvvk"}, {"permti256", ".perm2", "q", "vvvk"},
+    {"vpermilps", ".vpermil", "s", "vvk"}, {"vpermilpd", ".vpermil", "f", "vvk"},
+    {"permdf256", ".permq", "f", "vvk"}, {"permdi256", ".permq", "q", "vvk"},
+    {"vextractf128_ps256", ".ext128", "s", "xyk"}, {"vextractf128_pd256", ".ext128", "f", "xyk"},
+    {"vextractf128_si256", ".ext128", "d", "xyk"}, {"extract128i256", ".ext128", "q", "xyk"},
+    {"vinsertf128_ps256", ".ins128", "s", "yyxk"}, {"vinsertf128_pd256", ".ins128", "f", "yyxk"},
+    {"vinsertf128_si256", ".ins128", "d", "yyxk"}, {"insert128i256", ".ins128", "q", "yyxk"},
+    {"ps256_ps", ".zext", "s", "yx"}, {"pd256_pd", ".zext", "f", "yx"}, {"si256_si", ".zext", "d", "yx"},
+    {"ps_ps256", ".lo128", "s", "xy"}, {"pd_pd256", ".lo128", "f", "xy"}, {"si_si256", ".lo128", "d", "xy"},
+    // memory
+    {"loadhps", ".loadh", "q", "vvp"}, {"loadlps", ".loadl", "q", "vvp"}, {"storehps", ".storeh", "q", "0pv"},
+    {"storelps", ".storel", "q", "0pv"}, {"lddqu", ".load", "B", "xp"}, {"lddqu256", ".load", "B", "yp"},
+    {"movntdqa", ".load", "q", "xp"}, {"movntdqa256", ".load", "q", "yp"},
+    {"movntps", ".store", "s", "0pv"}, {"movntpd", ".store", "f", "0pv"}, {"movntdq", ".store", "q", "0pv"},
+    {"movntps256", ".store", "s", "0pv"}, {"movntpd256", ".store", "f", "0pv"}, {"movntdq256", ".store", "q", "0pv"},
+    {"movnti", ".storei", "d", "0pi"}, {"movnti64", ".storei", "q", "0pl"},
+    {"maskloadps", ".maskld", "s", "vpv"}, {"maskloadpd", ".maskld", "f", "vpv"}, {"maskloadd", ".maskld", "d", "vpv"},
+    {"maskloadq", ".maskld", "q", "vpv"}, {"maskstoreps", ".maskst", "s", "0pvv"}, {"maskstorepd", ".maskst", "f", "0pvv"},
+    {"maskstored", ".maskst", "d", "0pvv"}, {"maskstoreq", ".maskst", "q", "0pvv"},
+    {"maskmovdqu", ".maskmov", "b", "0vvp"},
+    // no effect, or the instruction as inline assembly
+    {"vzeroupper", ".nop", "q", "0"}, {"vzeroall", ".nop", "q", "0"},
+    {"sfence", ".asm", "sfence", "0"}, {"lfence", ".asm", "lfence", "0"}, {"mfence", ".asm", "mfence", "0"},
+    {"pause", ".asm", "pause", "0"}, {"clflush", ".asmp", "clflush (%0)", "0p"},
+    {"ldmxcsr", ".mxcsr", "ldmxcsr", "0i"}, {"stmxcsr", ".mxcsr", "stmxcsr", "i"},
+    {"prefetch", ".nop", "q", "0pkk"},
+};
+
+// the anvil vector type of lanes l (a lane letter) and size bytes
+static av_type xvt(char l, int64_t size)
+{
+    static char const k[] = "bBwWdDqQsf";
+    static const av_type e[] = {AV_I8, AV_U8, AV_I16, AV_U16, AV_I32, AV_I32, AV_I64, AV_I64, AV_F32, AV_F64};
+    int i = 0;
+    while (k[i] && k[i] != l) i++;
+    av_type et = k[i] ? e[i] : AV_I64;
+    return av_vector(M, et, (int32_t)(size / av_sizeof(M, et)));
+}
+
+static Map xres;   // builtin call -> size of its vector result
+
+static int64_t xsize(cp_node *a)
+{
+    if (isvec(a->ty)) return ST(a->ty)->size;
+    return (int64_t)(intptr_t)mapget(&xres, a);
+}
+
+static av_val xret(av_val v, cp_node *e, int64_t size)
+{
+    mapput(&xres, e, (void *)(intptr_t)size);
+    av_val r = av_local(F, av_opaque(M, size, 16));
+    av_store(F, r, v);
+    return r;
+}
+
+static int xconst(cp_node *a, int64_t *v)
+{
+    while (a && a->kind == CP_E_CAST) a = a->a;
+    return a && a->isconst == 1 && cp_constint(a, v);
+}
+
+// __has_builtin of __builtin_ia32_<base>: x86builtin's table (with or
+// without a final 128 or 256) and its scalar ones
+static int x86known(cp_str base)
+{
+    static char const *const scalar[] = {"bextr_u32", "bextr_u64", "bsrdi", "bsrsi", "bzhi_di", "bzhi_si",
+        "lzcnt_u16", "lzcnt_u32", "lzcnt_u64", "tzcnt_u16", "tzcnt_u32", "tzcnt_u64", "rdpmc", "rdtsc", "rdtscp",
+        "readeflags_u32", "readeflags_u64", "writeeflags_u32", "writeeflags_u64", "rolhi", "rolqi", "rorhi",
+        "rorqi", "pause", 0};
+    static char const *const prefix[] = {"addcarryx_", "crc32", "gather", "pcmpestr", "pdep_", "pext_", "sbb_", 0};
+    for (int i = 0; scalar[i]; i++) if (cp_equals(base, cp_cstr((char *)scalar[i]))) return 1;
+    for (int i = 0; prefix[i]; i++) if (startswith(base, prefix[i])) return 1;
+    for (int pass = 0; pass < 2; pass++) {
+        cp_str k = base;
+        if (pass) {
+            if (k.len < 4 || (memcmp(k.data + k.len - 3, "128", 3) && memcmp(k.data + k.len - 3, "256", 3))) break;
+            k.len -= 3;
+        }
+        for (size_t i = 0; i < sizeof x86b / sizeof x86b[0]; i++) if (cp_equals(k, cp_cstr((char *)x86b[i].name))) return 1;
+    }
+    return 0;
+}
+
+static av_val x86builtin(cp_node *e, cp_str name, int *done)
+{
+    cp_str base = {name.data + 15, name.len - 15};
+    int big = 0;
+    char key[64];
+    if (base.len <= 0 || base.len >= 60) return AV_NONE;
+    const X86B *b = 0;
+    for (int pass = 0; pass < 2 && !b; pass++) {   // the whole name, then without 128 or 256
+        ptrdiff_t n = base.len;
+        if (pass) {
+            if (n < 4 || (memcmp(base.data + n - 3, "128", 3) && memcmp(base.data + n - 3, "256", 3))) break;
+            big = base.data[n - 3] == '2';
+            n -= 3;
+        }
+        memcpy(key, base.data, (size_t)n);
+        key[n] = 0;
+        for (size_t i = 0; i < sizeof x86b / sizeof x86b[0] && !b; i++) if (!strcmp(x86b[i].name, key)) b = &x86b[i];
+    }
+    {   // the scalar ones (ia32intrin.h, bmi, bmi2, lzcnt, adx)
+        cp_node *g[4] = {0};
+        int ng = 0;
+        for (cp_node *a = e->list; a && ng < 4; a = a->next) g[ng++] = a;
+        int w64 = strstr(key, "di") || strstr(key, "u64") || strstr(key, "_di") ? 1 : 0;
+        av_type it = w64 ? AV_I64 : AV_I32;
+        #define ARG(i) (g[i] ? mcvt(rval(g[i]), mt(g[i]->ty, g[i]), (MT){it, 1}) : I32(0))
+        if (!strcmp(key, "bsrsi") || !strcmp(key, "bsrdi")) {
+            *done = 1;
+            return av_cast(F, AV_I32, av_sub(F, av_int(F, it, w64 ? 63 : 31), av_clz(F, ARG(0))));
+        }
+        if (!strcmp(key, "lzcnt_u32") || !strcmp(key, "lzcnt_u64") || !strcmp(key, "tzcnt_u32") || !strcmp(key, "tzcnt_u64")) {
+            *done = 1;
+            return key[0] == 'l' ? av_clz(F, ARG(0)) : av_ctz(F, ARG(0));
+        }
+        if (!strcmp(key, "lzcnt_u16") || !strcmp(key, "tzcnt_u16")) {
+            *done = 1;
+            av_val x = av_and(F, ARG(0), I32(0xffff));
+            if (key[0] == 'l') return av_cast(F, AV_U16, av_sub(F, av_clz(F, x), I32(16)));
+            return av_cast(F, AV_U16, av_ctz(F, av_or(F, x, I32(0x10000))));
+        }
+        if (!strcmp(key, "bzhi_si") || !strcmp(key, "bzhi_di") || !strcmp(key, "bextr_u32") || !strcmp(key, "bextr_u64")) {
+            // bzhi: the bits below n; bextr: len bits from start (both counts modulo 256)
+            *done = 1;
+            int bz = key[1] == 'z', bits = w64 ? 64 : 32;
+            av_val x = ARG(0), c = ARG(1);
+            av_val start = bz ? av_int(F, it, 0) : av_and(F, c, av_int(F, it, 255));
+            av_val len = av_and(F, bz ? c : av_ushr(F, c, av_int(F, it, 8)), av_int(F, it, 255));
+            av_val r = av_var(F, it);
+            av_set(F, r, av_int(F, it, 0));
+            av_if(F, av_ult(F, start, av_int(F, it, bits)));
+                av_set(F, r, av_ushr(F, x, start));
+                av_if(F, av_ult(F, len, av_int(F, it, bits)));
+                    av_set(F, r, av_and(F, r, av_sub(F, av_shl(F, av_int(F, it, 1), len), av_int(F, it, 1))));
+                av_end(F);
+            av_end(F);
+            return r;
+        }
+        if (!strncmp(key, "pdep_", 5) || !strncmp(key, "pext_", 5)) {
+            *done = 1;
+            av_val r = av_var(F, it);
+            av_asmop out = {AV_S("=r"), r}, in[2] = {{AV_S("r"), ARG(0)}, {AV_S("r"), ARG(1)}};
+            av_inlineasm(F, key[1] == 'd' ? AV_S("pdep %2, %1, %0") : AV_S("pext %2, %1, %0"), 1, &out, 2, in, AV_S(""));
+            return r;
+        }
+        if (!strncmp(key, "pcmpestr", 8) && ng == 4) {   // (a, la, b, lb, imm): as inline assembly
+            cp_node *g4 = g[3]->next;
+            int64_t k;
+            if (!g4 || !xconst(g4, &k)) return AV_NONE;
+            *done = 1;
+            av_type vt = av_vector(M, AV_I8, 16);
+            av_val a = av_load(F, vt, rval(g[0])), bv = av_load(F, vt, rval(g[2]));
+            av_val la = mcvt(rval(g[1]), mt(g[1]->ty, g[1]), (MT){AV_I32, 0}), lb = mcvt(rval(g[3]), mt(g[3]->ty, g[3]), (MT){AV_I32, 0});
+            char c = key[8] == 'm' ? 'm' : !key[9] || key[9] == '1' ? 'i' : key[9];   // pcmpestri(128), pcmpestria...
+            av_val r = av_var(F, c == 'm' ? vt : AV_I32);
+            char const *cc = c == 'a' ? "a" : c == 'c' ? "c" : c == 'o' ? "o" : c == 's' ? "s" : "z";
+            char txt[96];
+            if (c == 'm') snprintf(txt, sizeof txt, "pcmpestrm $%d, %%2, %%1", (int)(k & 255));
+            else if (c == 'i') snprintf(txt, sizeof txt, "pcmpestri $%d, %%2, %%1", (int)(k & 255));
+            else snprintf(txt, sizeof txt, "pcmpestri $%d, %%2, %%1\n\tset%s %%b0\n\tmovzbl %%b0, %%k0", (int)(k & 255), cc);
+            av_asmop out = {c == 'm' ? AV_S("=Yz") : c == 'i' ? AV_S("=c") : AV_S("=q"), r};
+            av_asmop in[4] = {{AV_S("x"), a}, {AV_S("x"), bv}, {AV_S("a"), la}, {AV_S("d"), lb}};
+            av_inlineasm(F, avs(txt), 1, &out, 4, in, c == 'i' || c == 'm' ? AV_S("cc") : AV_S("cc,rcx"));
+            if (c == 'm') return xret(r, e, 16);
+            return r;
+        }
+        if (!strncmp(key, "crc32", 5)) {
+            *done = 1;
+            char c = key[5] == 'q' ? 'b' : key[5] == 'h' ? 'w' : key[5] == 's' ? 'l' : 'q';
+            av_type vt = c == 'q' ? AV_I64 : AV_I32;
+            av_val r = av_var(F, vt), v = mcvt(rval(g[1]), mt(g[1]->ty, g[1]), (MT){vt, 1});
+            av_set(F, r, mcvt(rval(g[0]), mt(g[0]->ty, g[0]), (MT){vt, 1}));
+            av_asmop out = {AV_S("+r"), r}, in = {AV_S("r"), v};
+            char const *txt = c == 'b' ? "crc32b %b1, %k0" : c == 'w' ? "crc32w %w1, %k0" : c == 'l' ? "crc32l %k1, %k0" : "crc32q %q1, %q0";
+            av_inlineasm(F, avs(txt), 1, &out, 1, &in, AV_S(""));
+            return r;
+        }
+        if (!strcmp(key, "rdtsc") || !strcmp(key, "rdtscp") || !strcmp(key, "rdpmc")) {
+            *done = 1;
+            av_val lo = av_var(F, AV_I64), hi = av_var(F, AV_I64), cx = av_var(F, AV_I64);
+            av_asmop out[3] = {{AV_S("=a"), lo}, {AV_S("=d"), hi}, {AV_S("=c"), cx}};
+            av_asmop in = {AV_S("c"), key[2] == 'p' ? ARG(0) : I32(0)};
+            av_inlineasm(F, avs(key), key[2] == 'p' ? 2 : 3, out, key[2] == 'p' ? 1 : 0, &in, AV_S(""));
+            if (!strcmp(key, "rdtscp")) av_store(F, rval(g[0]), av_cast(F, AV_I32, cx));
+            return av_or(F, av_shl(F, hi, I64(32)), av_and(F, lo, I64(0xffffffff)));
+        }
+        if (!strcmp(key, "readeflags_u64") || !strcmp(key, "readeflags_u32")) {
+            *done = 1;
+            av_val r = av_var(F, AV_I64);
+            av_asmop out = {AV_S("=r"), r};
+            av_inlineasm(F, AV_S("pushfq\n\tpop %0"), 1, &out, 0, 0, AV_S(""));
+            return r;
+        }
+        if (!strcmp(key, "writeeflags_u64") || !strcmp(key, "writeeflags_u32")) {
+            *done = 1;
+            av_asmop in = {AV_S("r"), mcvt(rval(g[0]), mt(g[0]->ty, g[0]), (MT){AV_I64, 1})};
+            av_inlineasm(F, AV_S("push %0\n\tpopfq"), 0, 0, 1, &in, AV_S("cc"));
+            return I32(0);
+        }
+        if (!strcmp(key, "rolqi") || !strcmp(key, "rolhi") || !strcmp(key, "rorqi") || !strcmp(key, "rorhi")) {
+            *done = 1;
+            int bits = key[3] == 'q' ? 8 : 16;
+            av_val x = av_and(F, mcvt(rval(g[0]), mt(g[0]->ty, g[0]), (MT){AV_I32, 1}), I32(bits == 8 ? 0xff : 0xffff));
+            av_val n = av_and(F, mcvt(rval(g[1]), mt(g[1]->ty, g[1]), (MT){AV_I32, 1}), I32(bits - 1));
+            av_val l = key[1] == 'o' && key[2] == 'l' ? n : av_and(F, av_sub(F, I32(bits), n), I32(bits - 1));
+            av_val r = av_or(F, av_shl(F, x, l), av_ushr(F, x, av_sub(F, I32(bits), l)));
+            return av_cast(F, bits == 8 ? AV_U8 : AV_U16, r);
+        }
+        if (!strncmp(key, "addcarryx_", 10) || !strncmp(key, "sbb_", 4)) {   // (c, a, b, out): the carry out
+            *done = 1;
+            int sub = key[0] == 's';
+            av_val c = av_and(F, mcvt(rval(g[0]), mt(g[0]->ty, g[0]), (MT){it, 1}), av_int(F, it, 1));
+            av_val x = ARG(1), y = ARG(2), o1, o2;
+            av_val r = sub ? av_usubo(F, x, y, &o1) : av_uaddo(F, x, y, &o1);
+            r = sub ? av_usubo(F, r, c, &o2) : av_uaddo(F, r, c, &o2);
+            av_store(F, rval(g[3]), r);
+            return av_cast(F, AV_U8, av_or(F, o1, o2));
+        }
+        #undef ARG
+    }
+    if (!b && !strncmp(key, "gather", 6) && (key[6] == 's' || key[6] == 'd') && key[7] == 'i' && key[8] == 'v') {
+        // gathers: lane by lane, where the mask's lane has the sign set
+        cp_node *g[5] = {0};
+        int ng = 0;
+        for (cp_node *a = e->list; a && ng < 5; a = a->next) g[ng++] = a;
+        int64_t scale;
+        if (ng != 5 || !xconst(g[4], &scale)) return AV_NONE;
+        *done = 1;
+        int n = key[9] - '0';
+        char ek = key[10];   // d f64, i i64 or i32, s f32
+        int wide = key[11] == 'f' ? key[10] == 'd' : key[10] == 'd';   // 2df/4df: f64; 2di/4di: i64
+        av_type et = key[11] == 'f' ? (ek == 'd' ? AV_F64 : AV_F32) : (ek == 'd' ? AV_I64 : AV_I32);
+        (void)wide;
+        int64_t es = av_sizeof(M, et), rs = n * es < 16 ? 16 : n * es;
+        int dix = key[6] == 'd';   // 64-bit indices
+        av_type rt = av_vector(M, et, (int32_t)(rs / es));
+        av_type it = dix ? AV_I64 : AV_I32;
+        int64_t isz = xsize(g[2]);
+        av_type ivt = av_vector(M, it, (int32_t)(isz / av_sizeof(M, it)));
+        av_type mt2 = av_vector(M, es == 8 ? AV_I64 : AV_I32, (int32_t)(rs / es));
+        av_val acc = av_var(F, rt), base = rval(g[1]);
+        av_set(F, acc, av_load(F, rt, rval(g[0])));
+        av_val idx = av_load(F, ivt, rval(g[2])), mk = av_load(F, mt2, rval(g[3]));
+        for (int i = 0; i < n; i++) {
+            av_if(F, av_lt(F, av_lane(F, mk, i), av_int(F, es == 8 ? AV_I64 : AV_I32, 0)));
+                av_val off = av_mul(F, av_cast(F, AV_I64, av_lane(F, idx, i)), I64(scale));
+                av_set(F, acc, av_setlane(F, acc, i, av_load(F, et, av_add(F, base, off))));
+            av_end(F);
+        }
+        for (int i = n; i < rs / es; i++) av_set(F, acc, av_setlane(F, acc, i, et == AV_F32 ? av_float(F, AV_F32, 0) : av_int(F, et, 0)));
+        return xret(acc, e, rs);
+    }
+    if (!b) return AV_NONE;
+    *done = 1;
+    cp_node *arg[4] = {0};
+    int na = 0;
+    for (cp_node *a = e->list; a && na < 4; a = a->next) arg[na++] = a;
+    char const *sig = b->sig;
+    char l = b->lanes[0];
+    int nsig = 0;
+    while (sig[1 + nsig] && strchr("vxyMikpFGl", sig[1 + nsig])) nsig++;
+    if (na != nsig) {
+        error(e, "%.*s: %d arguments, %d wanted", (int)name.len, name.data, na, nsig);
+        return I32(0);
+    }
+    // the operands: vectors loaded, integers converted, constants read
+    av_val v[4] = {AV_NONE, AV_NONE, AV_NONE, AV_NONE};
+    int64_t k[4] = {0}, sz[4] = {0};
+    for (int i = 0; i < na; i++) {
+        char c = sig[1 + i];
+        if (c == 'v' || c == 'x' || c == 'y' || c == 'M') {
+            sz[i] = c == 'x' || c == 'M' ? 16 : c == 'y' ? 32 : xsize(arg[i]);
+            if (sz[i] != 16 && sz[i] != 32) sz[i] = 16;
+            v[i] = av_load(F, xvt(l, sz[i]), rval(arg[i]));
+        } else if (c == 'k') {
+            if (!xconst(arg[i], &k[i])) {
+                error(arg[i], "%.*s needs a constant", (int)name.len, name.data);
+                return I32(0);
+            }
+        } else if (c == 'p') {
+            v[i] = cvt(rval(arg[i]), arg[i]->ty, 0, arg[i]);
+        } else {
+            av_type t = c == 'l' ? AV_I64 : c == 'F' ? AV_F32 : c == 'G' ? AV_F64 : AV_I32;
+            av_val x = rval(arg[i]);
+            v[i] = arg[i]->ty ? mcvt(x, mt(arg[i]->ty, arg[i]), (MT){t, 0}) : x;
+        }
+    }
+    char rs = sig[0];
+    int64_t rsz = rs == 'x' ? 16 : rs == 'y' ? 32 : rs == 'M' ? (big ? 32 : 16) : sz[0];
+    av_type vt = xvt(l, rsz);
+    char const *op = b->op;
+    char cm = sig[1 + nsig];   // a comparison, after the arguments
+    av_val r = AV_NONE;
+    if (op[0] != '.') {   // one instruction
+        av_type t = rs == 'i' ? AV_I32 : rs == 'l' ? AV_I64 : vt;
+        int imm = 0, n = 0;
+        av_val ops[2];
+        for (int i = 0; i < na; i++) {
+            if (sig[1 + i] == 'k') imm = (int)k[i];
+            else ops[n++] = v[i];
+        }
+        if (cm == '=') ops[n++] = ops[0];   // rcpss a: rcpss a, a
+        if (cm == ':') { av_val x = ops[0]; ops[0] = ops[1]; ops[1] = x; }   // vpermps: the indices first
+        r = av_x86(F, avs(op), t, n, ops, imm);
+        if (rs == 'i' || rs == 'l') return r;
+        return xret(r, e, rsz);
+    }
+    op++;
+    int n = (int)(rsz / (l == 'b' || l == 'B' ? 1 : l == 'w' || l == 'W' ? 2 : l == 'd' || l == 'D' || l == 's' ? 4 : 8));
+    int32_t ix[64];
+    if (!strcmp(op, "nop")) return I32(0);
+    if (!strcmp(op, "asm") || !strcmp(op, "asmp")) {
+        av_asmop in = {AV_S("r"), v[0]};
+        av_inlineasm(F, avs(b->lanes), 0, 0, op[3] ? 1 : 0, &in, AV_S("memory"));
+        return I32(0);
+    }
+    if (!strcmp(op, "mxcsr")) {
+        av_val cell = av_local(F, AV_I32);
+        if (b->lanes[0] == 'l') av_store(F, cell, v[0]);
+        av_asmop m = {AV_S("m"), cell};
+        av_inlineasm(F, b->lanes[0] == 'l' ? AV_S("ldmxcsr %0") : AV_S("stmxcsr %0"), 0, 0, 1, &m, AV_S("memory"));
+        return b->lanes[0] == 'l' ? I32(0) : av_load(F, AV_I32, cell);
+    }
+    av_val x = v[0], y = v[1];
+    if (!strcmp(op, "and")) r = av_and(F, x, y);
+    else if (!strcmp(op, "andn")) r = av_and(F, av_not(F, av_bitcast(F, xvt('q', rsz), x)), av_bitcast(F, xvt('q', rsz), y)), r = av_bitcast(F, vt, r);
+    else if (!strcmp(op, "or")) r = av_or(F, x, y);
+    else if (!strcmp(op, "xor")) r = av_xor(F, x, y);
+    else if (!strcmp(op, "max")) r = av_max(F, x, y);
+    else if (!strcmp(op, "min")) r = av_min(F, x, y);
+    else if (!strcmp(op, "umax")) r = av_umax(F, x, y);
+    else if (!strcmp(op, "umin")) r = av_umin(F, x, y);
+    else if (!strcmp(op, "sqrt")) r = av_sqrt(F, x);
+    else if (!strcmp(op, "shl")) r = av_shl(F, x, y);
+    else if (!strcmp(op, "shr")) r = av_shr(F, x, y);
+    else if (!strcmp(op, "ushr")) r = av_ushr(F, x, y);
+    else if (!strcmp(op, "shlx") || !strcmp(op, "shrx") || !strcmp(op, "ushrx")) {   // the count: the low quadword
+        av_val c = av_lane(F, av_bitcast(F, xvt('q', 16), y), 0);
+        r = op[0] == 's' && op[2] == 'l' ? av_shl(F, x, c) : op[0] == 's' ? av_shr(F, x, c) : av_ushr(F, x, c);
+    } else if (!strcmp(op, "cvt")) {
+        r = av_cast(F, xvt(b->lanes[1], rsz), x);
+    } else if (!strcmp(op, "add0") || !strcmp(op, "sub0") || !strcmp(op, "mul0") || !strcmp(op, "div0")) {
+        av_val a0 = av_lane(F, x, 0), b0 = av_lane(F, y, 0);
+        av_val s = op[0] == 'a' ? av_add(F, a0, b0) : op[0] == 's' ? av_sub(F, a0, b0) : op[0] == 'm' ? av_mul(F, a0, b0) : av_div(F, a0, b0);
+        r = av_setlane(F, x, 0, s);
+    } else if (!strcmp(op, "sqrt0")) {
+        r = av_setlane(F, x, 0, av_sqrt(F, av_lane(F, x, 0)));
+    } else if (!strcmp(op, "cvt0")) {   // lane 0 of y converted into x
+        r = av_setlane(F, x, 0, av_cast(F, l == 'f' ? AV_F64 : AV_F32, av_lane(F, av_bitcast(F, xvt(l == 'f' ? 's' : 'f', 16), y), 0)));
+    } else if (!strcmp(op, "comi")) {
+        av_val a0 = av_lane(F, x, 0), b0 = av_lane(F, y, 0);
+        int c = cm == '=' ? AV_EQ : cm == '<' ? AV_LT : cm == '{' ? AV_LE : cm == '>' ? AV_GT : cm == '}' ? AV_GE : AV_NE;
+        return av_cmp(F, c, a0, b0);
+    } else if (!strcmp(op, "cmp") || !strcmp(op, "cmp0")) {
+        int c, neg = 0, swap = 0;
+        switch (cm) {
+        case '=': c = AV_EQ; break; case '<': c = AV_LT; break; case '{': c = AV_LE; break;
+        case '>': c = AV_GT; break; case '}': c = AV_GE; break; case '!': c = AV_NE; break;
+        case '1': c = AV_LT; neg = 1; break; case '2': c = AV_LE; neg = 1; break;
+        case '3': c = AV_GT; neg = 1; break; case '4': c = AV_GE; neg = 1; break;
+        case 'o': c = AV_ORD; break; default: c = AV_UNO; break;
+        }
+        (void)swap;
+        av_val m = av_cmp(F, c, x, y);
+        if (neg) m = av_not(F, m);
+        m = av_bitcast(F, vt, m);
+        r = op[3] ? av_setlane(F, x, 0, av_lane(F, m, 0)) : m;
+    } else if (!strcmp(op, "lane")) {
+        int64_t i = k[1];
+        av_val s = av_lane(F, x, (int32_t)(i & (n - 1)));
+        return rs == 'F' ? s : rs == 'l' ? s : av_cast(F, AV_I32, s);
+    } else if (!strcmp(op, "setlane")) {
+        r = av_setlane(F, x, (int32_t)(k[2] & (n - 1)), y);
+    } else if (!strcmp(op, "blendv")) {   // y where the mask's lane has its sign set
+        av_type mt2 = xvt(l == 's' ? 'd' : l == 'f' ? 'q' : 'b', rsz);
+        av_val mk = av_shr(F, av_bitcast(F, mt2, v[2]), av_int(F, AV_I32, l == 's' ? 31 : l == 'f' ? 63 : 7));
+        r = av_select(F, mk, y, x);
+    } else if (!strcmp(op, "splat")) {
+        r = av_splat(F, vt, av_lane(F, x, 0));
+    } else if (!strcmp(op, "splatp")) {
+        r = av_splat(F, vt, av_load(F, l == 'f' ? AV_F64 : AV_F32, x));
+    } else if (!strcmp(op, "bcast128") || !strcmp(op, "bcastv")) {
+        av_val h = !strcmp(op, "bcastv") ? av_bitcast(F, xvt(l, 16), x) : av_load(F, xvt(l, 16), x);
+        int m2 = n / 2;
+        for (int i = 0; i < n; i++) ix[i] = i % m2;
+        r = av_shuffle(F, h, AV_NONE, n, ix);
+    } else if (!strncmp(op, "fm", 2) || !strncmp(op, "fn", 2)) {   // fused multiply-adds
+        int lane0 = op[strlen(op) - 1] == '0';
+        av_val a0 = x, b0 = y, c0 = v[2];
+        if (lane0) { a0 = av_lane(F, x, 0); b0 = av_lane(F, y, 0); c0 = av_lane(F, c0, 0); }
+        if (!strncmp(op, "fn", 2)) a0 = av_neg(F, a0);
+        if ((!strncmp(op, "fms", 3) && strcmp(op, "fmsa")) || !strncmp(op, "fnms", 4)) c0 = av_neg(F, c0);
+        if (!strcmp(op, "fmas") || !strcmp(op, "fmsa")) {   // odd lanes add (fmas) or subtract
+            av_val nc = av_neg(F, c0);
+            for (int i = 0; i < n; i++) ix[i] = (i & 1) == (op[3] == 's') ? i : i + n;
+            c0 = av_shuffle(F, c0, nc, n, ix);
+        }
+        av_val s = av_fma(F, a0, b0, c0);
+        r = lane0 ? av_setlane(F, x, 0, s) : s;
+    } else if (!strcmp(op, "load")) {
+        r = av_load(F, vt, x);
+    } else if (!strcmp(op, "store") || !strcmp(op, "storei")) {
+        av_store(F, x, y);
+        return I32(0);
+    } else if (!strcmp(op, "loadh") || !strcmp(op, "loadl")) {
+        av_val q = av_load(F, AV_I64, y);
+        r = av_bitcast(F, vt, av_setlane(F, av_bitcast(F, xvt('q', 16), x), op[4] == 'h', q));
+        return xret(r, e, 16);
+    } else if (!strcmp(op, "storeh") || !strcmp(op, "storel")) {
+        av_store(F, x, av_lane(F, av_bitcast(F, xvt('q', 16), y), op[5] == 'h'));
+        return I32(0);
+    } else if (!strcmp(op, "maskld") || !strcmp(op, "maskst") || !strcmp(op, "maskmov")) {
+        // lane by lane: only the lanes whose mask has the sign set are touched
+        av_val p = !strcmp(op, "maskmov") ? v[2] : x, mk = y;
+        av_val val = !strcmp(op, "maskst") ? v[2] : !strcmp(op, "maskmov") ? x : AV_NONE;
+        int64_t vs = sz[1];
+        int m2 = (int)(vs / (l == 'b' ? 1 : l == 's' || l == 'd' ? 4 : 8));
+        av_type it = l == 'b' ? AV_I8 : l == 's' || l == 'd' ? AV_I32 : AV_I64;
+        av_type lt = l == 's' ? AV_F32 : l == 'f' ? AV_F64 : it;
+        av_val mi = av_bitcast(F, av_vector(M, it, m2), mk);
+        av_val acc = av_var(F, xvt(l, vs));
+        if (!strcmp(op, "maskld")) av_set(F, acc, av_splat(F, xvt(l, vs), lt == AV_F32 ? av_float(F, AV_F32, 0) : lt == AV_F64 ? av_float(F, AV_F64, 0) : av_int(F, lt, 0)));
+        for (int i = 0; i < m2; i++) {
+            av_if(F, av_lt(F, av_lane(F, mi, i), av_int(F, it, 0)));
+                av_val at = av_add(F, p, I64(i * av_sizeof(M, lt)));
+                if (!strcmp(op, "maskld")) av_set(F, acc, av_setlane(F, acc, i, av_load(F, lt, at)));
+                else av_store(F, at, av_lane(F, val, i));
+            av_end(F);
+        }
+        if (strcmp(op, "maskld")) return I32(0);
+        return xret(acc, e, vs);
+    } else {   // shuffles: the indices from the operation and the constant
+        int64_t c = 0;
+        for (int i = 0; i < na; i++) if (sig[1 + i] == 'k') c = k[i];
+        int two = 0, half = 16 / (int)(rsz / n), nl = n;   // half: lanes per 128 bits
+        av_val sx = x, sy = AV_NONE;
+        for (int i = 0; i < nl; i++) {
+            int lane = i % half, blk = i / half * half;   // within its 128 bits
+            int s = 0, j = i;   // source (0 x, 1 y) and its lane
+            if (!strcmp(op, "shufps")) { s = lane >= 2; j = blk + (int)(c >> 2*lane & 3); }
+            else if (!strcmp(op, "shufpd")) { s = lane; j = blk + (int)(c >> i & 1); }
+            else if (!strcmp(op, "pshufd")) j = blk + (int)(c >> 2*lane & 3);
+            else if (!strcmp(op, "pshuflw")) j = blk + (lane < 4 ? (int)(c >> 2*lane & 3) : lane);
+            else if (!strcmp(op, "pshufhw")) j = blk + (lane >= 4 ? 4 + (int)(c >> 2*(lane - 4) & 3) : lane);
+            else if (!strcmp(op, "unpckl")) { s = lane & 1; j = blk + lane / 2; }
+            else if (!strcmp(op, "unpckh")) { s = lane & 1; j = blk + half / 2 + lane / 2; }
+            else if (!strcmp(op, "move0")) { s = i == 0; j = i; }
+            else if (!strcmp(op, "movhlps")) { s = i < 2; j = i < 2 ? i + 2 : i; }
+            else if (!strcmp(op, "movlhps")) { s = i >= 2; j = i < 2 ? i : i - 2; }
+            else if (!strcmp(op, "movshdup")) j = i | 1;
+            else if (!strcmp(op, "movsldup")) j = i & ~1;
+            else if (!strcmp(op, "movddup")) j = i & ~1;
+            else if (!strcmp(op, "movq")) { j = i == 0 ? 0 : -1; }
+            else if (!strcmp(op, "palignr")) {   // bytes of the pair y:x (y low), shifted right by c
+                int64_t sh = c / 8 + lane;   // the builtin counts bits
+                s = sh < half ? 1 : 0;
+                j = sh >= 2*half ? -1 : blk + (int)(sh % half);
+            } else if (!strcmp(op, "pslldq")) { int64_t sh = lane - c / 8; j = sh < 0 ? -1 : blk + (int)sh; }
+            else if (!strcmp(op, "psrldq")) { int64_t sh = lane + c / 8; j = sh >= half ? -1 : blk + (int)sh; }
+            else if (!strcmp(op, "blend")) { s = (int)(c >> (i % 8) & 1); j = i; }
+            else if (!strcmp(op, "perm2")) {   // 128-bit halves picked from x:y, or zero
+                int sel = (int)(c >> (i < half ? 0 : 4) & 15);
+                s = sel >> 1 & 1;
+                j = sel & 8 ? -1 : (sel & 1) * half + lane;
+            } else if (!strcmp(op, "vpermil")) j = blk + (int)(half == 4 ? c >> 2*lane & 3 : c >> i & 1);
+            else if (!strcmp(op, "permq")) j = (int)(c >> 2*i & 3);
+            else if (!strcmp(op, "ext128")) j = (int)(c & 1) * nl + i;
+            else if (!strcmp(op, "ins128")) {
+                int up = i >= nl / 2;
+                s = up == (int)(c & 1);
+                j = s ? i % (nl / 2) : i;
+            } else if (!strcmp(op, "zext")) j = i < nl / 2 ? i : -1;
+            else if (!strcmp(op, "lo128")) j = i;
+            else { error(e, "builtin %.*s is not supported", (int)name.len, name.data); return I32(0); }
+            if (s) two = 1;
+            ix[i] = j < 0 ? -1 : s ? j + 64 : j;
+        }
+        if (!strcmp(op, "palignr")) { sx = x; sy = y; }
+        int nx = (int)(sz[0] / (rsz / n));   // lanes of the first source
+        if (two) sy = y;
+        if (two && !strcmp(op, "ins128")) {   // y has half as many lanes: widened with zeros
+            int32_t wx[32];
+            for (int i = 0; i < nx; i++) wx[i] = i < nx / 2 ? i : -1;
+            sy = av_shuffle(F, y, AV_NONE, nx, wx);
+        }
+        for (int i = 0; i < nl; i++) if (ix[i] >= 64) ix[i] = ix[i] - 64 + nx;
+        if (!strcmp(op, "ext128") || !strcmp(op, "lo128") || !strcmp(op, "zext")) two = 0;
+        r = av_shuffle(F, sx, two ? sy : AV_NONE, nl, ix);
+    }
+    if (!r.id) return I32(0);
+    return xret(r, e, rsz);
+}
+
 static av_val builtin(cp_node *e, int *done)
 {
     cp_node *c = e->a;
@@ -2447,8 +3182,52 @@ static av_val builtin(cp_node *e, int *done)
             return cvt(cnew(a0->ty, re, av_neg(F, im)), a0->ty, e->ty, e);
         }
     }
+    if (namedis(c, "__builtin_shufflevector") && a0 && a1 && isvec(e->ty)) {
+        // constant indices; -1 (any lane) as 0
+        cp_type *rt = ST(e->ty);
+        int64_t es;
+        int n = vlanes(rt, &es), na = vlanes(a0->ty, &es);
+        int32_t ix[64];
+        int k = 0, ok = n <= 64;
+        for (cp_node *x = a1->next; x && k < n && ok; x = x->next) {
+            int64_t v;
+            ok = x->isconst && cp_constint(x, &v) && v >= -1 && v < 2*na;
+            ix[k++] = (int32_t)v;
+        }
+        ok &= k == n;
+        if (!ok) {
+            error(e, "__builtin_shufflevector needs constant lane indices");
+            *done = 1;
+            return av_local(F, rect(rt, e));
+        }
+        av_val x = rval(a0), y = rval(a1);
+        *done = 1;
+        if (regvec(a0->ty) && regvec(rt)) {
+            av_type vt = rect(a0->ty, e);
+            return vput(av_shuffle(F, av_load(F, vt, x), av_load(F, vt, y), n, ix), rt, e);
+        }
+        av_val r = av_local(F, rect(rt, e));
+        for (int i = 0; i < n; i++) {
+            av_val src = ix[i] >= na ? y : x;
+            av_type vt = sty(ST(rt->base), e);
+            av_val v = ix[i] < 0 ? av_int(F, AV_I64, 0) : av_load(F, vt, av_add(F, src, I64((ix[i] % na) * es)));
+            if (ix[i] < 0) v = isflt(ST(rt->base)) ? av_float(F, vt, 0) : av_int(F, vt, 0);
+            av_store(F, av_add(F, r, I64(i*es)), v);
+        }
+        return r;
+    }
     if (namedis(c, "__builtin_shuffle") && a0 && a1 && isvec(e->ty)) {
         cp_node *mk = a2 ? a2 : a1;   // (a, mask) or (a, b, mask)
+        int32_t ix[64];
+        int64_t es0;
+        int n0 = vlanes(e->ty, &es0), na0 = vlanes(a0->ty, &es0);
+        if (regvec(a0->ty) && regvec(e->ty) && n0 <= 64 && vconsts(mk, ix, n0)) {   // a constant mask
+            for (int i = 0; i < n0; i++) ix[i] &= a2 ? 2*na0 - 1 : na0 - 1;
+            av_type vt = rect(a0->ty, e);
+            av_val x = av_load(F, vt, rval(a0)), y = a2 ? av_load(F, vt, rval(a1)) : AV_NONE;
+            *done = 1;
+            return vput(av_shuffle(F, x, y, n0, ix), e->ty, e);
+        }
         av_val x = rval(a0), y = a2 ? rval(a1) : AV_NONE, mv = rval(mk);
         cp_type *rt = ST(e->ty), *et = ST(rt->base), *mt_ = ST(ST(mk->ty)->base);
         int64_t es, ms;
@@ -2478,9 +3257,15 @@ static av_val builtin(cp_node *e, int *done)
         av_val x = rval(a0);
         int64_t es;
         int n = vlanes(rt, &es);
+        *done = 1;
+        if (regvec(rt) && regvec(a0->ty)) {   // lane for lane, as the scalar conversions
+            cp_type *fe = ST(ST(a0->ty)->base);
+            av_val v = av_load(F, rect(a0->ty, e), x);
+            int u = isflt(fe) ? isuns(et) : isuns(fe);
+            return vput(u ? av_ucast(F, rect(rt, e), v) : av_cast(F, rect(rt, e), v), rt, e);
+        }
         av_val r = av_local(F, rect(rt, e));
         for (int i = 0; i < n; i++) av_store(F, av_add(F, r, I64(i*es)), vlane(x, a0->ty, i, et));
-        *done = 1;
         return r;
     }
     if (namedis(c, "__builtin_complex") && a0 && a1) {
@@ -2585,6 +3370,45 @@ static av_val builtin(cp_node *e, int *done)
     *done = 0;
     av_val r = atomicop(e, name, done);
     if (*done) return r;
+    if (namedis(c, "__builtin_cpu_init")) {
+        *done = 1;
+        return I32(0);
+    }
+    if (namedis(c, "__builtin_cpu_supports") && a0 && a64) {   // no x86 features
+        *done = 1;
+        return I32(0);
+    }
+    if (namedis(c, "__builtin_cpu_supports") && a0) {   // cpuid: leaf 1 (ecx, edx) or 7 (ebx)
+        static struct { char const *n; int leaf, reg, bit; } const fs[] = {
+            {"mmx", 1, 3, 23}, {"sse", 1, 3, 25}, {"sse2", 1, 3, 26}, {"sse3", 1, 2, 0}, {"pclmul", 1, 2, 1},
+            {"ssse3", 1, 2, 9}, {"fma", 1, 2, 12}, {"sse4.1", 1, 2, 19}, {"sse4.2", 1, 2, 20},
+            {"popcnt", 1, 2, 23}, {"aes", 1, 2, 25}, {"avx", 1, 2, 28}, {"f16c", 1, 2, 29},
+            {"bmi", 7, 1, 3}, {"avx2", 7, 1, 5}, {"bmi2", 7, 1, 8}, {"avx512f", 7, 1, 16},
+        };
+        cp_node *sn = a0;
+        while (sn && sn->kind == CP_E_CAST) sn = sn->a;
+        *done = 1;
+        int k = -1;
+        for (int i = 0; sn && sn->kind == CP_E_STRING && i < (int)(sizeof fs / sizeof fs[0]); i++) {
+            size_t n = strlen(fs[i].n);
+            cp_str tx = sn->sval;
+            while (tx.len && !tx.data[tx.len - 1]) tx.len--;
+            if ((size_t)tx.len == n && !memcmp(tx.data, fs[i].n, n)) k = i;
+        }
+        if (k < 0) {
+            error(e, "__builtin_cpu_supports: unknown feature");
+            return I32(0);
+        }
+        av_val r[4] = {av_var(F, AV_I32), av_var(F, AV_I32), av_var(F, AV_I32), av_var(F, AV_I32)};
+        av_asmop out[4] = {{AV_S("=a"), r[0]}, {AV_S("=b"), r[1]}, {AV_S("=c"), r[2]}, {AV_S("=d"), r[3]}};
+        av_asmop in[2] = {{AV_S("0"), I32(fs[k].leaf)}, {AV_S("2"), I32(0)}};
+        av_inlineasm(F, AV_S("cpuid"), 4, out, 2, in, AV_S(""));
+        return av_and(F, av_ushr(F, r[fs[k].reg], I32(fs[k].bit)), I32(1));
+    }
+    if (startswith(name, "__builtin_ia32_") && !win && !a64) {   // vectors are aggregates there
+        av_val r2 = x86builtin(e, name, done);
+        if (*done) return r2;
+    }
     // __builtin_foo: the C library's foo
     if (startswith(name, "__builtin_")) {
         for (int i = 0; libcbuiltins[i]; i++) {
@@ -2969,7 +3793,7 @@ static av_val rval(cp_node *e)
             discard(e->a);
             return I32(0);
         }
-        if (isrec(t) && !isboxed(t)) return rval(e->a);
+        if (isrec(t) && !isboxed(t) && !(isvec(t) && e->a->ty && !isrec(e->a->ty))) return rval(e->a);
         return cvt(rval(e->a), e->a->ty, t, e);
     }
     case CP_E_COMPOUND: {
@@ -3988,7 +4812,7 @@ static void asmstmt(cp_node *s)
             plus |= c.data[k] == '+';
         }
         int alsoreg = 0;
-        for (ptrdiff_t k = 0; k < c.len; k++) alsoreg |= strchr("rqgabcdSDRQx", c.data[k]) != 0;
+        for (ptrdiff_t k = 0; k < c.len; k++) alsoreg |= strchr("rqgabcdSDRQxvYtuf", c.data[k]) != 0;
         if (alsoreg) mem = 0;   // "rm", "g": use a register
         aops[i].constraint = (av_str){c.data, c.len};
         tmpv[i] = AV_NONE;
@@ -3999,7 +4823,13 @@ static void asmstmt(cp_node *s)
         if (i < nout) {
             outlv[i] = lval(o->a);
             av_type t = sty(o->a->ty, o);
-            if (aflt(t)) { error(s, "asm: floating point operands are not supported"); return; }
+            if (isvec(o->a->ty)) {   // a vector (by address): through a variable of its type
+                t = regvec(o->a->ty) ? rect(o->a->ty, o) : AV_I64;
+                tmpv[i] = av_var(F, t);
+                if (plus) av_set(F, tmpv[i], av_load(F, t, outlv[i].p));
+                aops[i].val = tmpv[i];
+                continue;
+            }
             if (outlv[i].k == LV_VAR && !isbool(o->a->ty)) {
                 aops[i].val = outlv[i].p;
             } else {
@@ -4010,10 +4840,10 @@ static void asmstmt(cp_node *s)
             }
         } else {
             if (o->a->isconst == 1) aops[i].val = av_int(F, vty(o->a->ty, o), o->a->cval);
-            else {
-                av_val v = rval(o->a);
-                if (aflt(av_typeof(F, v))) { error(s, "asm: floating point operands are not supported"); return; }
-                aops[i].val = v;
+            else if (isvec(o->a->ty)) {   // its value, from its address
+                aops[i].val = av_load(F, regvec(o->a->ty) ? rect(o->a->ty, o) : AV_I64, rval(o->a));
+            } else {
+                aops[i].val = rval(o->a);
             }
         }
     }
@@ -4035,7 +4865,8 @@ static void asmstmt(cp_node *s)
                      (av_str){clob, (ptrdiff_t)cn});
     }
     for (int i = 0; i < nout; i++) {
-        if (tmpv[i].id) lvstore(outlv[i], cvt(tmpv[i], ops[i]->a->ty, ops[i]->a->ty, s), s);
+        if (tmpv[i].id && isvec(ops[i]->a->ty)) av_store(F, outlv[i].p, tmpv[i]);
+        else if (tmpv[i].id) lvstore(outlv[i], cvt(tmpv[i], ops[i]->a->ty, ops[i]->a->ty, s), s);
     }
 }
 
@@ -4479,11 +5310,13 @@ static int32_t hasbuiltin(void *ctx, cp_str n, int32_t guess)
         "memcpy", "memmove", "memset", "mul_overflow", "mul_overflow_p", "nan", "nanf", "nanl",
         "object_size", "offsetof", "prefetch", "return_address", "setjmp", "shuffle", "signbit",
         "signbitf", "signbitl", "speculation_safe_value", "sub_overflow", "sub_overflow_p", "trap",
-        "types_compatible_p", "unreachable", "va_arg", "va_copy", "va_end", "va_start", 0,
+        "types_compatible_p", "unreachable", "va_arg", "va_copy", "va_end", "va_start", "shufflevector", 0,
     };
     if (startswith(n, "__atomic_") || startswith(n, "__sync_") || startswith(n, "__c11_atomic_")) return guess;
+    if (startswith(n, "__builtin_ia32_")) return !a64 && !win && x86known((cp_str){n.data + 15, n.len - 15});
     if (!startswith(n, "__builtin_") || n.len == 10) return 0;
     cp_str b = {n.data + 10, n.len - 10};
+    if (cp_equals(b, cp_cstr("cpu_init")) || cp_equals(b, cp_cstr("cpu_supports"))) return !a64;   // cpuid
     if (a64 && (cp_equals(b, cp_cstr("setjmp")) || cp_equals(b, cp_cstr("longjmp")))) return 0;   // x86-64 asm
     for (int i = 0; yes[i]; i++) if (cp_equals(b, cp_cstr((char *)yes[i]))) return 1;
     for (int i = 0; libcbuiltins[i]; i++) if (cp_equals(b, cp_cstr((char *)libcbuiltins[i]))) return 1;
@@ -5305,8 +6138,27 @@ static int32_t needwalk(void *ctx, cp_node *n, cp_node *parent)
 // sizeof, which is never compiled: configure tests rely on the error
 // C99 6.7.4p7: an inline definition only (no external one) when every
 // file-scope declaration says inline and none extern
+// an attribute anywhere in a declarator (after a return type's *, say)
+static int treeattr(cp_node *n, char const *name, int depth)
+{
+    if (!n || depth > 8) return 0;
+    if (cp_findattr(U, n->attrs, name)) return 1;
+    for (cp_type *t = n->type; t; t = t->base) if (cp_findattr(U, t->attrs, name)) return 1;
+    for (cp_type *t = n->ty; t; t = t->base) if (cp_findattr(U, t->attrs, name)) return 1;
+    cp_node *k[4] = {n->a, n->b, n->c, n->d};
+    for (int i = 0; i < 4; i++) if (treeattr(k[i], name, depth + 1)) return 1;
+    for (cp_node *x = n->list; x; x = x->next) if (treeattr(x, name, depth + 1)) return 1;
+    return 0;
+}
+
 static int inlineonly(cp_sym *s)
 {
+    for (cp_symref *r = s->decls; r; r = r->next) {   // GNU's extern inline (gcc's intrinsics): inline only
+        cp_node *d = r->node ? cp_ancestor(r->node, CP_D_FUNC) : 0;
+        if (d && d->list && (symattr(s, "gnu_inline") || treeattr(d->list, "gnu_inline", 0))) {
+            return (d->flags & CP_SC_INLINE) && (d->flags & CP_SC_EXTERN);
+        }
+    }
     for (cp_symref *r = s->decls; r; r = r->next) {   // its declarations only
         cp_node *d = r->node ? cp_ancestor(r->node, CP_D_DECL) : 0;
         if (!d && r->node) d = cp_ancestor(r->node, CP_D_FUNC);
@@ -5743,20 +6595,24 @@ int main(int argc, char **argv)
         } else if (!strncmp(a, "-O", 2)) {
             optlevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : 2;
         } else if (!strncmp(a, "-march=", 7) || !strncmp(a, "-m", 2)) {
-            // CPU features (code generation only: no __AVX2__ and the like,
-            // which would select intrinsics avcc does not compile)
+            // CPU features: for code generation, and the predefined macros
+            // (__AVX2__ and the like, from cc as cparse asks it)
+            push(&ppargs, a);
+            enum { SSE41 = AV_SSE3|AV_SSSE3|AV_SSE41, V2 = AV_POPCNT|SSE41|AV_SSE42,
+                   V3 = V2|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA };
             static struct { char const *name; int set; } const fl[] = {
                 {"-march=native", -1},
-                {"-march=x86-64-v2", AV_POPCNT|AV_SSE41},
-                {"-march=x86-64-v3", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
-                {"-march=x86-64-v4", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
-                {"-march=haswell", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
-                {"-march=skylake", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
-                {"-march=znver2", AV_POPCNT|AV_SSE41|AV_LZCNT|AV_BMI2|AV_AVX|AV_AVX2|AV_FMA},
+                {"-march=x86-64-v2", V2},
+                {"-march=x86-64-v3", V3},
+                {"-march=x86-64-v4", V3},
+                {"-march=haswell", V3},
+                {"-march=skylake", V3},
+                {"-march=znver2", V3},
                 {"-march=x86-64", 0},
-                {"-mpopcnt", AV_POPCNT}, {"-msse4.1", AV_SSE41}, {"-msse4.2", AV_SSE41|AV_POPCNT},
-                {"-mlzcnt", AV_LZCNT}, {"-mbmi", AV_LZCNT}, {"-mbmi2", AV_BMI2}, {"-mavx", AV_AVX|AV_SSE41},
-                {"-mavx2", AV_AVX|AV_AVX2|AV_SSE41}, {"-mfma", AV_FMA|AV_AVX|AV_SSE41},
+                {"-mpopcnt", AV_POPCNT}, {"-msse3", AV_SSE3}, {"-mssse3", AV_SSE3|AV_SSSE3},
+                {"-msse4.1", SSE41}, {"-msse4.2", SSE41|AV_SSE42|AV_POPCNT}, {"-msse4", SSE41|AV_SSE42|AV_POPCNT},
+                {"-mlzcnt", AV_LZCNT}, {"-mbmi", AV_LZCNT}, {"-mbmi2", AV_BMI2}, {"-mavx", AV_AVX|V2},
+                {"-mavx2", AV_AVX|AV_AVX2|V2}, {"-mfma", AV_FMA|AV_AVX|V2},
             };
             for (int k = 0; k < (int)(sizeof fl / sizeof fl[0]); k++) {
                 if (strcmp(a, fl[k].name)) continue;
@@ -5801,8 +6657,8 @@ int main(int argc, char **argv)
     av_module *last = 0;
     // the host configuration (asks cc for its macros) once for all files
     cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
-    // no SSE or MMX macros: projects take their portable paths rather
-    // than x86 intrinsics (avcc does not implement __builtin_ia32_*)
+    // no MMX macros (the __m64 builtins are not compiled); for Windows no
+    // SSE ones either (vectors are aggregates there: no intrinsics)
     if (win) {
         // mingw-w64's predefined macros and headers, from its gcc (or
         // AVCC_WINCC); LLP64 types
@@ -5819,8 +6675,6 @@ int main(int argc, char **argv)
         }
     } else if (!a64) {
         push(&ppargs, "-mno-mmx");
-        push(&ppargs, "-mno-sse");
-        push(&ppargs, "-mno-sse2");
     } else {
         // AArch64's predefined macros and headers: from clang for that
         // target (AVCC_A64CC: another compiler that reports them)

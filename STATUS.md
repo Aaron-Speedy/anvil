@@ -93,6 +93,15 @@ Installed builds:
   intrinsics anyway (stb_image on x86-64 and AArch64 always does) gets
   one error that names the way out (STBI_NO_SIMD), not one per intrinsic.
   Intrinsics proper are the unmerged gaps-simd branch's work.
+- 1.0 work: merged gaps-corpus (corpus fixes incl. the Redis -O2
+  scalar-replacement miscompile 10e62ed; cparse avcc-fixes merged into
+  cparse main 4cef205) and gaps-simd (vectors, SSE/AVX intrinsics: avcc
+  advertises __SSE2__ on x86-64 Linux again, stb_image's SSE2 path
+  compiles; Windows and AArch64 still none). The merge found a race:
+  threaded code generation (0b6add4) wrote vector constants into a
+  shared .rodata copy, unaligned and partly lost (lang/vector.c crashed).
+  Each worker now keeps its constants and av_cgall_ moves them in
+  function order: output byte-identical to one thread again.
 - cparse warnings that avcc makes fatal (member access on an incomplete
   type, unknown type name, ...) print as error:, not warning:.
 - Known interop caveat (unchanged): avcc compiles with -mno-sse, so

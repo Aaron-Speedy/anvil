@@ -7,7 +7,7 @@
 # - a file-scope asm that does not assemble fails the compile: exit
 #   status 1 and no object
 # - -g on a self-referential record through a typedef'd pointer
-# - no SIMD predefined; SIMD intrinsics are one clear error
+# - SIMD: SSE2 on x86-64 Linux; elsewhere none advertised, one clear error
 # - an error is labelled error: (promoted cparse warnings too)
 # - __has_builtin is true for every builtin avcc's builtin() tests for
 AVCC=$(realpath "$1")
@@ -87,15 +87,19 @@ done
 printf 'typedef struct N *P;\nstruct N { P next; };\nint f(P n) { return n->next != 0; }\n' > rec.c
 $AVCC -g -c -o x.o rec.c > err 2>&1 && pass=$((pass+1)) || { bad "-g rec.c:"; head -3 err; }
 
-# no SIMD advertised (avcc has no intrinsics): no __SSE__/__SSE2__/__MMX__
-# or __ARM_NEON, __has_builtin 0 for them; using one is a single clear error
-printf '#if defined(__SSE__) || defined(__SSE2__) || defined(__MMX__) || defined(__ARM_NEON) || __has_builtin(__builtin_ia32_emms)\n#error SIMD advertised\n#endif\n' > simd.c
-for t in "" "-target aarch64-linux-gnu" "-target x86_64-windows-gnu"; do
-    $AVCC $t -E -o /dev/null simd.c > err 2>&1 && pass=$((pass+1)) || bad "SIMD predefined ($t)"
+# SIMD: x86-64 Linux has SSE/SSE2 intrinsics (no MMX: __m64 is not
+# compiled); Windows and AArch64 have none and advertise none, and using
+# them is a single clear error there
+printf '#if defined(__SSE__) || defined(__SSE2__) || defined(__MMX__) || defined(__ARM_NEON) || __has_builtin(__builtin_ia32_packssdw128)\n#error SIMD advertised\n#endif\n' > nosimd.c
+printf '#if !defined(__SSE2__) || defined(__MMX__) || !__has_builtin(__builtin_ia32_packssdw128) || __has_builtin(__builtin_ia32_emms)\n#error SSE2 not advertised, or MMX advertised\n#endif\n' > hostsimd.c
+$AVCC -E -o /dev/null hostsimd.c > err 2>&1 && pass=$((pass+1)) || bad "x86-64 SIMD predefines"
+for t in "-target aarch64-linux-gnu" "-target x86_64-windows-gnu"; do
+    $AVCC $t -E -o /dev/null nosimd.c > err 2>&1 && pass=$((pass+1)) || bad "SIMD predefined ($t)"
 done
-printf '#include <emmintrin.h>\nint f(int *p) { __m128i v = _mm_loadu_si128((void *)p); v = _mm_add_epi32(v, v); return _mm_cvtsi128_si32(_mm_packs_epi32(v, v)); }\n' > sse.c
-if $AVCC -c -o x.o sse.c > err 2>&1; then bad "SSE intrinsics compiled"
-else [ "$(grep -c 'error:' err)" = 1 ] && grep -q 'SIMD intrinsics are not supported' err && pass=$((pass+1)) || { bad "SSE intrinsics:"; head -3 err; }; fi
+printf '#include <stdio.h>\n#include <emmintrin.h>\nint f(int *p) { __m128i v = _mm_loadu_si128((void *)p); v = _mm_add_epi32(v, v); return _mm_cvtsi128_si32(_mm_packs_epi32(v, v)); }\nint main(void) { int a[4] = {7, 2, 3, 4}; printf("%%d\\n", f(a)); return 0; }\n' > sse.c
+rm -f x; $AVCC -O2 -o x sse.c > err 2>&1 && [ "$(./x)" = 262158 ] && pass=$((pass+1)) || { bad "SSE2 intrinsics:"; head -3 err; }
+if $AVCC -target x86_64-windows-gnu -c -o x.o sse.c > err 2>&1; then bad "SSE intrinsics compiled for Windows"
+else [ "$(grep -c 'error:' err)" = 1 ] && grep -q 'SIMD intrinsics are not supported' err && pass=$((pass+1)) || { bad "Windows SSE intrinsics:"; head -3 err; }; fi
 
 # every builtin avcc tests for by name, __has_builtin has
 sed -n '/^static av_val builtin(cp_node \*e, int \*done)$/,/^}/p' $SRC/cc/avcc.c |

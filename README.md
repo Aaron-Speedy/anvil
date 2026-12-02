@@ -67,14 +67,21 @@ I/O, and the JIT (mmap, dlsym).
 - Types i8 to i64, i128, f32, f64, the x87 80-bit float (C's long
   double), pointers, vectors, complex numbers, and structs, unions and
   arrays with C layout, passed and returned by value as C does.
+- Vectors of 16 and 32 bytes as values in xmm and ymm registers: the
+  arithmetic, logic, shifts, comparisons (giving masks), min and max,
+  float operations and conversions lane by lane, splats, lanes, constant
+  shuffles and selects; SSE2 code, VEX with AVX, AVX2 and FMA where the
+  module asks for them (`av_cpu`), what the CPU lacks done a lane at a
+  time; and single SSE and AVX instructions by name (`av_x86`).
 - Calls of every shape: direct, indirect, variadic both ways, many
   arguments, mixed integer and float aggregates, a static chain for
   nested functions.
 - Globals, constants, strings, thread-locals, named sections, aliases,
   weak symbols, constructors and destructors, and data that points at
   other symbols.
-- Inline assembly with GCC-style constraints (its own AT&T assembler for
-  the common instructions), asm goto, and real atomics.
+- Inline assembly with GCC-style constraints, integer, SSE, AVX and x87
+  register operands included (its own AT&T assembler for the common
+  instructions), asm goto, and real atomics.
 - Bit counts (`av_ctz`, `av_clz`, `av_popcount`) and byte swaps
   (`av_bswap`) as instructions; `av_undef` marks a variable dead where a
   C local's declaration is reached again, so loops do not carry it.
@@ -225,7 +232,8 @@ It builds real projects and runs their own tests (see `cc/CORPUS.md`:
 SQLite, Lua, QuickJS, zstd, zlib, Wren, LMDB, chibicc and more), runs the
 c-testsuite and tcc's tests, and agrees with gcc on csmith programs. GNU C
 is covered broadly: nested functions with trampolines, `__int128`,
-`_Complex`, vectors, inline assembly and asm goto, attributes
+`_Complex`, vectors and gcc's x86 intrinsics (`<immintrin.h>`, SSE to
+AVX2 and FMA), inline assembly and asm goto, attributes
 (constructor, section, alias, weak, cleanup and others), C23 including
 `_BitInt` of any width, Clang blocks, and the MSVC extensions that make
 sense on Linux. `cc/CORPUS.md` has the coverage table.
@@ -266,16 +274,17 @@ kernel32, winpthreads, libgcc, and `-l` ones); `-shared` makes a DLL:
   `__imp_` pointers (no auto-import), destructors run when main returns
   (not from `exit`), a console subsystem, and the module's own exports
   only in DLLs. avcc cannot run assembly files for Windows.
-- No AVX code generation, so x86 SIMD intrinsics (`__builtin_ia32_*`)
-  are not compiled; GNU vector code is, lane by lane.
+- No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
+  (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
+  AArch64 and Windows vectors stay aggregates (GNU vector code lane by
+  lane, no x86 intrinsics or `av_x86`).
 - The JIT does not take IFUNCs or general dynamic thread-locals from gcc
   objects, and code that reaches shared library data without the GOT
   (gcc's default objects) only if the data is within 2 GB of the JIT's
   memory; `-fPIC` objects always load.
-- Inline assembly takes integer and memory operands, not x87 or SSE
-  register operands. avcc compiles MSVC `__asm` blocks in Intel syntax
-  for anvil's assembler (registers, `[base+index*scale+disp]`, integer
-  and pointer variables, labels), not MASM's directives.
+- avcc compiles MSVC `__asm` blocks in Intel syntax for anvil's
+  assembler (registers, `[base+index*scale+disp]`, integer and pointer
+  variables, labels), not MASM's directives.
 - In optimized code, variables of inlined functions have no debug
   locations (there are no inlined-subroutine entries).
 - A listing assembles back to the same object up to what `as` does by

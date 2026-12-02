@@ -14,9 +14,7 @@ __atomic_load_n 1
 __sync_fetch_and_add 1
 __builtin_mul_overflow 1
 __builtin_ia32_pause 1
-__builtin_ia32_crc32si 0
 __builtin_stack_save 0
-__builtin_shufflevector 0
 __builtin_classify_type 0
 __builtin_sadd_overflow 0
 __builtin_apply 0

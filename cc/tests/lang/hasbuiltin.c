@@ -80,20 +80,10 @@ int main(void)
 #else
     puts("__builtin_ia32_pause 0");
 #endif
-#if __has_builtin(__builtin_ia32_crc32si)
-    puts("__builtin_ia32_crc32si 1");
-#else
-    puts("__builtin_ia32_crc32si 0");
-#endif
 #if __has_builtin(__builtin_stack_save)
     puts("__builtin_stack_save 1");
 #else
     puts("__builtin_stack_save 0");
-#endif
-#if __has_builtin(__builtin_shufflevector)
-    puts("__builtin_shufflevector 1");
-#else
-    puts("__builtin_shufflevector 0");
 #endif
 #if __has_builtin(__builtin_classify_type)
     puts("__builtin_classify_type 1");

@@ -433,6 +433,456 @@ static void floatops(void)
     }
 }
 
+// Vectors: every operation on every vector type, compared lane by lane
+// with C, at each optimization level and for several CPUs (operations
+// the CPU lacks are taken apart lane by lane: the same answers).
+enum { VNOPS = 37 };
+static av_type const vlt[8] = {AV_I8, AV_U8, AV_I16, AV_U16, AV_I32, AV_I64, AV_F32, AV_F64};
+static int const vls[8] = {1, 1, 2, 2, 4, 8, 4, 8};
+
+static long long vgeti(int e, unsigned char const *p, int i)   // lane i, extended by its type
+{
+    switch (e) {
+    case 0: return (signed char)p[i];
+    case 1: return p[i];
+    case 2: { short v; memcpy(&v, p + 2*i, 2); return v; }
+    case 3: { unsigned short v; memcpy(&v, p + 2*i, 2); return v; }
+    case 4: { int v; memcpy(&v, p + 4*i, 4); return v; }
+    default: { long long v; memcpy(&v, p + 8*i, 8); return v; }
+    }
+}
+
+static double vgetf(int e, unsigned char const *p, int i)
+{
+    if (e == 6) { float v; memcpy(&v, p + 4*i, 4); return v; }
+    double v;
+    memcpy(&v, p + 8*i, 8);
+    return v;
+}
+
+static void vseti(int e, unsigned char *p, int i, long long v) { memcpy(p + vls[e]*i, &v, (size_t)vls[e]); }
+
+static void vsetf(int e, unsigned char *p, int i, double v)
+{
+    if (e == 6) { float x = (float)v; memcpy(p + 4*i, &x, 4); }
+    else memcpy(p + 8*i, &v, 8);
+}
+
+static unsigned long long vmaskw(int e) { return vls[e] == 8 ? ~0ull : (1ull << 8*vls[e]) - 1; }
+static long long vwrap(int e, unsigned long long v)   // to lane e's range
+{
+    unsigned char b[8];
+    memcpy(b, &v, 8);
+    return vgeti(e, b, 0);
+}
+
+// operation op on lane values: integers (i) or floats (d); 0 if not defined there
+static int vref(int op, int e, long long x, long long y, double fx, double fy, double fz, long long *ri, double *rf)
+{
+    int flt = e >= 6, bits = 8*vls[e];
+    unsigned long long ux = (unsigned long long)x & vmaskw(e), uy = (unsigned long long)y & vmaskw(e);
+    if (flt) {
+        switch (op) {
+        case 0: *rf = fx + fy; break; case 1: *rf = fx - fy; break; case 2: *rf = fx * fy; break;
+        case 3: *rf = fx / fy; break;
+        case 13: *rf = -fx; break;
+        case 15: *rf = fmin(fx, fy); break; case 16: *rf = fmax(fx, fy); break;
+        case 19: *rf = sqrt(fx); break; case 20: *rf = fabs(fx); break; case 21: *rf = floor(fx); break;
+        case 22: *rf = ceil(fx); break; case 23: *rf = trunc(fx); break; case 24: *rf = round(fx); break;
+        case 25: *rf = rint(fx); break; case 26: *rf = e == 6 ? fmaf((float)fx, (float)fy, (float)fz) : fma(fx, fy, fz); break;
+        default: return 0;
+        }
+        if (e == 6 && op < 19) *rf = (float)*rf;
+        if (e == 6 && op >= 19 && op <= 25) {
+            float f = (float)fx;
+            *rf = op == 19 ? sqrtf(f) : op == 20 ? fabsf(f) : op == 21 ? floorf(f) : op == 22 ? ceilf(f)
+                : op == 23 ? truncf(f) : op == 24 ? roundf(f) : rintf(f);
+        }
+        return 1;
+    }
+    int uns = e == 1 || e == 3;
+    unsigned long long r;
+    switch (op) {
+    case 0: r = ux + uy; break;
+    case 1: r = ux - uy; break;
+    case 2: r = ux * uy; break;
+    case 3: r = uns ? ux / uy : (unsigned long long)(x / y); break;
+    case 4: r = ux / uy; break;
+    case 5: r = uns ? ux % uy : (unsigned long long)(x % y); break;
+    case 6: r = ux % uy; break;
+    case 7: r = ux & uy; break; case 8: r = ux | uy; break; case 9: r = ux ^ uy; break;
+    case 10: r = uy >= (unsigned)bits ? 0 : ux << uy; break;
+    case 11: r = uns ? (uy >= (unsigned)bits ? 0 : ux >> uy) : (unsigned long long)(x >> (uy >= (unsigned)bits ? bits - 1 : (int)uy)); break;
+    case 12: r = uy >= (unsigned)bits ? 0 : ux >> uy; break;
+    case 13: r = 0 - ux; break;
+    case 14: r = ~ux; break;
+    case 15: r = (uns ? ux < uy : x < y) ? ux : uy; break;
+    case 16: r = (uns ? ux > uy : x > y) ? ux : uy; break;
+    case 17: r = ux < uy ? ux : uy; break;
+    case 18: r = ux > uy ? ux : uy; break;
+    default: return 0;
+    }
+    *ri = vwrap(e, r);
+    return 1;
+}
+
+static int vcmpref(int op, int e, long long x, long long y, double fx, double fy)
+{
+    if (e >= 6) {
+        switch (op) {
+        case AV_EQ: return fx == fy; case AV_NE: return fx != fy; case AV_LT: return fx < fy;
+        case AV_LE: return fx <= fy; case AV_GT: return fx > fy; case AV_GE: return fx >= fy;
+        case AV_ORD: return fx == fx && fy == fy; default: return fx != fx || fy != fy;
+        }
+    }
+    unsigned long long ux = (unsigned long long)x & vmaskw(e), uy = (unsigned long long)y & vmaskw(e);
+    if (e == 1 || e == 3) { x = (long long)ux; y = (long long)uy; }
+    switch (op) {
+    case AV_EQ: return x == y; case AV_NE: return x != y; case AV_LT: return x < y; case AV_LE: return x <= y;
+    case AV_GT: return x > y; case AV_GE: return x >= y; case AV_ULT: return ux < uy; case AV_ULE: return ux <= uy;
+    case AV_UGT: return ux > uy; default: return ux >= uy;
+    }
+}
+
+static av_val vapply(av_fn *f, int op, av_val x, av_val y, av_val z)
+{
+    static av_val (*const bin[13])(av_fn *, av_val, av_val) = {
+        av_add, av_sub, av_mul, av_div, av_udiv, av_rem, av_urem, av_and, av_or, av_xor, av_shl, av_shr, av_ushr,
+    };
+    static av_val (*const un[7])(av_fn *, av_val) = {av_sqrt, av_fabs, av_floor, av_ceil, av_trunc, av_round, av_rint};
+    if (op < 13) return bin[op](f, x, y);
+    if (op == 13) return av_neg(f, x);
+    if (op == 14) return av_not(f, x);
+    if (op <= 18) return (op == 15 ? av_min : op == 16 ? av_max : op == 17 ? av_umin : av_umax)(f, x, y);
+    if (op <= 25) return un[op - 19](f, x);
+    return av_fma(f, x, y, z);
+}
+
+static int vdefined(int op, int e)
+{
+    if (e >= 6) return op <= 3 || op == 13 || op == 15 || op == 16 || op >= 19;
+    return op <= 18;
+}
+
+static void vectors(void)
+{
+    int cpus[4] = {0, AV_SSE3 | AV_SSSE3 | AV_SSE41 | AV_SSE42, AV_AVX | AV_SSE41, av_hostcpu()};
+    unsigned char in[4][32];   // operands
+    static double const fs[] = {0.0, -0.0, 1.5, -2.5, 2.5, 0.49999999999999994, 1e10, -7.25, 3.0, -3.0, 100.75, 0.1};
+    for (int cpu = 0; cpu < 4; cpu++) {
+        for (int level = 0; level < 3; level += 1 + (cpu & 1)) {
+            av_arena a = av_newarena(1 << 20);
+            av_module *m = av_new(&a);
+            av_cpu(m, cpus[cpu]);
+            char name[48];
+            for (int e = 0; e < 8; e++) {
+                for (int w = 16; w <= 32; w += 16) {
+                    av_type t = av_vector(m, vlt[e], w / vls[e]);
+                    for (int op = 0; op < VNOPS; op++) {
+                        if (op < 27 && !vdefined(op, e)) continue;
+                        if ((op == 28 || op == 29 || op == 36) && e >= 6) continue;   // a scalar shift count
+                        snprintf(name, sizeof name, "v%d_%d_%d", e, w, op);
+                        av_fn *f = av_func(m, (av_str){name, (ptrdiff_t)strlen(name)}, AV_VOID);
+                        av_val p = av_param(f, AV_PTR), r = av_param(f, AV_PTR), k = av_param(f, AV_I32);
+                        av_val x = av_load(f, t, p), y = av_load(f, t, av_add(f, p, av_int(f, AV_I64, 32)));
+                        av_val z = av_load(f, t, av_add(f, p, av_int(f, AV_I64, 64)));
+                        av_val v;
+                        if (op < 27) v = vapply(f, op, x, y, z);
+                        else if (op == 27) v = av_eq(f, x, y);
+                        else if (op == 28) v = av_shl(f, x, k);
+                        else if (op == 29) v = av_shr(f, x, k);
+                        else if (op == 30) v = av_splat(f, t, av_lane(f, x, 1));
+                        else if (op == 31) v = av_setlane(f, x, w / vls[e] - 1, av_lane(f, y, 0));
+                        else if (op == 32) {   // a shuffle of two, picked by k's low bits
+                            int32_t ix[32];
+                            int n = w / vls[e];
+                            for (int i = 0; i < n; i++) ix[i] = (i * 7 + 3) % (2*n);
+                            ix[1] = -1;
+                            v = av_shuffle(f, x, y, n, ix);
+                        } else if (op == 33) {
+                            int32_t ix[32];
+                            int n = w / vls[e];
+                            for (int i = 0; i < n; i++) ix[i] = n - 1 - i;
+                            v = av_shuffle(f, x, AV_NONE, n, ix);
+                        } else if (op == 34) v = av_select(f, av_lt(f, x, y), x, y);
+                        else if (op == 35) v = av_bitcast(f, av_vector(m, AV_I8, w), x);
+                        else v = av_ushr(f, x, k);
+                        av_store(f, r, v);
+                        av_ret(f, AV_NONE);
+                    }
+                    // compares, each op
+                    for (int c = 0; c < 12; c++) {
+                        if (e >= 6 ? c >= AV_ULT && c <= AV_UGE : c >= AV_ORD) continue;
+                        snprintf(name, sizeof name, "c%d_%d_%d", e, w, c);
+                        av_fn *f = av_func(m, (av_str){name, (ptrdiff_t)strlen(name)}, AV_VOID);
+                        av_val p = av_param(f, AV_PTR), r = av_param(f, AV_PTR);
+                        av_val x = av_load(f, t, p), y = av_load(f, t, av_add(f, p, av_int(f, AV_I64, 32)));
+                        av_store(f, r, av_cmp(f, c, x, y));
+                        av_ret(f, AV_NONE);
+                    }
+                    // conversions to every type with as many lanes
+                    for (int e2 = 0; e2 < 8; e2++) {
+                        int n = w / vls[e], w2 = n * vls[e2];
+                        if (w2 != 16 && w2 != 32) continue;
+                        for (int u = 0; u < 2; u++) {
+                            snprintf(name, sizeof name, "k%d_%d_%d_%d", e, w, e2, u);
+                            av_fn *f = av_func(m, (av_str){name, (ptrdiff_t)strlen(name)}, AV_VOID);
+                            av_val p = av_param(f, AV_PTR), r = av_param(f, AV_PTR);
+                            av_val x = av_load(f, t, p);
+                            av_type t2 = av_vector(m, vlt[e2], n);
+                            av_store(f, r, u ? av_ucast(f, t2, x) : av_cast(f, t2, x));
+                            av_ret(f, AV_NONE);
+                        }
+                    }
+                }
+            }
+            av_jit *j = jit(&a, m, level);
+            if (!j) { fails++; av_freechain(&a); continue; }
+            for (int e = 0; e < 8; e++) {
+                for (int w = 16; w <= 32; w += 16) {
+                    int n = w / vls[e];
+                    for (int trial = 0; trial < 6; trial++) {
+                        // operands: varied bits, small shift counts, floats from the table
+                        for (int q = 0; q < 3; q++) {
+                            for (int i = 0; i < n; i++) {
+                                unsigned long long s = (unsigned long long)(trial * 131 + q * 31 + i * 17 + e) * 0x9e3779b97f4a7c15ull;
+                                s ^= s >> 29;
+                                if (e >= 6) vsetf(e, in[q], i, fs[(s >> 7) % (sizeof fs / sizeof *fs)]);
+                                else if (q == 1 && trial % 3 == 0) vseti(e, in[q], i, (long long)(s % (unsigned)(8*vls[e] + 3)));
+                                else if (trial == 5) vseti(e, in[q], i, (long long)(s & 3) - 1);
+                                else vseti(e, in[q], i, (long long)s);
+                            }
+                        }
+                        unsigned char buf[128], out[32];
+                        memcpy(buf, in[0], 32);
+                        memcpy(buf + 32, in[1], 32);
+                        memcpy(buf + 64, in[2], 32);
+                        int kc = trial * 3 % (8*vls[e] + 2);
+                        for (int op = 0; op < VNOPS; op++) {
+                            if (op < 27 && !vdefined(op, e)) continue;
+                            if ((op == 28 || op == 29 || op == 36) && e >= 6) continue;
+                            if (e < 6 && op >= 3 && op <= 6) {   // divisors: no zero, no overflow
+                                for (int i = 0; i < n; i++) {
+                                    long long d = vgeti(e, in[1], i);
+                                    if (d == 0 || d == -1) vseti(e, buf + 32, i, 3);
+                                }
+                            }
+                            snprintf(name, sizeof name, "v%d_%d_%d", e, w, op);
+                            void (*fn)(void *, void *, int) = (void (*)(void *, void *, int))av_jit_fn(j, (av_str){name, (ptrdiff_t)strlen(name)});
+                            memset(out, 0xcc, 32);
+                            fn(buf, out, kc);
+                            for (int i = 0; i < n; i++) {
+                                long long x = vgeti(e, buf, i), y = vgeti(e, buf + 32, i), ri = 0;
+                                double fx = e >= 6 ? vgetf(e, buf, i) : 0, fy = e >= 6 ? vgetf(e, buf + 32, i) : 0, rf = 0;
+                                double fz = e >= 6 ? vgetf(e, buf + 64, i) : 0;
+                                int isf = e >= 6;
+                                if (op < 27) vref(op, e, x, y, fx, fy, fz, &ri, &rf);
+                                else if (op == 27) { ri = isf ? -(fx == fy) : -(x == y); isf = 0; }
+                                else if (op == 28) vref(10, e, x, kc, 0, 0, 0, &ri, &rf);
+                                else if (op == 29) {
+                                    if (isf) continue;
+                                    vref(11, e, x, kc, 0, 0, 0, &ri, &rf);
+                                } else if (op == 36) {
+                                    if (isf) continue;
+                                    vref(12, e, x, kc, 0, 0, 0, &ri, &rf);
+                                } else if (op == 30) { ri = vgeti(e, buf, 1); rf = isf ? vgetf(e, buf, 1) : 0; }
+                                else if (op == 31) {
+                                    int s = i == n - 1;
+                                    ri = vgeti(e, s ? buf + 32 : buf, s ? 0 : i);
+                                    rf = isf ? vgetf(e, s ? buf + 32 : buf, s ? 0 : i) : 0;
+                                } else if (op == 32 || op == 33) {
+                                    int ix = op == 33 ? n - 1 - i : i == 1 ? -1 : (i * 7 + 3) % (2*n);
+                                    unsigned char const *src = ix >= n ? buf + 32 : buf;
+                                    if (ix < 0) { ri = 0; rf = 0; }
+                                    else { ri = vgeti(e, src, ix % n); rf = isf ? vgetf(e, src, ix % n) : 0; }
+                                } else if (op == 34) {
+                                    int lt = vcmpref(AV_LT, e, x, y, fx, fy);
+                                    ri = lt ? x : y;
+                                    rf = lt ? fx : fy;
+                                } else if (op == 35) {
+                                    ri = x;
+                                    rf = fx;
+                                }
+                                if (op == 27) {   // a mask of integers as wide as the lanes
+                                    long long got = vgeti(vls[e] == 1 ? 0 : vls[e] == 2 ? 2 : vls[e] == 4 ? 4 : 5, out, i);
+                                    CHECK(got == ri, "cpu %d -O%d %s lane %d: %lld, want %lld", cpu, level, name, i, got, ri);
+                                } else if (isf) {
+                                    double got = vgetf(e, out, i);
+                                    CHECK(same(got, rf) || (op == 35 && memcmp(out + i*vls[e], buf + i*vls[e], (size_t)vls[e]) == 0),
+                                          "cpu %d -O%d %s lane %d (%g, %g): %g, want %g", cpu, level, name, i, fx, fy, got, rf);
+                                } else {
+                                    long long got = vgeti(e, out, i);
+                                    CHECK(got == ri, "cpu %d -O%d %s lane %d (%lld, %lld, k %d): %lld, want %lld",
+                                          cpu, level, name, i, x, y, kc, got, ri);
+                                }
+                            }
+                            memcpy(buf + 32, in[1], 32);
+                        }
+                        for (int c = 0; c < 12; c++) {
+                            if (e >= 6 ? c >= AV_ULT && c <= AV_UGE : c >= AV_ORD) continue;
+                            snprintf(name, sizeof name, "c%d_%d_%d", e, w, c);
+                            void (*fn)(void *, void *) = (void (*)(void *, void *))av_jit_fn(j, (av_str){name, (ptrdiff_t)strlen(name)});
+                            fn(buf, out);
+                            int me = vls[e] == 1 ? 0 : vls[e] == 2 ? 2 : vls[e] == 4 ? 4 : 5;
+                            for (int i = 0; i < n; i++) {
+                                long long want = -vcmpref(c, e, vgeti(e, buf, i), vgeti(e, buf + 32, i),
+                                                          e >= 6 ? vgetf(e, buf, i) : 0, e >= 6 ? vgetf(e, buf + 32, i) : 0);
+                                CHECK(vgeti(me, out, i) == want, "cpu %d -O%d %s lane %d", cpu, level, name, i);
+                            }
+                        }
+                        for (int e2 = 0; e2 < 8; e2++) {
+                            int w2 = n * vls[e2];
+                            if (w2 != 16 && w2 != 32) continue;
+                            unsigned char src[32];
+                            memcpy(src, buf, 32);
+                            if (e >= 6) for (int i = 0; i < n; i++) vsetf(e, src, i, fmod(vgetf(e, buf, i), 100.0));
+                            for (int u = 0; u < 2; u++) {
+                                snprintf(name, sizeof name, "k%d_%d_%d_%d", e, w, e2, u);
+                                void (*fn)(void *, void *) = (void (*)(void *, void *))av_jit_fn(j, (av_str){name, (ptrdiff_t)strlen(name)});
+                                fn(src, out);
+                                for (int i = 0; i < n; i++) {
+                                    long long x = e < 6 ? vgeti(e, src, i) : 0;
+                                    double fx = e >= 6 ? vgetf(e, src, i) : 0;
+                                    // ucast: a narrower source is unsigned from 32 bits on (as the scalar casts)
+                                    if (e < 5 && u && (vls[e2] == 8 || e2 >= 6)) x = (unsigned)(int)x;
+                                    if (e2 >= 6) {
+                                        double want = e >= 6 ? fx : u && e == 5 ? (double)(unsigned long long)x : (double)x;
+                                        if (e2 == 6) want = e >= 6 ? (float)fx : u && e == 5 ? (float)(unsigned long long)x : (float)x;
+                                        CHECK(same(vgetf(e2, out, i), want), "cpu %d -O%d %s lane %d: %g, want %g",
+                                              cpu, level, name, i, vgetf(e2, out, i), want);
+                                    } else {
+                                        long long want = vwrap(e2, (unsigned long long)(e >= 6 ? (long long)fx : x));
+                                        CHECK(vgeti(e2, out, i) == want, "cpu %d -O%d %s lane %d: %lld, want %lld",
+                                              cpu, level, name, i, vgeti(e2, out, i), want);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            av_jit_free(j);
+            av_freechain(&a);
+        }
+    }
+}
+
+// Vectors across calls: in registers and on the stack as C passes them,
+// 32-byte ones between anvil functions (ymm with AVX, else memory), many
+// live at once (spilled), and live across calls.
+typedef int v4i_ __attribute__((vector_size(16)));
+typedef float v4f_ __attribute__((vector_size(16)));
+typedef double v2d_ __attribute__((vector_size(16)));
+static void vcalls(void)
+{
+    int cpus[3] = {0, AV_AVX | AV_SSE41, av_hostcpu()};
+    for (int cpu = 0; cpu < 3; cpu++) {
+        for (int level = 0; level < 3; level++) {
+            av_arena a = av_newarena(1 << 18);
+            av_module *m = av_new(&a);
+            av_cpu(m, cpus[cpu]);
+            av_type V4I = av_vector(m, AV_I32, 4), V8I = av_vector(m, AV_I32, 8), V4F = av_vector(m, AV_F32, 4);
+            av_type V2D = av_vector(m, AV_F64, 2);
+            // v4i cabi(v4f a, double d, v2d b, 9 more v4i, int k): C's convention, the last ones on the stack
+            av_fn *f = av_func(m, AV_S("cabi"), V4I);
+            av_val pa = av_param(f, V4F), pd = av_param(f, AV_F64), pb = av_param(f, V2D), more[9];
+            for (int i = 0; i < 9; i++) more[i] = av_param(f, V4I);
+            av_val pk = av_param(f, AV_I32);
+            av_val s = av_cast(f, V4I, pa);
+            s = av_add(f, s, av_splat(f, V4I, av_cast(f, AV_I32, av_add(f, pd, av_lane(f, pb, 1)))));
+            for (int i = 0; i < 9; i++) s = av_add(f, av_mul(f, s, av_splat(f, V4I, av_int(f, AV_I32, 3))), more[i]);
+            av_ret(f, av_add(f, s, av_splat(f, V4I, pk)));
+            // v8i g(v4i a, v8i b, v4i c) = b + (a[0] + c[3])
+            f = av_func(m, AV_S("vg"), V8I);
+            av_val ga = av_param(f, V4I), gb = av_param(f, V8I), gc = av_param(f, V4I);
+            av_ret(f, av_add(f, gb, av_splat(f, V8I, av_add(f, av_lane(f, ga, 0), av_lane(f, gc, 3)))));
+            // void vcall(int *p): 16 vectors live across a call, then all summed
+            f = av_func(m, AV_S("vcall"), AV_VOID);
+            av_val p = av_param(f, AV_PTR), v[16];
+            for (int i = 0; i < 16; i++) v[i] = av_load(f, V4I, av_add(f, p, av_int(f, AV_I64, 16*i)));
+            av_val w = av_load(f, V8I, av_add(f, p, av_int(f, AV_I64, 256)));
+            av_val r = av_call(f, av_sym(f, AV_S("vg")), V8I, AV_ARGS(v[1], w, v[2]));
+            av_val acc = av_var(f, V4I);
+            av_set(f, acc, v[0]);
+            for (int i = 1; i < 16; i++) av_set(f, acc, av_add(f, av_mul(f, acc, av_splat(f, V4I, av_int(f, AV_I32, 5))), v[i]));
+            av_store(f, p, acc);
+            av_store(f, av_add(f, p, av_int(f, AV_I64, 256)), r);
+            av_ret(f, AV_NONE);
+            av_jit *j = jit(&a, m, level);
+            if (!j) { fails++; av_freechain(&a); continue; }
+            v4i_ (*cabi)(v4f_, double, v2d_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, int) =
+                (v4i_ (*)(v4f_, double, v2d_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, v4i_, int))av_jit_fn(j, AV_S("cabi"));
+            v4i_ mv[9];
+            for (int i = 0; i < 9; i++) mv[i] = (v4i_){i, -i, 100 * i, 7};
+            v4f_ af = {1.5f, -2.5f, 3.0f, 40.0f};
+            v4i_ got = cabi(af, 2.0, (v2d_){0.5, 5.0}, mv[0], mv[1], mv[2], mv[3], mv[4], mv[5], mv[6], mv[7], mv[8], 11);
+            v4i_ want = (v4i_){1, -2, 3, 40} + 7;
+            for (int i = 0; i < 9; i++) want = want * 3 + mv[i];
+            want += 11;
+            CHECK(!memcmp(&got, &want, 16), "cpu %d -O%d vector arguments as C passes them", cpu, level);
+            int buf[72], ref[72];
+            for (int i = 0; i < 72; i++) buf[i] = ref[i] = i * 3 - 50;
+            void (*vc)(int *) = (void (*)(int *))av_jit_fn(j, AV_S("vcall"));
+            vc(buf);
+            for (int l = 0; l < 4; l++) {
+                int x = ref[l];
+                for (int i = 1; i < 16; i++) x = x * 5 + ref[4*i + l];
+                CHECK(buf[l] == x, "cpu %d -O%d vectors live across a call: lane %d", cpu, level, l);
+            }
+            for (int l = 0; l < 8; l++) CHECK(buf[64 + l] == ref[64 + l] + ref[4] + ref[11], "cpu %d -O%d 32-byte vector call: lane %d", cpu, level, l);
+            av_jit_free(j);
+            av_freechain(&a);
+        }
+    }
+}
+
+// av_x86: one instruction of each form, with and without AVX
+static void x86ops(void)
+{
+    for (int cpu = 0; cpu < 2; cpu++) {
+        av_arena a = av_newarena(1 << 16);
+        av_module *m = av_new(&a);
+        av_cpu(m, cpu ? av_hostcpu() : 0);
+        av_type V16 = av_vector(m, AV_U8, 16), V4 = av_vector(m, AV_I32, 4);
+        av_fn *f = av_func(m, AV_S("bad"), AV_VOID);   // misuse: errors
+        av_val x = av_load(f, V16, av_param(f, AV_PTR)), y = x;
+        av_x86(f, AV_S("nosuch"), V4, 1, (av_val[]){x}, 0);
+        av_x86(f, AV_S("pshufd"), V4, 2, (av_val[]){x, y}, 0);
+        int ne = 0;
+        for (av_error *er = av_errors(m); er; er = er->next) ne++;
+        CHECK(ne == 2, "av_x86 misuse: %d errors", ne);
+        av_freechain(&a);
+        a = av_newarena(1 << 16);
+        m = av_new(&a);
+        av_cpu(m, cpu ? av_hostcpu() : 0);
+        V16 = av_vector(m, AV_U8, 16), V4 = av_vector(m, AV_I32, 4);
+        f = av_func(m, AV_S("x"), AV_I64);   // x(p): pshufb, pinsrd, pextrd, pmovmskb, ptestz
+        av_val p = av_param(f, AV_PTR);
+        x = av_load(f, V16, p), y = av_load(f, V16, av_add(f, p, av_int(f, AV_I64, 16)));
+        av_val s = av_x86(f, AV_S("pshufb"), V16, 2, (av_val[]){x, y}, 0);
+        av_val ins = av_x86(f, AV_S("pinsrd"), V4, 2, (av_val[]){s, av_int(f, AV_I32, -7)}, 2);
+        av_val e = av_x86(f, AV_S("pextrd"), AV_I32, 1, (av_val[]){ins}, 2);
+        av_val k = av_x86(f, AV_S("pmovmskb"), AV_I32, 1, (av_val[]){s}, 0);
+        av_val z = av_x86(f, AV_S("ptestz"), AV_I32, 2, (av_val[]){x, av_vconst(f, V16, (unsigned char[16]){0})}, 0);
+        av_val r = av_add(f, av_mul(f, av_cast(f, AV_I64, e), av_int(f, AV_I64, 1 << 20)),
+                   av_add(f, av_cast(f, AV_I64, k), av_mul(f, av_cast(f, AV_I64, z), av_int(f, AV_I64, 1 << 17))));
+        av_ret(f, av_add(f, r, av_cast(f, AV_I64, av_lane(f, s, 15))));
+        av_jit *j = jit(&a, m, cpu);
+        if (j) {
+            unsigned char in[32];
+            for (int i = 0; i < 16; i++) { in[i] = (unsigned char)(i * 17 + 1); in[16 + i] = (unsigned char)(i & 1 ? 15 - i : 0x80); }
+            unsigned char sh[16];
+            int mk = 0;
+            for (int i = 0; i < 16; i++) { sh[i] = in[16 + i] & 0x80 ? 0 : in[in[16 + i] & 15]; mk |= (sh[i] >> 7) << i; }
+            long want = -7L * (1 << 20) + mk + (1 << 17) + sh[15];   // ptestz with 0: 1
+            long (*fn)(void *) = (long (*)(void *))av_jit_fn(j, AV_S("x"));
+            CHECK(fn(in) == want, "cpu %d av_x86: %ld, want %ld", cpu, fn(in), want);
+            av_jit_free(j);
+        } else fails++;
+        av_freechain(&a);
+    }
+}
+
 // Mistakes are reported, not crashes.
 static void errors(void)
 {
@@ -451,6 +901,9 @@ int main(void)
     for (int i = 0; i < N; i++) pthread_join(t[i], 0);
     overflow();
     floatops();
+    vectors();
+    vcalls();
+    x86ops();
     errors();
     if (!fails) printf("api ok\n");
     return fails != 0;

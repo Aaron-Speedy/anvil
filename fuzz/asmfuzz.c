@@ -69,8 +69,134 @@ static char const *cc[] = {"o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns"
                            "l", "ge", "le", "g"};
 static char const sfx[] = {0, 'b', 'w', 0, 'l', 0, 0, 0, 'q'};
 
+// The inline assembler's SSE, AVX and x87 instructions: text in, bytes out.
+static av_cg *cg;
+static char const *const s2[] = {   // xmm/m, xmm; VEX: also ymm (ymm: those before "|")
+    "paddb", "paddw", "paddd", "paddq", "psubb", "psubw", "psubd", "psubq", "pand", "pandn", "por",
+    "pxor", "pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpgtb", "pcmpgtw", "pcmpgtd", "pcmpeqq", "pcmpgtq",
+    "pmullw", "pmulld", "pmaxub", "pminub", "pmaxsw", "pminsw", "pminsb", "pminsd", "pminuw", "pminud",
+    "pmaxsb", "pmaxsd", "pmaxuw", "pmaxud", "punpcklbw", "punpcklwd", "punpckldq", "punpcklqdq",
+    "punpckhbw", "punpckhwd", "punpckhdq", "punpckhqdq", "addps", "addpd", "subps", "subpd", "mulps",
+    "mulpd", "divps", "divpd", "andps", "andpd", "andnps", "andnpd", "orps", "orpd", "xorps", "xorpd",
+    "unpcklps", "unpckhps", "unpcklpd", "unpckhpd", "minps", "maxps", "minpd", "maxpd", "packsswb",
+    "packssdw", "packuswb", "packusdw", "pavgb", "pavgw", "pmulhuw", "pmulhw", "pmuludq", "pmuldq",
+    "pmaddwd", "pmaddubsw", "pmulhrsw", "psadbw", "paddsb", "paddsw", "paddusb", "paddusw", "psubsb",
+    "psubsw", "psubusb", "psubusw", "addsubps", "addsubpd", "haddps", "haddpd", "hsubps", "hsubpd",
+    "phaddw", "phaddd", "phaddsw", "phsubw", "phsubd", "phsubsw", "pshufb", "psignb", "psignw", "psignd",
+    "|", "addss", "addsd", "subss", "mulsd", "divss", "minss", "maxsd", "sqrtss", "sqrtsd", "cvtss2sd",
+    "cvtsd2ss", "rcpss", "rsqrtss", "aesenc", "aesenclast", "aesdec", "aesdeclast",
+};
+static char const *const s1[] = {   // one source: xmm/m, xmm; VEX ymm too (before "|")
+    "sqrtps", "sqrtpd", "rcpps", "rsqrtps", "pabsb", "pabsw", "pabsd", "cvtps2dq", "cvtdq2ps",
+    "cvttps2dq", "ptest", "|", "pmovsxbw", "pmovzxwd", "pmovsxdq", "phminposuw", "aesimc", "ucomiss",
+    "comisd", "cvtdq2pd", "cvtps2pd",
+};
+static char const *const si[] = {   // $imm, xmm/m, xmm (VEX: three registers); ymm before "|"
+    "shufps", "shufpd", "palignr", "pblendw", "blendps", "blendpd", "cmpps", "cmppd", "dpps", "mpsadbw",
+    "|", "insertps", "pclmulqdq", "roundss", "roundsd", "cmpss", "dppd",
+};
+static char const *const sh[] = {"psllw", "pslld", "psllq", "psrlw", "psrld", "psrlq", "psraw", "psrad"};
+static char const *const mv[] = {"movdqa", "movdqu", "movaps", "movups", "movapd", "movupd"};
+static char const *const x0[] = {"fsqrt", "fabs", "fchs", "fsin", "fcos", "fptan", "fpatan", "fyl2x",
+    "f2xm1", "fscale", "frndint", "fprem", "fld1", "fldz", "fldpi", "fxam", "ftst", "fninit", "fucompp"};
+static char const *const xm[] = {"flds", "fldl", "fldt", "fstps", "fstpl", "fstpt", "fildl", "fildll",
+    "fistpl", "fistpll", "fisttpll", "fadds", "fmull", "fsubs", "fdivl"};
+
+static int pick(char const *const *l, int n, int ymm)   // an index; ymm: one before "|"
+{
+    int bar = n;
+    for (int i = 0; i < n; i++) if (l[i][0] == '|') bar = i;
+    for (;;) {
+        int i = (int)rnd((unsigned)(ymm ? bar : n));
+        if (l[i][0] != '|') return i;
+    }
+}
+
+static void asmtext(av_asm *a, FILE *o)
+{
+    char m[96], t[256];
+    int x = (int)rnd(16), y = (int)rnd(16), z = (int)rnd(16), vex = (int)rnd(2), ymm = vex && rnd(2);
+    int imm = (int)rnd(256), r = (int)rnd(16);
+    char const *xr = ymm ? "ymm" : "xmm";
+    randmem(m);
+    switch (rnd(9)) {
+    case 0: {
+        int i = pick(s2, (int)(sizeof s2 / sizeof *s2), ymm);
+        if (vex && rnd(2)) sprintf(t, "v%s %s, %%%s%d, %%%s%d", s2[i], m, xr, y, xr, z);
+        else if (vex) sprintf(t, "v%s %%%s%d, %%%s%d, %%%s%d", s2[i], xr, x, xr, y, xr, z);
+        else sprintf(t, "%s %s, %%xmm%d", s2[i], rnd(2) ? m : (sprintf(m, "%%xmm%d", x), m), z);
+    } break;
+    case 1: {
+        int i = pick(s1, (int)(sizeof s1 / sizeof *s1), ymm);
+        if (ymm && !strcmp(s1[i], "ptest")) ymm = 1;
+        sprintf(t, "%s%s %s, %%%s%d", vex ? "v" : "", s1[i], rnd(2) ? m : (sprintf(m, "%%%s%d", xr, x), m), xr, z);
+    } break;
+    case 2: {
+        int i = pick(si, (int)(sizeof si / sizeof *si), ymm);
+        if ((!strcmp(si[i], "cmpps") || !strcmp(si[i], "cmppd") || !strcmp(si[i], "cmpss")) && !vex) imm &= 7;
+        if (!strcmp(si[i], "cmpps") || !strcmp(si[i], "cmppd") || !strcmp(si[i], "cmpss")) imm &= 31;
+        if (!strcmp(si[i], "roundss") || !strcmp(si[i], "roundsd")) imm &= 15;
+        if (vex) sprintf(t, "v%s $%d, %s, %%%s%d, %%%s%d", si[i], imm, rnd(2) ? m : (sprintf(m, "%%%s%d", xr, x), m), xr, y, xr, z);
+        else sprintf(t, "%s $%d, %s, %%xmm%d", si[i], imm, rnd(2) ? m : (sprintf(m, "%%xmm%d", x), m), z);
+    } break;
+    case 3: {
+        int i = (int)rnd(8);
+        if (rnd(2)) {
+            if (vex) sprintf(t, "v%s $%d, %%%s%d, %%%s%d", sh[i], imm, xr, y, xr, z);
+            else sprintf(t, "%s $%d, %%xmm%d", sh[i], imm, z);
+        } else if (vex) sprintf(t, "v%s %%xmm%d, %%%s%d, %%%s%d", sh[i], x, xr, y, xr, z);
+        else sprintf(t, "%s %%xmm%d, %%xmm%d", sh[i], x, z);
+    } break;
+    case 4: {
+        int i = (int)rnd(6);
+        int k = (int)rnd(3);
+        if (k == 0) sprintf(t, "%s%s %s, %%%s%d", vex ? "v" : "", mv[i], m, xr, z);
+        else if (k == 1) sprintf(t, "%s%s %%%s%d, %s", vex ? "v" : "", mv[i], xr, z, m);
+        else sprintf(t, "%s%s %%%s%d, %%%s%d", vex ? "v" : "", mv[i], xr, x, xr, z);
+    } break;
+    case 5: {   // integer registers
+        char const *v = vex ? "v" : "";
+        switch (rnd(9)) {
+        case 7: sprintf(t, "p%s %%%s, %%%s, %%%s", rnd(2) ? "dep" : "ext", r64[x], r64[y], r64[r]); break;
+        case 8: {
+            int k = (int)rnd(4), sz = 1 << k;
+            sprintf(t, "crc32%c %%%s, %%%s", "bwlq"[k], reg(sz, x), sz == 8 ? r64[r] : r32[r]);
+        } break;
+        case 0: sprintf(t, "%spmovmskb %%xmm%d, %%%s", v, x, r32[r]); break;
+        case 1: sprintf(t, "%spextrd $%d, %%xmm%d, %%%s", v, imm & 3, x, r32[r]); break;
+        case 2: sprintf(t, "%spinsrq $%d, %%%s, %%xmm%d%s", v, imm & 1, r64[r], x, vex ? ", %xmm3" : ""); break;
+        case 3: sprintf(t, "%smovd %%%s, %%xmm%d", v, r32[r], x); break;
+        case 4: sprintf(t, "%smovq %%xmm%d, %%%s", v, x, r64[r]); break;
+        case 5: sprintf(t, "%scvtsi2sdq %%%s, %%xmm%d%s", v, r64[r], x, vex ? ", %xmm2" : ""); break;
+        default: sprintf(t, "%scvttss2si %%xmm%d, %%%s", v, x, r64[r]); break;
+        }
+    } break;
+    case 6: sprintf(t, "%s", x0[rnd((unsigned)(sizeof x0 / sizeof *x0))]); break;
+    case 7: sprintf(t, "%s %s", xm[rnd((unsigned)(sizeof xm / sizeof *xm))], m); break;
+    default: {
+        static char const *const r2[] = {"faddp", "fmulp", "fsubp", "fsubrp", "fdivp", "fdivrp"};
+        switch (rnd(4)) {
+        case 0: sprintf(t, "fld %%st(%d)", x & 7); break;
+        case 1: sprintf(t, "fstp %%st(%d)", x & 7); break;
+        case 2: sprintf(t, "fxch %%st(%d)", x & 7); break;
+        default: sprintf(t, "%s %%st, %%st(%d)", r2[rnd(6)], (x & 7) | 1); break;
+        }
+    } break;
+    }
+    if (!av_assemble_(cg, (av_str){t, (ptrdiff_t)strlen(t)}, -1)) {
+        fprintf(stderr, "not assembled: %s\n", t);
+        exit(1);
+    }
+    fprintf(o, "%s\n", t);
+    (void)a;
+}
+
 static void one(av_asm *a, FILE *o)
 {
+    if (cg && rnd(3) == 0) {
+        asmtext(a, o);
+        return;
+    }
     char m[96];
     int sz = 1 << rnd(4);   // 1, 2, 4, 8
     int r = (int)rnd(16), q = (int)rnd(16);
@@ -302,6 +428,11 @@ int main(int argc, char **argv)
     if (setjmp(m->jb)) return 3;
     av_osec sec = {0};
     av_asm a = {m, &sec.b, &sec};
+    av_cg g = {0};
+    g.m = m;
+    g.f = av_func(m, AV_S("f"), AV_VOID);
+    g.a = a;
+    cg = &g;
     FILE *o = fopen(argv[3], "w");
     if (!o) return 1;
     fprintf(o, ".text\n");
