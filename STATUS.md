@@ -7,6 +7,47 @@ and `gaps-corpus` (failing corpus projects), merged into `gaps` when done.
 Tests run through work/gtmp/runall.sh (a snapshot of the tree, so edits
 during a run do not spoil it).
 
+## 1.0 checklist (from Aaron, 2026-12-02: "push towards a 1.0 release;
+## among many things, support WASM")
+
+Library agents' avcc bug reports come first; then this list. Tag v1.0.0
+only when it is complete. No license until Aaron decides (Unlicense like
+the other libraries is the question). The 100x speed push stays
+deferred; no speed regressions (benchmarks recorded below).
+
+Stabilize
+- [ ] WIP 55a830c: deep.sh passed (maint1: 600 prog seeds, 134 csmith)
+      and run.sh passed on it; reword it into one commit per change
+- [ ] merge gaps-corpus (19 commits: scalar-replacement fix 10e62ed and
+      corpus harnesses) after its tests; one clean corpus run, CORPUS.md
+- [ ] merge gaps-simd (11 commits: vectors, SSE/AVX intrinsics) after
+      its tests; then avcc may advertise SSE2 on x86-64 (stb_image)
+- [ ] x86-64 Linux, AArch64 Linux, x86-64 Windows, JIT, ELF/PE linkers,
+      threads: known gaps listed and closed or documented
+WebAssembly (wasm32)
+- [ ] module writer: types, imports, functions, memory, globals, data,
+      exports, custom names; validated (node's WebAssembly.validate)
+- [ ] structured control flow from any CFG (stackifier on the dominator
+      tree, as LLVM/Cranelift do)
+- [ ] linear-memory ABI (C's: wasm32 basic C ABI, shadow stack pointer
+      global, by-value aggregates through memory)
+- [ ] imports/exports in the API; WASI preview 1 entry (_start), avcc
+      -target wasm32-wasi runs programs under node's WASI
+- [ ] setjmp/longjmp through WASM exception handling (node has it)
+- [ ] tests: progen/abigen vs clang --target=wasm32, language tests,
+      corpus programs where feasible; anvil itself built as WASM
+API 1.0
+- [ ] review anvil.h names and consistency; ANVIL_VERSION macros and a
+      compatibility promise
+- [ ] no-libc core: setjmp-free unwinding option (Shokado's approach)
+Docs
+- [ ] reference for every public function and type; README quick start;
+      guide (IR, targets, JIT, linking, threads, hosted layer); CHANGELOG
+Release engineering
+- [ ] one runner over all targets (qemu, wine, node), sanitizers, the
+      AFL++ API fuzzer plus allocation-failure injection; corpus results
+      recorded; clean -Wall -Wextra -pedantic C99
+
 ## Journal
 
 ### 2026-12-02 (maintenance for the library agents)
@@ -15,6 +56,10 @@ avcc is now the fast C compiler of the agents writing Galley, Platen and
 Brayer; their bug reports come here. Installed avcc:
 ~/.local/bin/my_tools/avcc -> build/avcc (replace atomically: build to a
 new file in build/, mv over; the previous one stays as build/avcc.prev).
+
+Installed builds:
+- 2026-12-02: df4430d (avcc 1.1), after run.sh (maint4) and deep.sh
+  (maint1) passed; build/avcc.prev is the Nov 27 opt-push build (1.0).
 
 - File-scope asm: a failure to assemble (a missing .incbin) now fails the
   compile (exit 1, no object); was exit 0 with the object written.
