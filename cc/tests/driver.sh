@@ -6,6 +6,7 @@
 #   (merged with the target's ld -r) and -r
 # - a file-scope asm that does not assemble fails the compile: exit
 #   status 1 and no object
+# - an error is labelled error: (promoted cparse warnings too)
 # - __has_builtin is true for every builtin avcc's builtin() tests for
 AVCC=$(realpath "$1")
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
@@ -69,6 +70,16 @@ if command -v x86_64-w64-mingw32-gcc > /dev/null && command -v wine > /dev/null;
 else
     echo "windows: skipped"
 fi
+
+# diagnostics that fail the compile say error:, never warning: (cparse
+# reports these as warnings; avcc rejects them, as gcc does)
+printf 'struct s;\nstatic int f(struct s *p) { return p->x; }\nstruct s { int x; };\nint main(void) { struct s v = {7}; return f(&v); }\n' > inc.c
+printf 'int main(void) { foo_t x; return 0; }\n' > unk.c
+for f in inc.c unk.c; do
+    if $AVCC -c -o x.o $f > err 2>&1; then bad "$f compiled"
+    elif grep -q 'warning:' err || ! grep -q 'error:' err; then bad "$f: $(head -1 err)"
+    else pass=$((pass+1)); fi
+done
 
 # every builtin avcc tests for by name, __has_builtin has
 sed -n '/^static av_val builtin(cp_node \*e, int \*done)$/,/^}/p' $SRC/cc/avcc.c |

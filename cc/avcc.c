@@ -5735,6 +5735,10 @@ int main(int argc, char **argv)
             if (e->warning && !guess) continue;
             // -E only preprocesses: the text need not parse as C
             if (preprocess && !contains(m, "file not found") && !contains(m, "#error")) continue;
+            if (e->warning) {   // fails the compile: an error, so labelled
+                e->warning = 0;
+                m = cp_errorstr(&CA, e);
+            }
             fprintf(stderr, "%.*s\n", (int)m.len, m.data);
             bad = 1;
         }

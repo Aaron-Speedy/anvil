@@ -38,6 +38,8 @@ new file in build/, mv over; the previous one stays as build/avcc.prev).
 - Inline assembler: jmp/call *%reg were encoded as jmp *0 (wrong code,
   silently); call 1f and lea 1f(%rip) to local labels added.
 - __AVCC__ (1) and __AVCC_MINOR__ (1) predefined; --version says 1.1.
+- cparse warnings that avcc makes fatal (member access on an incomplete
+  type, unknown type name, ...) print as error:, not warning:.
 - Known interop caveat (unchanged): avcc compiles with -mno-sse, so
   headers that pick an alignment from __SSE__ (incbin.h: 16 with SSE, 8
   without) align data less than gcc's units expect. A gcc unit using
