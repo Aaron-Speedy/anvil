@@ -61,6 +61,68 @@ quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 
+### 2026-12-02 (optimizer performance, branch gaps-perf, for Core3)
+
+Core3 (proto/lang/NOTES.md, gaps #1 and #2) compiles straight to anvil
+IR; two optimizer gaps made its struct and overflow-checked code slow.
+
+- Scalar replacement through whole-aggregate copies (e21ebd4). A copy of
+  an aggregate (av_copy and O_COPYMEM, aggregate av_load/av_store, and the
+  copies inlining makes of aggregate arguments and results) to or from a
+  slot whose address does not escape is done a piece at a time before
+  promotion: each field (recursively, arrays by element), padding, unions,
+  long doubles and long arrays in integer chunks no wider than the
+  alignment; at most 16 pieces of a type up to 256 bytes; all loads before
+  the stores. Then the slot has scalar accesses only and becomes SSA
+  values. A group read and written as one float type but for integer
+  constants stored (C's zeroing before initializers) is held as that
+  float type (no bitcasts in loops). Calls not inlined still pass and
+  return aggregates through memory (a parameter slot is not promoted).
+- Overflow checks computed once (15f674a): an add, subtract or multiply
+  of I32/I64 immediately followed by its check on the same operands
+  (av_addo and friends; also an unsigned subtraction and its a < b) emits
+  the operation with flags and the check emits nothing; the branch or
+  setcc after reads those flags. x86-64: add/sub/imul (imul r, r/m, imm
+  for constants; mul for unsigned), AArch64: adds/subs, mul with
+  smulh/umulh compared, smull/umull for 32 bits (the result moved through
+  a w register so its upper half is zero, as known bits assume).
+- Comparison results (3c747a5): !c, c ^ 1, c != 1 and c ? 0 : 1 of a
+  comparison become the opposite comparison (floats: eq/ne, ord/uno
+  only); x & 0, x * 0, x | ~0 fold; commutative operations take their
+  constant second (also after the last copy propagation, in av_ofold_);
+  known bits fold c | k (k covering c's bits) and c > 0, c >= 1 on 0/1
+  values; a branch on a constant made by the last passes becomes a jump.
+  Core3's division check (b == 0) | ((b == -1) & (a == MIN)) with b = 2
+  now disappears (was and $0, or $0, test, jne).
+
+Measured on core-customs (Ryzen 5 5500U, shared, niced; pmu counters),
+base 0752599 against 3c747a5:
+
+| | base | gaps-perf | gcc -O2 |
+|---|---|---|---|
+| k/vec.c -O2 run (Mcyc / Mins) | 463 / 1060 | 60.3 / 180 | 60.2 / 80 |
+| collatz with overflow builtins (Mcyc / Mins) | 1306 / 3649 | 1600 / 3344 | 877 / 1326 |
+
+vec.c (Core3's 17x struct case) is now as fast as gcc -O2 (wall 130 ->
+18 ms; gcc -O2 18 ms, gcc -O0 181 ms). The collatz cycles are layout
+noise: across 8 paddings before main, base 1308-1552 and new 1283-2044
+Mcyc; with the fault paths cold (as Core3 makes them) base 1265-1713 and
+new 1218-1694, medians 1300 and 1265, instructions -8.5%. anvil does not
+align loop heads; that and signed % 2, / 2 code are the rest of the gap.
+
+Corpus run time, avcc -O2, instructions (millions; cycles noisy on the
+shared machine): zlib 3302 -> 3302, lz4 692 -> 681, zstd 982 -> 946,
+bzip2 1603 -> 1602, lua 2580 -> 2565, coremark 8400 -> 8400.
+
+Tests (core-customs): tests/run.sh on e21ebd4 and on 3c747a5: every
+section passes but aarch64, windows and the cross parts of the driver
+tests, which need qemu, mingw and wine (not on that machine); deep check
+on 3c747a5: prog.sh O2 5000+400 and O1 6000+200 0 failed, csmith -O2
+3000+150: 134 passed, 0 failed. AArch64 locally (qemu, niced):
+tests/a64.sh 1 6 passes; overflow, aggregate and comparison test
+programs agree with x86-64 at -O0..2. sqlite3.o -O2 with 8 threads is
+byte-identical to one thread.
+
 ### 2026-12-02 (maintenance for the library agents)
 
 avcc is now the fast C compiler of the agents writing Galley, Platen and
@@ -185,6 +247,12 @@ stays. Now 1.50x known-good in instructions, 1.36x in cycles.
 
 | gaps 0b6add4 (threads, SCCP, recfg, liveness) | | | 8302 |
 | gaps WIP (list liveness, worklist known-bits, memcpy) | 2794 / 2384 | | 6406 / 6292 |
+| gaps 0752599 (core-customs, sqlite 3.49.1, AVCC_THREADS=1) | 2863 / 2361 | | 7328 / 6042 |
+| gaps-perf 3c747a5 (same machine; cycles at lower load) | 2864 / 1613 | | 7364 / 4227 |
+
+gaps-perf: -O2 +0.5% instructions (splitting aggregate copies, more
+promotion); -O0 unchanged. The cycle columns of these two rows are not
+comparable (the machine's load fell between the runs).
 
 The -O2 compile is now below known-good in instructions (6406 vs 6974).
 All -O2 outputs above are byte-identical to the previous build's
