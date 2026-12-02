@@ -827,9 +827,9 @@ static void vcalls(void)
             void (*vc)(int *) = (void (*)(int *))av_jit_fn(j, AV_S("vcall"));
             vc(buf);
             for (int l = 0; l < 4; l++) {
-                int x = ref[l];
-                for (int i = 1; i < 16; i++) x = x * 5 + ref[4*i + l];
-                CHECK(buf[l] == x, "cpu %d -O%d vectors live across a call: lane %d", cpu, level, l);
+                unsigned x = (unsigned)ref[l];   // wraps, as the JIT code does
+                for (int i = 1; i < 16; i++) x = x * 5 + (unsigned)ref[4*i + l];
+                CHECK((unsigned)buf[l] == x, "cpu %d -O%d vectors live across a call: lane %d", cpu, level, l);
             }
             for (int l = 0; l < 8; l++) CHECK(buf[64 + l] == ref[64 + l] + ref[4] + ref[11], "cpu %d -O%d 32-byte vector call: lane %d", cpu, level, l);
             av_jit_free(j);
