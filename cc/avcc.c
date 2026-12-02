@@ -69,6 +69,8 @@ static double now(void)
 static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
 static int a64;         // -target aarch64: AArch64 code, freestanding static links
 static int win;         // -target x86_64-windows-gnu: Windows (mingw-w64's headers and libraries)
+static int wasm;        // -target wasm32-wasi: WebAssembly, WASI (wasi-libc's headers and libraries)
+static char const *wasiroot;   // its sysroot: --sysroot, AVCC_WASI_SYSROOT, /usr/share/wasi-sysroot
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
@@ -261,7 +263,7 @@ static av_type sty(cp_type *t, cp_node *where)
         case CP_BT_INT128: case CP_BT_UINT128: return AV_I128;
         case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
         case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
-        case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return AV_F80;
+        case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return t->size == 8 ? AV_F64 : AV_F80;   // (wasm32: 8)
         case CP_BT_NULLPTR: return AV_PTR;
         }
         break;
@@ -278,7 +280,7 @@ static av_type celem(cp_type *t)
     switch (t->basic) {
     case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
     case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
-    case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return AV_F80;
+    case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return t->size == 8 ? AV_F64 : AV_F80;
     case CP_BT_CHAR: return a64 ? AV_U8 : AV_I8;
     case CP_BT_SCHAR: return AV_I8;
     case CP_BT_UCHAR: case CP_BT_BOOL: return AV_U8;
@@ -888,6 +890,12 @@ static char const *linkname(cp_sym *s)
 {
     char const *n = mapget(&gnames, s);
     if (n) return n;
+    if (wasm && s->kind == CP_SYM_FUNC && !s->depth && s->name.len == 4 && !memcmp(s->name.data, "main", 4)) {
+        // as clang names it: wasi-libc's _start calls __main_void, which
+        // gets the arguments for __main_argc_argv
+        cp_type *ft = ST(s->ty);
+        return ft && ft->kind == CP_T_FUNC && ft->nargs ? "__main_argc_argv" : "__main_void";
+    }
     if (startswith(s->name, "__builtin_")) return xstrdup(s->name.data + 10, (size_t)s->name.len - 10);
     return xstrdup(s->name.data, (size_t)s->name.len);
 }
@@ -1555,7 +1563,7 @@ static av_val vlane(av_val x, cp_type *xt, int i, cp_type *et)
 static int regvec(cp_type *t)
 {
     t = ST(t);
-    if (a64 || win || !isvec(t) || (t->size != 16 && t->size != 32)) return 0;   // AArch64, Windows: aggregates
+    if (a64 || win || wasm || !isvec(t) || (t->size != 16 && t->size != 32)) return 0;   // AArch64, Windows, wasm: aggregates
     cp_type *b = ST(t->base);
     if (isflt(b)) return !iscplx(b) && (b->size == 4 || b->size == 8);
     return isint(b) && !isbool(b) && b->size <= 8;
@@ -1698,9 +1706,11 @@ static av_val binary(cp_node *e)
                     for (int i = 0; i < 5; i++) inv *= 2 - (uint64_t)sz * inv;
                     d = av_mul(F, d, I64((int64_t)inv));
                 }
-                return d;
+            } else {
+                d = av_div(F, d, sizeval(ptarget(a->ty), e));
             }
-            return av_div(F, d, sizeval(ptarget(a->ty), e));
+            av_type pt = sty(e->ty, e);   // ptrdiff_t (32 bits on wasm32)
+            return pt == AV_I64 ? d : av_cast(F, pt, d);
         }
         if (pa) { av_val p = rval(a); return ptradd(p, a->ty, rval(b), b->ty, op == CP_MINUS, e); }
         if (pb) { av_val i = rval(a); return ptradd(rval(b), b->ty, i, a->ty, 0, e); }
@@ -1958,7 +1968,7 @@ static av_val mathbuiltin(cp_node *e, cp_str name, int *done)
     if (!sig) return AV_NONE;
     cp_str n = {name.data + 10, name.len - 10};
     av_type ft = prec == 'f' ? AV_F32 : prec == 'l' ? AV_F80 : AV_F64;
-    #define CODE(ch) ((ch) == 'd' ? ft : (ch) == 'i' ? AV_I32 : (ch) == 'L' ? AV_I64 : AV_PTR)
+    #define CODE(ch) ((ch) == 'd' ? ft : (ch) == 'i' ? AV_I32 : (ch) == 'L' ? (win || wasm ? AV_I32 : AV_I64) : AV_PTR)
     av_val args[3];
     int na = 0;
     cp_node *a = e->list;
@@ -2036,7 +2046,9 @@ static av_val call(cp_node *e)
         args--;
         n++;
     }
-    r = chain.id ? av_callc(F, callee, chain, art, n, args) : av_call(F, callee, art, n, args);
+    if (chain.id) r = av_callc(F, callee, chain, art, n, args);
+    else if (proto && (ft->flags & CP_TF_VARIADIC)) r = av_callv(F, callee, art, ft->nargs + (blk.id != 0), n, args);
+    else r = av_call(F, callee, art, n, args);
     if (cs && coldfn(cs)) av_cold(F);
     free(args);
     if (isrec(rt)) return av_addrof(F, r);
@@ -2063,7 +2075,7 @@ static int bitbuiltin(cp_str n)
 static av_type lsuffix(cp_str n)
 {
     if (n.len > 2 && n.data[n.len - 1] == 'l' && n.data[n.len - 2] == 'l') return AV_I64;
-    return n.data[n.len - 1] == 'l' && !win ? AV_I64 : AV_I32;
+    return n.data[n.len - 1] == 'l' && !win && !wasm ? AV_I64 : AV_I32;
 }
 
 static char const *libcbuiltins[] = {
@@ -2978,18 +2990,18 @@ static av_val builtin(cp_node *e, int *done)
     // (va_list is an array on System V, a pointer on Windows: the
     // va_list object is where the array decays to, or the variable)
     if (namedis(c, "__builtin_va_start") || namedis(c, "__builtin_c23_va_start")) {
-        av_vastart(F, win ? addr(a0) : rval(a0));
+        av_vastart(F, win || wasm ? addr(a0) : rval(a0));
         return I32(0);
     }
     if (namedis(c, "__builtin_va_end")) { discard(a0); return I32(0); }
     if (namedis(c, "__builtin_va_copy")) {
-        av_val d = win ? addr(a0) : rval(a0);
-        av_copy(F, d, win ? addr(a1) : rval(a1), AV_VALIST);
+        av_val d = win || wasm ? addr(a0) : rval(a0);
+        av_copy(F, d, win || wasm ? addr(a1) : rval(a1), AV_VALIST);
         return I32(0);
     }
     if (namedis(c, "__builtin_va_arg")) {
         cp_type *t = ST(e->ty);
-        av_val ap = win ? addr(a0) : rval(a0);
+        av_val ap = win || wasm ? addr(a0) : rval(a0);
         if (isrec(t)) return av_addrof(F, av_vaarg(F, rect(t, e), ap));
         return av_vaarg(F, sty(t, e), ap);
     }
@@ -3141,8 +3153,8 @@ static av_val builtin(cp_node *e, int *done)
     // longjmp restores rbp and rsp and jumps back into the asm, which then
     // gives 1.
     if (namedis(c, "__builtin_setjmp") && a0 && !a1) {
-        if (a64) {
-            error(e, "__builtin_setjmp is not supported for aarch64");
+        if (a64 || wasm) {
+            error(e, "__builtin_setjmp is not supported for %s", a64 ? "aarch64" : "wasm32");
             return I32(0);
         }
         av_val r = av_var(F, AV_I32);
@@ -3153,8 +3165,8 @@ static av_val builtin(cp_node *e, int *done)
         return r;
     }
     if (namedis(c, "__builtin_longjmp") && a0 && a1 && !a1->next) {
-        if (a64) {
-            error(e, "__builtin_longjmp is not supported for aarch64");
+        if (a64 || wasm) {
+            error(e, "__builtin_longjmp is not supported for %s", a64 ? "aarch64" : "wasm32");
             return I32(0);
         }
         av_asmop in = {AV_S("r"), rval(a0)};
@@ -3374,7 +3386,7 @@ static av_val builtin(cp_node *e, int *done)
         *done = 1;
         return I32(0);
     }
-    if (namedis(c, "__builtin_cpu_supports") && a0 && a64) {   // no x86 features
+    if (namedis(c, "__builtin_cpu_supports") && a0 && (a64 || wasm)) {   // no x86 features
         *done = 1;
         return I32(0);
     }
@@ -3405,7 +3417,7 @@ static av_val builtin(cp_node *e, int *done)
         av_inlineasm(F, AV_S("cpuid"), 4, out, 2, in, AV_S(""));
         return av_and(F, av_ushr(F, r[fs[k].reg], I32(fs[k].bit)), I32(1));
     }
-    if (startswith(name, "__builtin_ia32_") && !win && !a64) {   // vectors are aggregates there
+    if (startswith(name, "__builtin_ia32_") && !win && !a64 && !wasm) {   // vectors are aggregates there
         av_val r2 = x86builtin(e, name, done);
         if (*done) return r2;
     }
@@ -3781,11 +3793,12 @@ static av_val rval(cp_node *e)
     case CP_E_SIZEOF: {
         cp_type *ot = e->a ? e->a->ty : e->type ? e->type->sem : 0;
         if (!e->a && e->type) evalvla(e->type);
-        return cvt(sizeval(ot, e), 0, 0, e);
+        av_val r = sizeval(ot, e);   // size_t: 32 bits on wasm32
+        return sty(e->ty, e) == AV_I64 ? r : av_cast(F, sty(e->ty, e), r);
     }
     case CP_E_ALIGNOF: {
         cp_type *ot = ST(e->a ? e->a->ty : e->type ? e->type->sem : 0);
-        return I64(ot ? ot->align : 1);
+        return av_int(F, sty(e->ty, e), ot ? ot->align : 1);
     }
     case CP_E_CAST: {
         if (e->type) evalvla(e->type);
@@ -4374,7 +4387,7 @@ static void sfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
             return;
         }
         if (sym) {
-            if (t->size != 8) {
+            if (t->size != (wasm ? 4 : 8)) {
                 error(v, "address does not fit the initialized object");
                 return;
             }
@@ -5313,11 +5326,11 @@ static int32_t hasbuiltin(void *ctx, cp_str n, int32_t guess)
         "types_compatible_p", "unreachable", "va_arg", "va_copy", "va_end", "va_start", "shufflevector", 0,
     };
     if (startswith(n, "__atomic_") || startswith(n, "__sync_") || startswith(n, "__c11_atomic_")) return guess;
-    if (startswith(n, "__builtin_ia32_")) return !a64 && !win && x86known((cp_str){n.data + 15, n.len - 15});
+    if (startswith(n, "__builtin_ia32_")) return !a64 && !win && !wasm && x86known((cp_str){n.data + 15, n.len - 15});
     if (!startswith(n, "__builtin_") || n.len == 10) return 0;
     cp_str b = {n.data + 10, n.len - 10};
-    if (cp_equals(b, cp_cstr("cpu_init")) || cp_equals(b, cp_cstr("cpu_supports"))) return !a64;   // cpuid
-    if (a64 && (cp_equals(b, cp_cstr("setjmp")) || cp_equals(b, cp_cstr("longjmp")))) return 0;   // x86-64 asm
+    if (cp_equals(b, cp_cstr("cpu_init")) || cp_equals(b, cp_cstr("cpu_supports"))) return !a64 && !wasm;   // cpuid
+    if ((a64 || wasm) && (cp_equals(b, cp_cstr("setjmp")) || cp_equals(b, cp_cstr("longjmp")))) return 0;   // x86-64 asm
     for (int i = 0; yes[i]; i++) if (cp_equals(b, cp_cstr((char *)yes[i]))) return 1;
     for (int i = 0; libcbuiltins[i]; i++) if (cp_equals(b, cp_cstr((char *)libcbuiltins[i]))) return 1;
     int prec;
@@ -6179,6 +6192,8 @@ static int gnuinline(cp_node *d)
     return 0;
 }
 
+static void externfn(cp_sym *s);
+
 static int compileunit(void)
 {
     if (nerrors) return 0;
@@ -6228,8 +6243,30 @@ static int compileunit(void)
             }
         }
         if (!(s->flags & CP_YF_DEFINED) && symattr(s, "weak")) av_symflags(M, avs(linkname(s)), AV_WEAK);
+        if (wasm && s->kind == CP_SYM_FUNC && !mapget(&needed, s)) externfn(s);
+    }
+    if (wasm) {   // what avcc calls itself
+        av_type ps[3] = {AV_PTR, AV_I32, AV_I32};
+        av_extern(M, AV_S("memset"), AV_PTR, 3, ps, 0);
     }
     return !nerrors;
+}
+
+// WebAssembly imports a function with its type: an external function's
+// from its prototype (unprototyped ones: from their calls)
+static void externfn(cp_sym *s)
+{
+    cp_type *ft = ST(s->ty);
+    if (!ft || ft->kind != CP_T_FUNC || (ft->flags & CP_TF_NOPROTO)) return;
+    av_type *ps = xalloc(sizeof(av_type) * (size_t)(ft->nargs + 1));
+    for (int i = 0; i < ft->nargs; i++) {
+        cp_type *pt = ST(ft->args[i]);
+        ps[i] = !pt || isarr(pt) || pt->kind == CP_T_FUNC ? AV_PTR : isrec(pt) ? rect(pt, s->decl) : sty(pt, s->decl);
+    }
+    cp_type *rt = ST(ft->base);
+    av_type r = isvoid(rt) ? AV_VOID : isrec(rt) ? rect(rt, s->decl) : sty(rt, s->decl);
+    av_extern(M, avs(linkname(s)), r, ft->nargs, ps, (ft->flags & CP_TF_VARIADIC) != 0);
+    free(ps);
 }
 
 // ---------------------------------------------------------------- driver
@@ -6367,13 +6404,14 @@ static char *toplevelasmtext(size_t *len)
 static char const *targetcc(void)
 {
     if (a64) return getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu";
+    if (wasm) return getenv("AVCC_WASMCC") ? getenv("AVCC_WASMCC") : "clang --target=wasm32-wasip1";
     if (win) return getenv("AVCC_WINCC") ? getenv("AVCC_WINCC") : "x86_64-w64-mingw32-gcc";
     return "cc";
 }
 
 static char const *targetld(void)
 {
-    return a64 ? "ld.lld" : win ? "x86_64-w64-mingw32-ld" : "ld";
+    return a64 ? "ld.lld" : win ? "x86_64-w64-mingw32-ld" : wasm ? "wasm-ld" : "ld";
 }
 
 // the unit's file-scope asm statements, assembled by the target's
@@ -6430,6 +6468,51 @@ static void jitfini(void) { av_jit_ctors(jitimage, 1); }
 
 // Windows: anvil's PE linker with mingw-w64's libraries (the C runtime,
 // UCRT through libmsvcrt.a, kernel32, libgcc, -l ones), its built-in entry
+// WebAssembly: the objects to files, then wasm-ld with wasi-libc's start
+// file, libc and compiler-rt's builtins (from the sysroot)
+static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *objs, int ncomp,
+                    Strs *libs, Strs *ldirs, char *out, int nostart, int shared)
+{
+    char const *o = out ? out : "a.out";
+    char const *lib = fmt("%s/lib/wasm32-wasip1", wasiroot);
+    char *cmd = fmt("%s -m wasm32 -L'%s'", getenv("AVCC_WASMLD") ? getenv("AVCC_WASMLD") : "wasm-ld", lib);
+    if (shared) cmd = fmt("%s --no-entry --export-dynamic", cmd);
+    else if (!nostart) cmd = fmt("%s '%s/crt1-command.o'", cmd, lib);
+    Strs tmp = {0};
+    av_str lo = last->fns || last->datas ? av_object(aa, last) : (av_str){0, 0};
+    if ((last->fns || last->datas) && !lo.data) return av_printerrors(last) ? 1 : 1;
+    for (int k = 0; k <= ncomp; k++) {
+        av_str b = k < ncomp ? objbytes[k] : lo;
+        if (!b.data) continue;
+        char *t = fmt("%s.%d.wasm.o", o, k);
+        if (!av_writefile(t, b, 0)) {
+            fprintf(stderr, "avcc: cannot write %s\n", t);
+            return 1;
+        }
+        push(&tmp, t);
+        cmd = fmt("%s '%s'", cmd, t);
+    }
+    (void)nob;
+    for (int k = 0; k < objs->n; k++) cmd = fmt("%s '%s'", cmd, objs->v[k]);
+    for (int k = 0; k < ldirs->n; k++) cmd = fmt("%s -L'%s'", cmd, ldirs->v[k]);
+    for (int k = 0; k < libs->n; k++) cmd = fmt("%s -l'%s'", cmd, libs->v[k]);
+    if (!nostart) {
+        cmd = fmt("%s -lc", cmd);
+        char *rt = fmt("%s/libclang_rt.builtins.a", lib);
+        FILE *f = fopen(rt, "rb");
+        if (!f) {   // clang's own, where installed
+            rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT") ? getenv("AVCC_WASMRT") : "/usr/lib/clang");
+            f = fopen(rt, "rb");
+        }
+        if (f) { fclose(f); cmd = fmt("%s '%s'", cmd, rt); }
+    }
+    cmd = fmt("%s -o '%s'", cmd, o);
+    if (getenv("AVCC_VERBOSE")) fprintf(stderr, "%s\n", cmd);
+    int r = system(cmd);
+    for (int k = 0; k < tmp.n; k++) remove(tmp.v[k]);
+    return r != 0;
+}
+
 static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *libs, Strs *ldirs,
                    char *out, int shared, char *sonm)
 {
@@ -6509,23 +6592,28 @@ int main(int argc, char **argv)
         }
         // queries that configure scripts and build systems make
         if (!strcmp(a, "-dumpmachine")) {
-            puts(a64 ? "aarch64-unknown-linux-gnu" : win ? "x86_64-w64-mingw32" : "x86_64-pc-linux-gnu");
+            puts(a64 ? "aarch64-unknown-linux-gnu" : win ? "x86_64-w64-mingw32" : wasm ? "wasm32-unknown-wasip1" : "x86_64-pc-linux-gnu");
             return 0;
         }
         if ((!strcmp(a, "-target") && i + 1 < argc) || !strncmp(a, "--target=", 9)) {
             char *t = a[1] == '-' ? a + 9 : argv[++i];
-            win = 0;
+            win = wasm = 0;
             if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
             else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) {
                 a64 = 0;
                 win = strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32");
+            } else if (!strncmp(t, "wasm32", 6) && (!t[6] || strstr(t, "wasi"))) {
+                a64 = 0;
+                wasm = 1;
             } else {
-                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu or aarch64)\n", t);
+                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64 or wasm32-wasi)\n", t);
                 return 2;
             }
             continue;
         }
         if (!strncmp(a, "-march=armv8", 12) || !strncmp(a, "-march=armv9", 12)) { a64 = 1; continue; }
+        if (!strncmp(a, "--sysroot=", 10)) { wasiroot = a + 10; continue; }
+        if (!strcmp(a, "--sysroot") && i + 1 < argc) { wasiroot = argv[++i]; continue; }
         if (!strcmp(a, "-dumpversion") || !strcmp(a, "-dumpfullversion")) { puts("14"); return 0; }
         if (!strcmp(a, "--version")) { puts("avcc (anvil) " AVCC_MAJOR "." AVCC_MINOR "\nC compiler: cparse front end, anvil back end"); return 0; }
         if (!strncmp(a, "-print-", 7)) return system(fmt("cc '%s'", a)) != 0;   // the system's paths
@@ -6659,7 +6747,36 @@ int main(int argc, char **argv)
     cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
     // no MMX macros (the __m64 builtins are not compiled); for Windows no
     // SSE ones either (vectors are aggregates there: no intrinsics)
-    if (win) {
+    if (wasm) {
+        // clang's predefined macros and headers for wasm32-wasip1 with
+        // wasi-libc's sysroot; long double is double (clang's is a
+        // 16-byte IEEE quad: printf's %Lf and the l math functions differ)
+        if (!wasiroot) wasiroot = getenv("AVCC_WASI_SYSROOT") ? getenv("AVCC_WASI_SYSROOT") : "/usr/share/wasi-sysroot";
+        push(&ppargs, "--cc");
+        push(&ppargs, getenv("AVCC_WASMCC") ? getenv("AVCC_WASMCC") : fmt("clang --target=wasm32-wasip1 --sysroot=%s", wasiroot));
+        push(&ppargs, "--target");
+        push(&ppargs, "wasm32");
+        static char *ld[] = {
+            "-U__SIZEOF_LONG_DOUBLE__", "-D__SIZEOF_LONG_DOUBLE__=8",
+            "-U__LDBL_MANT_DIG__", "-D__LDBL_MANT_DIG__=53", "-U__LDBL_DIG__", "-D__LDBL_DIG__=15",
+            "-U__LDBL_MIN_EXP__", "-D__LDBL_MIN_EXP__=(-1021)", "-U__LDBL_MAX_EXP__", "-D__LDBL_MAX_EXP__=1024",
+            "-U__LDBL_MIN_10_EXP__", "-D__LDBL_MIN_10_EXP__=(-307)", "-U__LDBL_MAX_10_EXP__", "-D__LDBL_MAX_10_EXP__=308",
+            "-U__LDBL_DECIMAL_DIG__", "-D__LDBL_DECIMAL_DIG__=17",
+            "-U__LDBL_MAX__", "-D__LDBL_MAX__=1.79769313486231570815e+308L",
+            "-U__LDBL_NORM_MAX__", "-D__LDBL_NORM_MAX__=1.79769313486231570815e+308L",
+            "-U__LDBL_MIN__", "-D__LDBL_MIN__=2.22507385850720138309e-308L",
+            "-U__LDBL_EPSILON__", "-D__LDBL_EPSILON__=2.22044604925031308085e-16L",
+            "-U__LDBL_DENORM_MIN__", "-D__LDBL_DENORM_MIN__=4.94065645841246544177e-324L", 0,
+        };
+        for (int k = 0; ld[k]; k++) push(&ppargs, ld[k]);
+        int std = 0;   // C23 unless asked otherwise, as gcc's default (clang's is gnu17)
+        for (int k = 0; k < ppargs.n; k++) std |= !strncmp(ppargs.v[k], "-std=", 5);
+        if (!std) push(&ppargs, "-std=gnu23");
+        if (run) {
+            fprintf(stderr, "avcc: -target wasm32-wasi makes objects and modules (no -run: use node or wasmtime)\n");
+            return 2;
+        }
+    } else if (win) {
         // mingw-w64's predefined macros and headers, from its gcc (or
         // AVCC_WINCC); LLP64 types
         push(&ppargs, "--cc");
@@ -6750,8 +6867,9 @@ int main(int argc, char **argv)
         M = av_new(&aa);
         if (a64) av_target(M, AV_AARCH64);
         if (win) av_target(M, AV_X86_64_WIN);
+        if (wasm) av_target(M, AV_WASM32);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
-        if (!a64) av_cpu(M, cpufeat);
+        if (!a64 && !wasm) av_cpu(M, cpufeat);
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
         mapclear(&typemap);
@@ -6850,7 +6968,9 @@ int main(int argc, char **argv)
         last = av_new(&aa);
         if (a64) av_target(last, AV_AARCH64);
         if (win) av_target(last, AV_X86_64_WIN);
+        if (wasm) av_target(last, AV_WASM32);
     }
+    if (wasm) return wasmlink(&aa, last, objbytes, nob, &objs, ncomp, &libs, &ldirs, out, nostart, shared);
     if (win) return winlink(&aa, last, objbytes, nob, &libs, &ldirs, out, shared, sonm);
     if (a64) {   // no C library: the objects alone, anvil's _start unless -nostdlib
         av_linkopts lo = {0};

@@ -24922,6 +24922,13 @@ enum { WSK_FUNC = 0, WSK_DATA = 1, WSK_GLOBAL = 2, WSK_TABLE = 5 };   // symbol 
 
 typedef struct { u32 off; u8 type; i32 sym; i64 add; } av_wrel;
 
+static int av_wcmpmem_(void const *a, void const *b, size_t n)   // memcmp, without string.h
+{
+    u8 const *p = (u8 const *)a, *q = (u8 const *)b;
+    for (size_t i = 0; i < n; i++) if (p[i] != q[i]) return p[i] < q[i] ? -1 : 1;
+    return 0;
+}
+
 typedef struct {
     u8     kind;      // WS_*
     av_str name;
@@ -25002,7 +25009,7 @@ static i32 av_wpass_(av_module *m, av_type t)
 static i32 av_wtype_(av_wout *W, u8 const *p, i32 n)
 {
     for (i32 i = 0; i < W->ntypes; i++) {
-        if (W->types[i].len == n && !memcmp(W->types[i].data, p, (size_t)n)) return i;
+        if (W->types[i].len == n && !av_wcmpmem_(W->types[i].data, p, (size_t)n)) return i;
     }
     av_str *s = PUSH(W->m, W->types, W->ntypes, W->ctypes);
     s->data = NEW(W->m, n, char);
@@ -25065,7 +25072,7 @@ typedef struct {
     i32       fb, sp0, vaptr, sret, disp, t32, t64, t64b, tf32, tf64;   // locals, -1 if none
     i64       frame, callarea;
     i64      *slotoff;
-    b32       dynsp;
+    b32       dynsp, needfb;
     // the control flow graph
     i32       nb;
     i32      *bstart, *bend;         // instructions [start, end), end at the terminator
@@ -25293,12 +25300,12 @@ static void av_wfconst_(av_wcg *g, av_type t, double d)
     if (t == AV_F32) {
         float x = (float)d;
         u32 u;
-        memcpy(&u, &x, 4);
+        av_cpy_(&u, &x, 4);
         av_wb_(g, 0x43);
         av_putle_(g->m, &g->b, u, 4);
     } else {
         u64 u;
-        memcpy(&u, &d, 8);
+        av_cpy_(&u, &d, 8);
         av_wb_(g, 0x44);
         av_putle_(g->m, &g->b, u, 8);
     }
@@ -25707,9 +25714,15 @@ static void av_wcall_(av_wcg *g, av_ins *in)
                  m->syms[sym].name, in->imm, nfixed);
         return;
     }
-    // the hidden return pointer: the result's slot
+    // the hidden return pointer: the result's slot (the callee's type
+    // decides; the call's may differ for an unprototyped call)
     av_type rt = in->type;
-    i32 rp = rt == AV_VOID ? 0 : av_wpass_(m, rt);
+    i32 rp = s.ret == AV_VOID ? 0 : av_wpass_(m, s.ret);
+    if (rp == 1 && (!av_isagg_(rt) || av_wpass_(m, rt) != 1)) {
+        av_merr_(m, "%S: call to %S: its return type differs from its declaration's", m->syms[f->sym].name,
+                 sym >= 0 ? m->syms[sym].name : S("a function pointer"));
+        return;
+    }
     if (rp == 1) {
         if (in->dst) av_wval_(g, in->dst, WT_I32);
         else { av_wget_(g, g->fb); av_wi32_(g, g->callarea); av_wb_(g, 0x6a); }   // unused: scratch
@@ -25790,6 +25803,10 @@ static void av_wcall_(av_wcg *g, av_ins *in)
         av_wreloc_(g, RW_TYPE_LEB, type, 0);
         av_wreloc_(g, RW_TABLENUM_LEB, g->W->tblsym, 0);
     }
+    if (rp == 0 && in->dst && !av_isagg_(rt)) {   // declared void, used: any value
+        av_wval_(g, in->dst, av_wt_(rt));
+        av_wdst_(g, in->dst);
+    }
     if (rp > 1) {
         if (!in->dst) av_wb_(g, 0x1a);
         else if (av_isagg_(rt)) {   // a single element aggregate: into its slot
@@ -25800,7 +25817,14 @@ static void av_wcall_(av_wcg *g, av_ins *in)
             av_wb_(g, av_wstop_(av_wsingle_(m, rt)));
             av_wmemarg_(g, 0);
         } else {
-            if (av_wt_(rt) != rp) {}   // the declared type differs: as declared
+            u8 w = av_wt_(rt);
+            if (w == WT_I64 && rp == WT_I32) av_wb_(g, s.ret == AV_PTR || s.ret == AV_U8 || s.ret == AV_U16 ? 0xad : 0xac);
+            else if (w == WT_I32 && rp == WT_I64) av_wb_(g, 0xa7);
+            else if (w != rp) {
+                av_merr_(m, "%S: call to %S: its return type differs from its declaration's", m->syms[f->sym].name,
+                         sym >= 0 ? m->syms[sym].name : S("a function pointer"));
+                return;
+            }
             av_wnorm_(g, rt);
             av_wdst_(g, in->dst);
         }
@@ -26415,6 +26439,7 @@ static void av_wgenfn_(av_wout *W, av_fn *f)
             if (sz > need) need = sz;
         }
         if (need > callmem) callmem = need;
+        if (s.variadic) g->needfb = 1;   // the variadic area's address, even if empty
     }
     g->callarea = 0;
     off = (callmem + 15) & -16;
@@ -26427,12 +26452,15 @@ static void av_wgenfn_(av_wout *W, av_fn *f)
         off += s->size;
     }
     g->frame = (off + 15) & -16;
-    if (g->frame || g->dynsp) {
+    if (g->frame || g->dynsp || g->needfb) {
         g->fb = av_wlocal_(g, WT_I32);
         if (g->dynsp) g->sp0 = av_wlocal_(g, WT_I32);
     }
     // prologue
-    if (g->fb >= 0) {
+    if (g->fb >= 0 && !g->frame && !g->dynsp) {   // no frame: the stack pointer as it is
+        av_wsp_(g, 0);
+        av_wset_(g, g->fb);
+    } else if (g->fb >= 0) {
         av_wsp_(g, 0);
         if (g->sp0 >= 0) av_wtee_(g, g->sp0);
         if (g->frame) { av_wi32_(g, g->frame); av_wb_(g, 0x6b); }
@@ -26549,11 +26577,7 @@ static void av_wsyms_(av_wout *W)
     // data: a segment each (.init_array entries are constructors)
     for (av_data *d = m->datas; d; d = d->next) {
         av_symbol *s = &m->syms[d->sym];
-        if (s->section.len >= 11 && !memcmp(s->section.data, ".init_array", 11)) continue;
-        if (s->section.len >= 11 && !memcmp(s->section.data, ".fini_array", 11)) {
-            av_merr_(m, "%S: destructors (.fini_array) are not supported on wasm32", s->name);
-            continue;
-        }
+        if (s->section.len >= 11 && !av_wcmpmem_(s->section.data, ".init_array", 11)) continue;
         i32 w = av_waddsym_(W, WSK_DATA, s->name, d->sym);
         W->wsym[d->sym] = w;
         av_wsym *x = &W->syms[w];
@@ -26598,8 +26622,7 @@ static void av_wsyms_(av_wout *W)
     i32 seg = 0;
     for (av_data *d = m->datas; d; d = d->next) {
         av_symbol *s = &m->syms[d->sym];
-        b32 init = s->section.len >= 11 && !memcmp(s->section.data, ".init_array", 11);
-        if (s->section.len >= 11 && !memcmp(s->section.data, ".fini_array", 11)) continue;
+        b32 init = s->section.len >= 11 && !av_wcmpmem_(s->section.data, ".init_array", 11);
         if (init) {
             i32 prio = 65535;
             if (s->section.len > 12) {
@@ -26629,10 +26652,46 @@ static void av_wsyms_(av_wout *W)
     }
 }
 
+// Destructors (.fini_array): WebAssembly has no such list, so each entry
+// becomes a constructor of the same priority registering it with atexit
+// (which runs them in reverse, as .fini_array runs).
+static void av_wfini_(av_module *m)
+{
+    i32 k = 0;
+    for (av_data *d = m->datas; d; d = d->next) {
+        av_symbol *s = &m->syms[d->sym];
+        if (s->section.len < 11 || av_wcmpmem_(s->section.data, ".fini_array", 11) || !d->nrels) continue;
+        av_type pt = AV_PTR;
+        av_extern(m, S("atexit"), AV_I32, 1, &pt, 0);
+        av_buf nb = {0};
+        av_fmt_(m, &nb, "__anvil_fini.%d", k++);
+        av_str name = av_bufstr_(m, &nb);
+        av_fn *f = av_func(m, name, AV_VOID);
+        av_symflags(m, name, AV_STATIC);
+        for (i32 r = 0; r < d->nrels; r++) {
+            av_val a = av_sym(f, m->syms[d->rels[r].sym].name);
+            av_call(f, av_sym(f, S("atexit")), AV_I32, AV_ARGS(a));
+        }
+        av_ret(f, AV_NONE);
+        av_buf sec = {0};
+        av_putstr_(m, &sec, S(".init_array"));
+        av_put_(m, &sec, s->section.data + 11, s->section.len - 11);
+        s->section = av_bufstr_(m, &sec);
+        d->nrels = 1;
+        d->rels[0].off = 0;
+        d->rels[0].add = 0;
+        d->rels[0].sym = av_intern_(m, name);
+        m->syms[d->rels[0].sym].used = 1;
+        d->bytes.len = m->types[AV_PTR].size;
+    }
+}
+
 // Lowering, symbols and code: false on error.
 static b32 av_wcompile_(av_wout *W, av_module *m)
 {
     W->m = m;
+    av_wfini_(m);
+    if (m->errors) return 0;
     for (av_fn *f = m->fns; f; f = f->next) {
         if (f->nctl) {
             av_merr_(m, "%S: a structured construct is never closed with av_end", m->syms[f->sym].name);
@@ -26817,43 +26876,19 @@ static av_str av_wasmobj_(av_module *m)
         datasec = secs;
         av_wsec_(m, &out, 11, &d); secs++;
     }
-    // linking: segments, constructors, symbols
+    // linking: symbols (first: the rest refer to them), segments, constructors
     av_buf L = {0};
     av_wname_(m, &L, S("linking"));
     av_putuleb_(m, &L, 2);
-    if (W.nsegs) {
-        av_buf s = {0};
-        av_putuleb_(m, &s, (u64)W.nsegs);
-        for (i32 i = 0; i < W.nsegs; i++) {
-            av_wname_(m, &s, W.segs[i].name);
-            i32 al = 0;
-            while ((1 << al) < W.segs[i].align) al++;
-            av_putuleb_(m, &s, (u64)al);
-            av_putuleb_(m, &s, 0);
-        }
-        av_put1_(m, &L, 5);
-        av_putuleb_(m, &L, (u64)s.len);
-        av_put_(m, &L, s.data, s.len);
-    }
-    if (W.nctors) {
-        av_buf s = {0};
-        av_putuleb_(m, &s, (u64)(W.nctors / 2));
-        for (i32 i = 0; i < W.nctors; i += 2) {
-            av_putuleb_(m, &s, (u64)W.ctors[i]);
-            av_putuleb_(m, &s, (u64)W.ctors[i + 1]);
-        }
-        av_put1_(m, &L, 6);
-        av_putuleb_(m, &L, (u64)s.len);
-        av_put_(m, &L, s.data, s.len);
-    }
     av_buf s = {0};
     av_putuleb_(m, &s, (u64)W.nsyms);
     for (i32 w = 0; w < W.nsyms; w++) {
         av_wsym *x = &W.syms[w];
         u32 fl = (x->weak ? 1 : 0) | (x->local ? 2 : 0) | (x->undef ? 0x10 : 0);
         if (x->kind == WSK_TABLE) fl |= 0x80;   // no strip
+        if (x->kind == WSK_DATA && !x->undef && x->msym >= 0 && W.m->syms[x->msym].section.len) fl |= 0x80;   // __start_X keeps it
         b32 named = !x->undef || x->kind == WSK_DATA;
-        if (x->undef && x->kind == WSK_FUNC && (x->field.len != x->name.len || memcmp(x->field.data, x->name.data, (size_t)x->name.len))) {
+        if (x->undef && x->kind == WSK_FUNC && (x->field.len != x->name.len || av_wcmpmem_(x->field.data, x->name.data, (size_t)x->name.len))) {
             fl |= 0x40;   // explicit name: the field differs
             named = 1;
         }
@@ -26875,6 +26910,31 @@ static av_str av_wasmobj_(av_module *m)
     av_put1_(m, &L, 8);
     av_putuleb_(m, &L, (u64)s.len);
     av_put_(m, &L, s.data, s.len);
+    if (W.nsegs) {
+        av_buf s = {0};
+        av_putuleb_(m, &s, (u64)W.nsegs);
+        for (i32 i = 0; i < W.nsegs; i++) {
+            av_wname_(m, &s, W.segs[i].name);
+            i32 al = 0;
+            while ((1 << al) < W.segs[i].align) al++;
+            av_putuleb_(m, &s, (u64)al);
+            av_putuleb_(m, &s, W.segs[i].name.data[0] != '.' ? 4 : 0);   // a named section: retained
+        }
+        av_put1_(m, &L, 5);
+        av_putuleb_(m, &L, (u64)s.len);
+        av_put_(m, &L, s.data, s.len);
+    }
+    if (W.nctors) {
+        av_buf s = {0};
+        av_putuleb_(m, &s, (u64)(W.nctors / 2));
+        for (i32 i = 0; i < W.nctors; i += 2) {
+            av_putuleb_(m, &s, (u64)W.ctors[i]);
+            av_putuleb_(m, &s, (u64)W.ctors[i + 1]);
+        }
+        av_put1_(m, &L, 6);
+        av_putuleb_(m, &L, (u64)s.len);
+        av_put_(m, &L, s.data, s.len);
+    }
     av_wsec_(m, &out, 0, &L);
     if (W.ncrel) av_wrelsec_(&W, &out, "reloc.CODE", codesec, W.crel, W.ncrel);
     if (ndrel) av_wrelsec_(&W, &out, "reloc.DATA", datasec, drel, ndrel);
@@ -26908,7 +26968,7 @@ static void av_wstart_(av_module *m)
         i32 next = 65536;
         for (av_data *d = m->datas; d; d = d->next) {
             av_symbol *s = &m->syms[d->sym];
-            if (s->section.len < 11 || memcmp(s->section.data, ".init_array", 11)) continue;
+            if (s->section.len < 11 || av_wcmpmem_(s->section.data, ".init_array", 11)) continue;
             i32 p = 65535;
             if (s->section.len > 12) {
                 p = 0;
@@ -27058,7 +27118,7 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     for (i32 w = 0; w < W.nsyms; w++) {
         av_wsym *x = &W.syms[w];
         if (x->kind != WSK_FUNC || x->undef) continue;
-        b32 exp = entry.len && x->name.len == entry.len && !memcmp(x->name.data, entry.data, (size_t)entry.len);
+        b32 exp = entry.len && x->name.len == entry.len && !av_wcmpmem_(x->name.data, entry.data, (size_t)entry.len);
         if (opt->shared && !x->local) exp = 1;
         if (!exp) continue;
         av_wname_(m, &e, x->name); av_put1_(m, &e, 0); av_putuleb_(m, &e, (u64)x->index);
