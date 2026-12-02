@@ -6254,8 +6254,9 @@ static void av_frame_(av_cg *g)
         if (in->op == O_VOP) {
             av_type t = in->type;
             i32 ls = in->sub == VO_SETLANE ? av_lsize_(av_vlane_(t)) : 0;
-            b32 fastset = av_vbytes_(t) == 16 && (ls == 2 || ls == 8 || (ls == 4 && !in->imm)
-                                                  || ((g->m->cpu & AV_SSE41) && !av_isflt_(av_vlane_(t))));
+            b32 fastset = in->sub == VO_SETLANE && av_vbytes_(t) == 16
+                          && (ls == 2 || ls == 8 || (ls == 4 && !in->imm)
+                              || ((g->m->cpu & AV_SSE41) && !av_isflt_(av_vlane_(t))));
             vec = (in->sub == VO_SETLANE && !fastset) || in->sub == VO_SHUF || in->sub == VO_X86
                || ((in->sub == VO_SHL || in->sub == VO_SHR || in->sub == VO_USHR) && !av_isvec_(f->vals[in->b].type)
                    && f->vals[in->b].kind != V_INT);
@@ -7109,7 +7110,7 @@ static b32 av_gendivk_(av_cg *g, av_ins *in)
     }
     i32 k = 0;
     while (k < 64 && ((u64)1 << k) < ud) k++;
-    b32 pow2 = ((u64)1 << k) == ud;
+    b32 pow2 = k < 64 && ((u64)1 << k) == ud;
     if (pow2 && !sign) {   // a shift or a mask
         av_mov_rr_(a, 8, RDX, RCX);
         if (!rem) av_shi_(a, 5, 8, av_R_(RDX), k);
@@ -17095,7 +17096,7 @@ static b32 av_agendivk_(av_cg *g, av_ins *in)
     }
     i32 k = 0;
     while (k < 64 && ((u64)1 << k) < ud) k++;
-    b32 pow2 = ((u64)1 << k) == ud;
+    b32 pow2 = k < 64 && ((u64)1 << k) == ud;
     u32 enc;
     if (pow2 && !sign) {   // a shift or a mask
         if (!rem) av_alsri_(g, 1, 0, A_T0, x, (u32)k);
