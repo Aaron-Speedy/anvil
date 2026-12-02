@@ -2536,16 +2536,18 @@ static int xconst(cp_node *a, int64_t *v)
 }
 
 // __has_builtin of __builtin_ia32_<base>: x86builtin's table (with or
-// without a final 128 or 256) and its scalar ones
-static int x86known(cp_str base)
+// without a final 128 or 256) and its scalar ones; scalar only: those
+// alone (no vectors: Windows)
+static int x86known(cp_str base, int scalaronly)
 {
     static char const *const scalar[] = {"bextr_u32", "bextr_u64", "bsrdi", "bsrsi", "bzhi_di", "bzhi_si",
         "lzcnt_u16", "lzcnt_u32", "lzcnt_u64", "tzcnt_u16", "tzcnt_u32", "tzcnt_u64", "rdpmc", "rdtsc", "rdtscp",
         "readeflags_u32", "readeflags_u64", "writeeflags_u32", "writeeflags_u64", "rolhi", "rolqi", "rorhi",
         "rorqi", "pause", 0};
-    static char const *const prefix[] = {"addcarryx_", "crc32", "gather", "pcmpestr", "pdep_", "pext_", "sbb_", 0};
+    static char const *const prefix[] = {"addcarryx_", "crc32", "pdep_", "pext_", "sbb_", "gather", "pcmpestr", 0};
     for (int i = 0; scalar[i]; i++) if (cp_equals(base, cp_cstr((char *)scalar[i]))) return 1;
-    for (int i = 0; prefix[i]; i++) if (startswith(base, prefix[i])) return 1;
+    for (int i = 0; prefix[i] && (!scalaronly || i < 5); i++) if (startswith(base, prefix[i])) return 1;
+    if (scalaronly) return 0;
     for (int pass = 0; pass < 2; pass++) {
         cp_str k = base;
         if (pass) {
@@ -3405,7 +3407,8 @@ static av_val builtin(cp_node *e, int *done)
         av_inlineasm(F, AV_S("cpuid"), 4, out, 2, in, AV_S(""));
         return av_and(F, av_ushr(F, r[fs[k].reg], I32(fs[k].bit)), I32(1));
     }
-    if (startswith(name, "__builtin_ia32_") && !win && !a64) {   // vectors are aggregates there
+    if (startswith(name, "__builtin_ia32_") && !a64
+            && (!win || x86known((cp_str){name.data + 15, name.len - 15}, 1))) {   // Windows: no vectors
         av_val r2 = x86builtin(e, name, done);
         if (*done) return r2;
     }
@@ -5313,7 +5316,7 @@ static int32_t hasbuiltin(void *ctx, cp_str n, int32_t guess)
         "types_compatible_p", "unreachable", "va_arg", "va_copy", "va_end", "va_start", "shufflevector", 0,
     };
     if (startswith(n, "__atomic_") || startswith(n, "__sync_") || startswith(n, "__c11_atomic_")) return guess;
-    if (startswith(n, "__builtin_ia32_")) return !a64 && !win && x86known((cp_str){n.data + 15, n.len - 15});
+    if (startswith(n, "__builtin_ia32_")) return !a64 && x86known((cp_str){n.data + 15, n.len - 15}, win);
     if (!startswith(n, "__builtin_") || n.len == 10) return 0;
     cp_str b = {n.data + 10, n.len - 10};
     if (cp_equals(b, cp_cstr("cpu_init")) || cp_equals(b, cp_cstr("cpu_supports"))) return !a64;   // cpuid

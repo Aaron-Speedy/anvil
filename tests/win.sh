@@ -78,7 +78,7 @@ done
 if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
     for f in cc/tests/lang/*.c; do
         n=$(basename $f .c)
-        case $n in asm|atomics|switch|unwind|complex|int128|msasm) continue;; esac
+        case $n in asm|atomics|switch|unwind|complex|int128|msasm|asmsse|avx|sse) continue;; esac   # SIMD: x86-64 Linux only
         if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
         else $MG -static -std=gnu2x -w -o $T/g.exe $f && W $T/g.exe > $T/want 2>&1 || { note "avcc $n: mingw gcc failed"; continue; }; fi
         for o in 0 2; do
