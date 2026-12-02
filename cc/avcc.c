@@ -3205,7 +3205,7 @@ static av_val builtin(cp_node *e, int *done)
         int32_t ix[64];
         int k = 0, ok = n <= 64;
         for (cp_node *x = a1->next; x && k < n && ok; x = x->next) {
-            int64_t v;
+            int64_t v = 0;
             ok = x->isconst && cp_constint(x, &v) && v >= -1 && v < 2*na;
             ix[k++] = (int32_t)v;
         }
@@ -5837,12 +5837,12 @@ static void funcdef(cp_node *d)
     // then the blocks and the nested functions met in the body
     int nb = nblocks;
     Block *bq = xalloc(sizeof(*bq) * (size_t)(nb + 1));
-    memcpy(bq, blocksq, sizeof(*bq) * (size_t)nb);
+    if (nb) memcpy(bq, blocksq, sizeof(*bq) * (size_t)nb);
     for (int i = 0; i < nb; i++) blockfn(&bq[i]);
     free(bq);
     int nq = nnest;
     cp_node **q = xalloc(sizeof(*q) * (size_t)(nq + 1));
-    memcpy(q, nestq, sizeof(*q) * (size_t)nq);
+    if (nq) memcpy(q, nestq, sizeof(*q) * (size_t)nq);
     for (int i = 0; i < nq; i++) funcdef(q[i]);
     free(q);
 }
@@ -6784,7 +6784,6 @@ int main(int argc, char **argv)
         for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
         return system(cmd) != 0;
     }
-    int ncomp = nob;   // objects compiled here, before the given ones
     for (int i = 0; i < objs.n; i++) {
         objbytes[nob] = av_readfile(&aa, objs.v[i]);
         if (!objbytes[nob++].data) {

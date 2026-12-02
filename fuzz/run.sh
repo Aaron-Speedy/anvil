@@ -1,6 +1,10 @@
 #!/bin/sh
-# Run AFL++ in parallel: one main and N-1 secondary instances.
+# The long run: AFL++ in parallel, one main and N-1 secondary instances,
+# for hours (tests/run.sh runs only a short smoke run). Build with
+# fuzz/build.sh first; copy each crash that is fixed to crashes-fixed/.
 # Usage: fuzz/run.sh [instances] [seconds]   (output in $OUT, default fuzz/out)
+# Without AFL++, build.sh makes a libFuzzer binary instead; then:
+#   mkdir -p fuzz/out && fuzz/apifuzz -jobs=N -workers=N -max_total_time=S fuzz/out fuzz/seeds
 cd "$(dirname "$0")"
 N=${1:-4}
 T=${2:-0}

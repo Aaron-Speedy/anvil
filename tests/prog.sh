@@ -7,7 +7,7 @@ first=${1:-1}
 count=${2:-200}
 T=${TMPDIR:-/tmp}/anvil-prog.$$
 mkdir -p $T
-cc -std=c99 -O1 -w -o $T/progen tests/progen.c || exit 1
+cc -std=c99 -O1 -w $PROGCFLAGS -o $T/progen tests/progen.c || exit 1   # PROGCFLAGS: sanitizers, say
 fail=0
 i=$first
 while [ $i -lt $((first + count)) ]; do
