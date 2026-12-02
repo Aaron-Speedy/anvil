@@ -1,14 +1,15 @@
 // anvil.h: a compiler back end for x86-64 and AArch64 Linux, and Windows x64
 //
 // Build functions through a small API, then get machine code three ways:
-// run it in process (JIT), write an ELF relocatable object for the system
-// linker, or link a runnable executable with the built-in linker. There is
-// no textual IR to generate and no SSA to construct: values are handles,
-// variables are mutable, and control flow can be structured (if, loop,
-// switch) or raw (labels and jumps). Code follows the System V ABI, so it
-// calls and is called by C, structs and varargs included. Source locations
-// given to the builder become DWARF line tables, so gdb can set
-// breakpoints, step, and show backtraces and named variables.
+// run it in process (JIT), write a relocatable object (ELF, or COFF for
+// Windows) for the system linker, or link a runnable executable with the
+// built-in linker. There is no textual IR to generate and no SSA to
+// construct: values are handles, variables are mutable, and control flow
+// can be structured (if, loop, switch) or raw (labels and jumps). Code
+// follows the target's C ABI (System V, AAPCS64 or Win64), so it calls and
+// is called by C, structs and varargs included. Source locations given to
+// the builder become DWARF line tables, so gdb can set breakpoints, step,
+// and show backtraces and named variables.
 //
 // Version ANVIL_VERSION (below). Targets: x86-64 (System V ABI) and AArch64
 // (AAPCS64, see av_target), Linux ELF; x86-64 Windows (the Win64 ABI, COFF
@@ -75,6 +76,10 @@ extern "C" {
 // Strings and arenas
 // ----------------------------------------------------------------------
 
+// A string or byte buffer: data and length, not 0-terminated. Strings
+// passed in are copied where they are kept. AV_S makes one from a string
+// literal (only a literal: it uses sizeof). Functions that return an
+// av_str return a null one (data 0, len 0) on failure.
 typedef struct { char *data; ptrdiff_t len; } av_str;
 #define AV_S(s) (av_str){(char *)(s), (ptrdiff_t)sizeof(s)-1}
 
@@ -84,7 +89,9 @@ typedef struct { char *data; ptrdiff_t len; } av_str;
 // grow(ctx, &size) returns a new block of at least size bytes and stores
 // the block's real size back, or returns null. Blocks are chained, never
 // moved, so pointers stay valid. drop(ctx, block, size) gives a block
-// back; it is called by av_reset and av_freechain.
+// back; it is called by av_reset and av_freechain. A module allocates from
+// its arena for as long as it lives; output functions allocate from the
+// arena they are given, which may be a different one.
 typedef struct av_arena av_arena;
 struct av_arena {
     char  *beg;
@@ -101,10 +108,12 @@ typedef struct { char *beg, *end; void *chain; } av_mark;
 av_mark av_save(av_arena *);
 void    av_reset(av_arena *, av_mark);
 
-// Give every grown block back through drop. The arena is empty after.
+// Give every grown block back through drop. The arena is empty after (a
+// plain arena's own block is forgotten, not dropped).
 void    av_freechain(av_arena *);
 
-// Raw allocation, zeroed; null when out of memory.
+// Raw allocation, zeroed. align is a power of two. Null when out of memory
+// or for a negative size or a bad alignment.
 void   *av_alloc(av_arena *, ptrdiff_t size, ptrdiff_t align);
 
 // ----------------------------------------------------------------------
@@ -121,11 +130,12 @@ void   *av_alloc(av_arena *, ptrdiff_t size, ptrdiff_t align);
 // (av_div or av_udiv, av_lt or av_ult). PTR is an untyped pointer; it
 // mixes with I64 in arithmetic and comparisons, and either can be used as
 // an address. AV_VALIST is C's va_list (24 bytes; 32 on AArch64, 8 on
-// Windows), for use with av_local. AV_F80 is the x87 80-bit float, C's
-// long double (16 bytes in memory; x86-64 only).
-// AV_I128 is a 128-bit integer (C's __int128), sign-agnostic like I64;
-// division and float conversions call libgcc's helpers (__divti3 and so
-// on, in libgcc_s.so.1).
+// Windows), for use with av_local and av_copy (va_copy); it cannot be a
+// parameter, a variable or a loaded value. AV_F80 is the x87 80-bit float,
+// C's long double (16 bytes in memory; x86-64 Linux and Windows, an error
+// on AArch64). AV_I128 is a 128-bit integer (C's __int128),
+// sign-agnostic like I64; division and float conversions call libgcc's
+// helpers (__divti3 and so on, in libgcc_s.so.1 or libgcc.a).
 typedef int32_t av_type;
 enum {
     AV_VOID, AV_I8, AV_U8, AV_I16, AV_U16, AV_I32, AV_I64, AV_PTR,
@@ -135,27 +145,38 @@ enum {
 typedef struct av_module av_module;
 
 // Aggregates with C layout. Fields are given by type; their offsets
-// follow C's rules, as av_offsetof reports.
+// follow C's rules, as av_offsetof reports. A bad field list, element type
+// or size is an error (the result is then AV_I8). Aggregates of up to 2^40
+// bytes.
 av_type av_struct(av_module *, int32_t nfields, av_type const *fields);
 av_type av_union(av_module *, int32_t nfields, av_type const *fields);
 av_type av_array(av_module *, av_type elem, int64_t count);
-// An aggregate of a given size and alignment, with no fields: passed in
-// integer registers when small, like a char array.
+// An aggregate of a given size and alignment (a power of two up to 4096),
+// with no fields: passed in integer registers when small, like a char
+// array.
 av_type av_opaque(av_module *, int64_t size, int32_t align);
-// A copy of an aggregate type with at least the given alignment.
+// A copy of an aggregate type with at least the given alignment (a power
+// of two up to 4096). On a scalar type it is an error. Stack objects
+// (av_local, aggregate values) are aligned to 16 at most: more is an error.
 av_type av_aligned(av_module *, av_type, int32_t align);
 // C's _Complex: a struct of two elem (real, imaginary). It differs from
 // the plain struct only for AV_F80, which returns in st(0) and st(1).
 av_type av_complex(av_module *, av_type elem);
-// A vector of count elem (GNU vector_size, the SSE types). One of 16 or
-// 32 bytes with lanes I8 to I64, F32 or F64 is a value like a scalar (see
-// Vectors below), kept in an xmm register (32 bytes: a ymm register with
-// AV_AVX, else memory) and passed and returned as C does (32 bytes in
-// memory without AV_AVX); it is aligned to 16. Other vectors are
-// aggregates: like an array in memory, passed and returned in one xmm
-// register when 16 bytes or less, else in memory.
+// A vector of count elem (GNU vector_size, the SSE types). On x86-64 Linux
+// one of 16 or 32 bytes with lanes I8 to I64, F32 or F64 is a value like a
+// scalar (see Vectors below), kept in an xmm register (32 bytes: a ymm
+// register with AV_AVX, else memory) and passed and returned as C does (32
+// bytes in memory without AV_AVX); it is aligned to 16. Other vectors are
+// aggregates: like an array in memory, aligned as gcc aligns them (to
+// their size up to 64 bytes; 16 at most on Windows), passed and returned
+// in one xmm register when 16 bytes or less, else in memory. On AArch64
+// and Windows every vector is such an aggregate. The target decides which
+// kind av_vector makes, so set it (av_target) first.
 av_type av_vector(av_module *, av_type elem, int32_t count);
 
+// Size and alignment of a type, and the offset of field i of a struct
+// (0 in a union; element i of an array). 0, 1 and 0 for an unknown type or
+// field.
 int64_t av_sizeof(av_module *, av_type);
 int32_t av_alignof(av_module *, av_type);
 int64_t av_offsetof(av_module *, av_type, int32_t field);
@@ -165,19 +186,25 @@ int64_t av_offsetof(av_module *, av_type, int32_t field);
 // ----------------------------------------------------------------------
 
 // A module holds functions and data, and every error. Null only if the
-// arena cannot hold the module itself.
+// arena cannot hold the module itself. Its target, optimization level and
+// the other settings below apply when it is output; a module can be
+// output any number of times, in any of the ways below.
 av_module *av_new(av_arena *);
 
 // Optimization: 0 (the default) compiles fastest; 1 and 2 optimize (SSA
 // based constant propagation, value numbering, dead code, loop invariant
-// code motion, inlining of AV_INLINE and tiny functions; 2 inlines more).
+// code motion, inlining of AV_INLINE and tiny functions). 2 also inlines
+// larger functions and static ones called once, makes tail calls, leaves
+// out the frame pointer when there is no debug info, and duplicates small
+// blocks that end in a jump table. Other levels are clamped to 0..2.
 // Applies to the next output call.
 void av_optlevel(av_module *, int32_t level);
 
 // CPU features the code may use beyond x86-64's baseline (SSE2), as bits;
 // none by default. Applies to the next output call. (The hosted layer's
 // av_hostcpu gives this machine's.) Code for operations the CPU lacks is
-// made of others, or of calls; with AV_AVX, vector code is VEX.
+// made of others, or of calls; with AV_AVX, vector code is VEX. Unknown
+// bits are an error. AArch64 ignores them.
 enum {
     AV_POPCNT = 1<<0,  // popcnt
     AV_SSE41  = 1<<1,  // SSE4.1: roundsd and friends
@@ -199,7 +226,8 @@ void av_cpu(av_module *, int32_t features);
 // unlock guard the output arena, which the threads draw blocks from, and
 // the queue of work; wait (called holding the lock) sleeps until a wake,
 // as a condition variable. The hosted layer's av_hostthreads sets this up
-// on pthreads. Null: one thread.
+// on pthreads. Null: one thread. A non-null w needs every callback and a
+// worker count of at least 1, else it is an error.
 typedef struct {
     void  (*run)(void *ctx, int32_t n, void (*job)(void *arg, int32_t i, int32_t w), void *arg);
     void  (*lock)(void *ctx);
@@ -219,16 +247,19 @@ void av_pic(av_module *, int32_t on);
 
 // The machine to make code for: x86-64 (the default) or AArch64 (Linux,
 // AAPCS64), for objects and executables; the JIT runs x86-64 only. Set
-// it before making any type or function (an error otherwise): types depend on it (va_list is 32
-// bytes on AArch64). AArch64 has no x87 type (AV_F80 is an error) and no
-// inline assembly; av_cpu's features are x86's and do not apply.
+// it first, before making types or functions (an error otherwise): types
+// depend on it (va_list is 32 bytes on AArch64, vectors are aggregates).
+// AArch64 has no x87 type (AV_F80 is an error), no inline assembly, no
+// vector values or av_x86, and no av_listing; av_cpu's features are x86's
+// and do not apply.
 //
 // AV_X86_64_WIN is x86-64 Windows, the Win64 ABI as mingw-w64's gcc has it
 // (long double the x87 type, passed by reference; __int128 returned in
 // xmm0; va_list a char *, 8 bytes): av_object writes a COFF object with
 // .pdata/.xdata unwind information for every function, av_link a PE32+
 // executable or DLL (see av_linkopts). Thread-locals go through the TEB
-// and _tls_index; frames and alloca over a page touch each page. No JIT.
+// and _tls_index; frames and alloca over a page touch each page. No JIT,
+// no vector values or av_x86, and no av_listing.
 enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN };
 void av_target(av_module *, int32_t target);
 
@@ -240,18 +271,23 @@ enum {
     AV_WEAK   = 1<<1,  // weak definition or reference
     AV_RDONLY = 1<<2,  // data: read-only
     AV_TLS    = 1<<3,  // data: thread-local
-    AV_NOINLINE = 1<<4,  // function: never inlined (optimization level 2)
-    AV_INLINE = 1<<5,  // function: inlined whenever possible
+    AV_NOINLINE = 1<<4,  // function: never inlined
+    AV_INLINE = 1<<5,  // function: inlined whenever possible (level 1 up)
 };
 // Set a symbol's flags, replacing the ones it had (to add one, pass the
-// old flags with it). Unknown bits are an error.
+// old flags with it), before or after it is defined. Unknown bits are an
+// error. A function is not inlined, even with AV_INLINE, when it is
+// variadic, uses inline assembly, av_alloca, av_vaarg, av_stacksave,
+// av_frameaddr, AV_I128 values, av_chain or a call with a static chain,
+// or takes or returns AV_F80.
 void av_symflags(av_module *, av_str name, int32_t flags);
 // Put data in a named section (".init_array" and ".fini_array" entries,
 // or any name; the linker defines __start_X and __stop_X for a section
-// named X). Functions stay in .text.
+// named X). Functions stay in .text, and thread-locals in .tdata/.tbss.
 void av_symsection(av_module *, av_str name, av_str section);
 // Define name as another name for target (a function or data defined in
-// this module), as GNU C's alias attribute.
+// this module), as GNU C's alias attribute. name must not be defined
+// already; target must be defined by the time the module is output.
 void av_alias(av_module *, av_str name, av_str target);
 
 typedef struct av_error av_error;
@@ -263,7 +299,17 @@ struct av_error {
     int32_t   inst;  // instruction number within the function, -1 if none
     int32_t   line;  // source line from av_loc, 0 if none
 };
-// All errors so far, oldest first; null when there are none.
+// All errors so far, oldest first; null when there are none. A bad call
+// adds an error and returns a harmless value: AV_I8 for a type, a dummy
+// value of a fitting type, a function or data object detached from the
+// module (a second definition of a name, say). When the module's arena
+// runs out, one "out of memory" error is added and every later call on
+// the module does nothing. When an output function's arena runs out, that
+// call returns null and adds the same error in place of any it found; as
+// with any error, the module cannot be output after that. Some errors are found only at output: a construct never
+// closed with av_end, a function whose end is reachable without av_ret, a
+// static symbol used but never defined, an alias of an undefined symbol,
+// operations the target lacks.
 av_error *av_errors(av_module *);
 
 // ----------------------------------------------------------------------
@@ -271,16 +317,24 @@ av_error *av_errors(av_module *);
 // ----------------------------------------------------------------------
 
 // Global data is built item by item, packed with no padding between
-// items (use av_dzero for padding). Data that is all zeros goes to .bss.
+// items (use av_dzero for padding). Data that is all zeros goes to .bss
+// (.tbss for AV_TLS), AV_RDONLY data to .rodata, the rest to .data. flags
+// are added to the symbol's (see av_symflags). Defining a name twice is an
+// error; the second av_global then returns an object whose items go
+// nowhere. The av_d functions take a null av_data and do nothing.
 typedef struct av_data av_data;
 av_data *av_global(av_module *, av_str name, int32_t flags);
-void av_dalign(av_data *, int32_t align);   // default 8
+void av_dalign(av_data *, int32_t align);   // default 8; up to 4096
+// An integer of the type's size (I128: sign-extended to 16 bytes), little
+// endian; a float of type F32, F64 or F80 (16 bytes, the last 6 zero).
 void av_dint(av_data *, av_type, int64_t);
 void av_dfloat(av_data *, av_type, double);
 void av_dfloat80(av_data *, uint64_t significand, uint16_t signexp);  // 16 bytes
 void av_dbytes(av_data *, void const *, ptrdiff_t);
 void av_dzero(av_data *, int64_t);
-void av_daddr(av_data *, av_str sym, int64_t addend);  // 8-byte address
+// The 8-byte address of sym plus addend (a relocation: sym may be defined
+// anywhere, here or in another object or library).
+void av_daddr(av_data *, av_str sym, int64_t addend);
 
 // ----------------------------------------------------------------------
 // Functions and values
@@ -288,14 +342,21 @@ void av_daddr(av_data *, av_str sym, int64_t addend);  // 8-byte address
 
 typedef struct av_fn av_fn;
 
-// Values and labels are handles into one function. Handle 0 is "none".
+// Values and labels are handles into one function: using one in another
+// function is an error. Handle 0 is "none".
 typedef struct { int32_t id; } av_val;
 typedef struct { int32_t id; } av_label;
 #define AV_NONE ((av_val){0})
 
-// Start a function. Its body is built by the calls below, in order.
+// Start a function. Its body is built by the calls below, in order, and
+// may be built while other functions of the module are (each av_fn is
+// separate). Every path must end in av_ret, a jump or av_unreachable:
+// reaching the end is an error at output. Defining a name twice is an
+// error (the second av_fn is detached: built but never output).
 av_fn  *av_func(av_module *, av_str name, av_type ret);
-// The next parameter. Parameters are variables (av_set works on them).
+// The next parameter. Scalar parameters are variables (av_set works on
+// them); an aggregate parameter is an aggregate value (see av_load).
+// AV_VALIST cannot be a parameter: pass its address.
 av_val  av_param(av_fn *, av_type);
 // The function takes "..." after its parameters.
 void    av_variadic(av_fn *);
@@ -303,43 +364,56 @@ void    av_variadic(av_fn *);
 // callers pass with av_callc, in r10 as gcc does (x18 on AArch64).
 av_val  av_chain(av_fn *);
 
-av_val  av_int(av_fn *, av_type, int64_t);    // integer constant
+// An integer constant, truncated to the type.
+av_val  av_int(av_fn *, av_type, int64_t);
 av_val  av_float(av_fn *, av_type, double);   // F32, F64 or F80 constant
 // An F80 constant from its bits: 64-bit significand, sign and exponent.
 av_val  av_float80(av_fn *, uint64_t significand, uint16_t signexp);
 av_val  av_sym(av_fn *, av_str name);         // address of a symbol (PTR)
-av_val  av_string(av_fn *, av_str);           // address of a 0-terminated copy
+// The address of a 0-terminated copy of the bytes, in read-only data.
+av_val  av_string(av_fn *, av_str);
 
-// A variable: a value that can be assigned any number of times, from any
-// block. Reading one before it is assigned gives an unspecified value.
-// Every value except constants can be assigned with av_set.
+// A variable of a scalar or vector type: a value that can be assigned any
+// number of times, from any block. Reading one before it is assigned gives
+// an unspecified value. av_set assigns to a variable or a scalar
+// parameter (it also takes the scalar result of an instruction, but not a
+// constant or an address made from av_sym, av_string or av_local); the
+// types must match, except that PTR and I64 mix.
 av_val  av_var(av_fn *, av_type);
 void    av_set(av_fn *, av_val var, av_val);
 // From here on the variable's value is unspecified (as a C local is each
 // time its declaration is reached): the optimizer need not keep the old one.
 void    av_undef(av_fn *, av_val var);
 
-// A stack object for the duration of the call; returns its address. Use
-// it for aggregates and anything whose address is taken.
+// A stack object for the duration of the call; returns its address (a
+// PTR that is not a variable). Use it for aggregates and anything whose
+// address is taken. Its alignment is at least 8 and at most 16.
 av_val  av_local(av_fn *, av_type);
-// Stack memory allocated at run time, freed on return. size is I64.
+// Stack memory allocated at run time, freed on return. size is any
+// integer type (taken as unsigned); align a power of two up to 16.
 av_val  av_alloca(av_fn *, av_val size, int32_t align);
 // Save the stack position, and later free every av_alloca made since
 // (for C's variable length arrays, which die at the end of their block).
 av_val  av_stacksave(av_fn *);
 // The frame address of this function (level 0) or of a caller up the
-// rbp chain, and the return address of that frame.
+// frame pointer chain (rbp, x29), and the return address of that frame,
+// as gcc's __builtin_frame_address and __builtin_return_address.
 av_val  av_frameaddr(av_fn *, int32_t level);
 av_val  av_retaddr(av_fn *, int32_t level);
 void    av_stackrestore(av_fn *, av_val saved);
 
 // Name a value for av_dump and the debugger.
 void    av_name(av_fn *, av_val, av_str);
+// A value's type; AV_VOID for a bad handle.
 av_type av_typeof(av_fn *, av_val);
 
-// Arithmetic. Operands have the same type (PTR and I64 mix, giving PTR).
-// Integer division by zero and overflow are undefined, as in C. Shift
-// counts are reduced modulo the width (32 for types up to I32, else 64).
+// Arithmetic. Operands have the same type, except that PTR and I64 mix:
+// add and sub then give PTR, the others I64, and PTR - PTR gives I64.
+// Shift operands may be any two integer types; the result has the first
+// one's. Integer division by zero and overflow are undefined, as in C.
+// Shift counts are reduced modulo the width (32 for types up to I32, else
+// 64). On floats only add, sub, mul, div, neg, min, max and the float
+// operations below are defined.
 av_val av_add(av_fn *, av_val, av_val);
 av_val av_sub(av_fn *, av_val, av_val);
 av_val av_mul(av_fn *, av_val, av_val);
@@ -362,7 +436,7 @@ av_val av_clz(av_fn *, av_val);
 av_val av_popcount(av_fn *, av_val);
 av_val av_bswap(av_fn *, av_val);
 // Minimum and maximum: signed integers or floats (as C's fmin and fmax: a
-// NaN operand gives the other one), and unsigned integers.
+// NaN operand gives the other one), and unsigned integers. Not on I128.
 av_val av_min(av_fn *, av_val, av_val);
 av_val av_max(av_fn *, av_val, av_val);
 av_val av_umin(av_fn *, av_val, av_val);
@@ -398,7 +472,9 @@ av_val av_usubo(av_fn *, av_val, av_val, av_val *ovf);
 av_val av_umulo(av_fn *, av_val, av_val, av_val *ovf);
 
 // Comparisons give I32 0 or 1. On floats the ordered ones (eq, lt, le,
-// gt, ge) are false when either side is NaN, and ne is true, as in C.
+// gt, ge) are false when either side is NaN, and ne is true, as in C. The
+// unsigned ones are for integers and pointers only, ORD and UNO for floats
+// only.
 enum {
     AV_EQ, AV_NE, AV_LT, AV_LE, AV_GT, AV_GE,  // signed or float
     AV_ULT, AV_ULE, AV_UGT, AV_UGE,            // unsigned
@@ -424,7 +500,8 @@ av_val av_cast(av_fn *, av_type, av_val);
 av_val av_ucast(av_fn *, av_type, av_val);
 av_val av_bitcast(av_fn *, av_type, av_val);
 
-// Vectors. The operations above work lane by lane on vector values of one
+// Vectors (x86-64 Linux only; elsewhere a vector value is an error at
+// output). The operations above work lane by lane on vector values of one
 // type, each lane an integer of its type's width (I8, I16, I32 and I64
 // lanes signed, U8 and U16 unsigned, but unsigned in the u forms) or a
 // float:
@@ -479,17 +556,18 @@ av_val av_select(av_fn *, av_val mask, av_val a, av_val b);
 // whatever av_cpu says: the caller knows the CPU has it.
 av_val av_x86(av_fn *, av_str insn, av_type t, int32_t n, av_val const *args, int32_t imm);
 
-// Memory. Loading an aggregate type gives an aggregate value: a copy,
-// which can be stored, passed, returned, or loaded from with av_field.
-// The volatile forms are never removed, merged or moved by the optimizer.
+// Memory. addr is a PTR or I64. Loading an aggregate type gives an
+// aggregate value: a copy, which can be stored, passed or returned, and
+// whose address av_addrof gives. The volatile forms are never removed,
+// merged or moved by the optimizer.
 av_val av_load(av_fn *, av_type, av_val addr);
 void   av_store(av_fn *, av_val addr, av_val);
 av_val av_vload(av_fn *, av_type, av_val addr);
 void   av_vstore(av_fn *, av_val addr, av_val);
-// With an alias class (1 to 255): the caller promises that accesses of
-// two different nonzero classes never touch the same memory (C's
-// effective type rule: an int and a float, say). Class 0 is what the
-// plain forms use: it may overlap anything.
+// With an alias class (1 to 255; only the low 8 bits are kept): the
+// caller promises that accesses of two different nonzero classes never
+// touch the same memory (C's effective type rule: an int and a float,
+// say). Class 0 is what the plain forms use: it may overlap anything.
 av_val av_loadc(av_fn *, av_type, av_val addr, int32_t cls);
 void   av_storec(av_fn *, av_val addr, av_val, int32_t cls);
 
@@ -497,26 +575,36 @@ void   av_storec(av_fn *, av_val addr, av_val, int32_t cls);
 // av_atomic does a read-modify-write and returns the old value;
 // av_cmpxchg stores desired if the value equals expected and returns the
 // old value (compare it with expected for success). av_aload and
-// av_astore are atomic loads and stores of integers and pointers up to 8
-// bytes. Atomics are never removed or moved by the optimizer.
+// av_astore are atomic loads and stores. All of them take integers and
+// pointers up to 8 bytes (not I128). Atomics are never removed or moved
+// by the optimizer. On AArch64 they are LDAXR/STLXR loops, LDAR and STLR.
 enum { AV_AXCHG, AV_AADD, AV_ASUB, AV_AAND, AV_AOR, AV_AXOR, AV_ANAND };
 av_val av_atomic(av_fn *, int32_t op, av_val addr, av_val v);
 av_val av_cmpxchg(av_fn *, av_val addr, av_val expected, av_val desired);
 av_val av_aload(av_fn *, av_type, av_val addr);
 void   av_astore(av_fn *, av_val addr, av_val);
 void   av_fence(av_fn *);
-// Address of field i of the aggregate of type t at addr.
+// Address of field i of the struct or union of type t at addr, or of
+// element i of the array (or vector) type t.
 av_val av_field(av_fn *, av_val addr, av_type t, int32_t i);
-// Address of element i (any integer type) in an array of elem at addr.
+// Address of element i (any integer type, sign-extended) in an array of
+// elem at addr.
 av_val av_index(av_fn *, av_val addr, av_type elem, av_val i);
-// Copy an object of type t from src to dst (both addresses).
+// Copy an object of type t from src to dst (both addresses). With
+// AV_VALIST it is C's va_copy.
 void   av_copy(av_fn *, av_val dst, av_val src, av_type t);
-// Address of an aggregate value's storage (of a vector value: of a copy).
+// Address of an aggregate value's storage (from av_load, av_param,
+// av_call or av_vaarg), valid for the rest of the call; of a vector value:
+// of a copy.
 av_val av_addrof(av_fn *, av_val agg);
 
 // Calls. callee is any address: av_sym(f, name) or a pointer value. The
 // argument types are the types of the values passed; aggregates are
-// passed by value as C does. AV_ARGS(a, b, ...) expands to "n, array".
+// passed by value as C does. When the callee is variadic, pass the
+// arguments as C's default promotions leave them (F64 for a float, I32 for
+// the small types): anvil does not know the callee's parameters. ret is
+// AV_VOID for none (the result is then AV_NONE). AV_ARGS(a, b, ...)
+// expands to "n, array".
 av_val av_call(av_fn *, av_val callee, av_type ret, int32_t n, av_val const *args);
 // A call that also passes a static chain (see av_chain).
 av_val av_callc(av_fn *, av_val callee, av_val chain, av_type ret, int32_t n, av_val const *args);
@@ -536,7 +624,9 @@ av_val av_callc(av_fn *, av_val callee, av_val chain, av_type ret, int32_t n, av
 // outputs. An output is a variable, or an address for "=m". x87 inputs
 // are pushed (st(1) first); an input the asm pops is a clobber ("st",
 // "st(1)") or matches an output. clobbers is GNU's list ("memory", "cc",
-// register names); every register may be clobbered anyway. x86-64 only.
+// register names); every register may be clobbered anyway. At most 30
+// operands. x86-64 only (Linux and Windows); on AArch64 it is an error.
+// An instruction the assembler does not know is an error at output.
 typedef struct { av_str constraint; av_val val; } av_asmop;
 void av_inlineasm(av_fn *, av_str text, int32_t nout, av_asmop const *out,
                   int32_t nin, av_asmop const *in, av_str clobbers);
@@ -545,15 +635,22 @@ void av_inlineasm(av_fn *, av_str text, int32_t nout, av_asmop const *out,
 void av_inlineasmgoto(av_fn *, av_str text, int32_t nout, av_asmop const *out, int32_t nin,
                       av_asmop const *in, av_str clobbers, int32_t nlabels, av_label const *labels);
 
-// Variadic functions: ap is the address of an AV_VALIST object. av_vaarg
-// takes scalars and aggregates (passed by value as C does).
+// Variadic functions: ap is the address of an AV_VALIST object (from
+// av_local). av_vastart is an error in a function without av_variadic.
+// av_vaarg takes scalars and aggregates (passed by value as C does); ask
+// for the promoted type (F64, not F32; I32, not I8). va_end needs no call;
+// va_copy is av_copy of AV_VALIST.
 void   av_vastart(av_fn *, av_val ap);
 av_val av_vaarg(av_fn *, av_type, av_val ap);
 
 // Control flow, raw. A label marks a place in the code; av_place puts it
-// at the current position (the code before falls through to it).
-// Instructions after a jump or return and before the next label are
-// unreachable and dropped.
+// at the current position (the code before falls through to it). Placing
+// a label twice is an error. Instructions after a jump or return and
+// before the next label are unreachable and dropped. Conditions are any
+// integer or pointer value, true when nonzero. av_jumptable jumps to the
+// label of the case equal to the value (cases taken in the value's type;
+// duplicates are an error), else to dflt; with many dense cases it is a
+// table. av_unreachable marks a place control never reaches.
 av_label av_newlabel(av_fn *);
 void     av_place(av_fn *, av_label);
 void     av_jmp(av_fn *, av_label);
@@ -571,8 +668,11 @@ void     av_unreachable(av_fn *);
 //
 // av_loop repeats until av_break. av_next, optional, starts the loop's
 // step: av_continue jumps there (else to the top). Switch cases fall
-// through as in C; av_break leaves the switch. Raw labels and jumps may
-// be mixed in freely.
+// through as in C; av_break leaves the innermost loop or switch, and
+// av_breakif(f, c) is av_if(f, c); av_break(f); av_end(f). av_continue
+// and av_continueif go to the innermost loop. Without av_default a value
+// matching no case leaves the switch. Raw labels and jumps may be mixed in
+// freely. A construct never closed is an error at output.
 void av_if(av_fn *, av_val cond);
 void av_else(av_fn *);
 void av_loop(av_fn *);
@@ -594,9 +694,10 @@ void av_continueif(av_fn *, av_val cond);
 void av_srcfile(av_module *, av_str path);
 void av_loc(av_fn *, int32_t line, int32_t col);
 
-// The code from here to the next label rarely runs (an error path, say):
-// optimized code lays it out after the function's other code, with what
-// only it leads to.
+// The current block (from the last label, or structured construct, to the
+// next) rarely runs (an error path, say): optimized code lays it out after
+// the function's other code, with what only it leads to. No effect in the
+// function's entry block.
 void av_cold(av_fn *);
 
 // ----------------------------------------------------------------------
@@ -606,7 +707,11 @@ void av_cold(av_fn *);
 // How the debugger shows values: named scalar types, typed pointers,
 // arrays, records with named fields, typedefs. Values without one show as
 // their anvil type. A record is created empty and its fields added after,
-// so records can point to themselves.
+// so records can point to themselves; size is its size in bytes. Field
+// offsets are in bytes; bitwidth 0 for a field that is not a bit-field,
+// else its width at bitoffset bits past offset. A bad av_dtype (0 where
+// one is needed, or out of range) is an error; av_dt_pointer takes it as
+// void, and av_dt_value and av_dt_return ignore it.
 typedef int32_t av_dtype;   // 0 is none
 av_dtype av_dt_scalar(av_module *, av_str name, av_type);
 av_dtype av_dt_pointer(av_module *, av_dtype target);   // target 0: void *
@@ -623,27 +728,39 @@ void     av_dt_global(av_module *, av_str sym, av_dtype);   // a global variable
 // Output
 // ----------------------------------------------------------------------
 
-// A readable listing of the module, for debugging.
+// Output functions compile the module (optimizing it at its level) and
+// allocate what they return from the arena they are given. They return a
+// null string or pointer when they find errors (see av_errors). av_object,
+// av_link, av_image_new and the JIT do not run at all while the module
+// has errors.
+
+// A readable listing of the module, for debugging; it runs even when the
+// module has errors. Its format may change.
 av_str av_dump(av_arena *, av_module *);
 
-// An ELF relocatable object (.o), or a null string on error.
+// A relocatable object: ELF (.o), or COFF for Windows.
 av_str av_object(av_arena *, av_module *);
 
 // GNU assembler source for an ELF relocatable object: obj (from anvil or
 // gcc), or the module's own object when obj is a null string. Sections,
 // symbols and data as directives; each instruction as its bytes (.byte)
 // with its AT&T text in a comment, and relocations as .reloc directives,
-// so "as" assembles it back to the same object. x86-64 only. A null
-// string on error (a bad object: see av_errors).
+// so "as" assembles it back to the same object. The module's target must
+// be x86-64 Linux, even when obj is given. A null string on error (a bad
+// object: see av_errors).
 av_str av_listing(av_arena *, av_module *, av_str obj);
 
 // An executable. Inputs are the module plus any ELF relocatable objects
-// given (from gcc, say). Symbols still undefined after that are imported
-// from shared libraries: libc.so.6 unless libs are given. With no
-// imports the result is a static executable. Unless entry is given, a
-// built-in _start calls main(argc, argv, envp) and exits with its result
-// (through __libc_start_main when linked dynamically). For AArch64 only
-// static executables, with a _start that also sets up thread-local storage.
+// and ar archives given (from gcc, say; archive members are pulled in as
+// they define what is still undefined). Symbols still undefined after
+// that are imported from shared libraries: libc.so.6 unless libs are
+// given. With no imports (and no libs) the result is a static executable.
+// Executables are not position-independent; they load at 0x400000.
+// Unless entry is given, a built-in _start calls main(argc, argv, envp)
+// and exits with its result (through __libc_start_main when linked
+// dynamically); main must be defined. opt may be null for the defaults.
+// For AArch64 only static executables, with a _start that also sets up
+// thread-local storage.
 //
 // Windows (AV_X86_64_WIN): objs are COFF objects, archives (static
 // libraries and import libraries: mingw's libkernel32.a, libmsvcrt.a and
@@ -682,12 +799,15 @@ typedef struct {
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
-// Load the module (and extra objects) into memory that the caller maps,
-// for running in process. av_image_new lays it out; then the caller maps
-// size bytes at a page-aligned address and calls av_image_place, which
-// fills the memory. The first textsize bytes are code (make them
-// executable); the rest is data (keep it writable). resolve looks up
-// names the image does not define; it returns null if unknown.
+// Load the module (and extra ELF objects and archives) into memory that
+// the caller maps, for running in process; the JIT is built on this.
+// av_image_new lays it out; then the caller maps size bytes at a
+// page-aligned address and calls av_image_place, which fills the memory
+// and applies relocations for that address. The first textsize bytes are
+// code (make them executable); the rest is data (keep it writable).
+// resolve looks up names the image does not define; it returns null if
+// unknown. av_image_sym gives the address of a symbol defined in the
+// image, or null. x86-64 Linux only: other targets are an error.
 typedef void *(*av_resolver)(void *ctx, av_str name);
 typedef struct av_image av_image;
 av_image *av_image_new(av_arena *, av_module *, av_str const *objs,
@@ -702,13 +822,20 @@ void     *av_image_sym(av_image *, void *mem, av_str name);
 // Free it with av_freechain.
 av_arena av_newarena(ptrdiff_t blocksize);
 
-// Write data to a file, executable if exec. Returns 0 on failure.
+// Write data to a file, executable (mode 0755) if exec. Returns 0 on
+// failure.
 int32_t av_writefile(char const *path, av_str data, int32_t exec);
 // Read a whole file into the arena; a null string on failure.
 av_str  av_readfile(av_arena *, char const *path);
 
-// Compile and load the module with mmap. resolve defaults to dlsym. Null
-// on error (see av_errors).
+// Compile and load the module with mmap (x86-64 Linux only), with extra
+// ELF objects and archives for av_jit_objs. resolve defaults to dlsym
+// over the program and its libraries. Null on error (see av_errors).
+// Thread-locals get a block per thread, made on first use and freed at
+// thread exit; unwind information is registered with the unwinder and
+// debug information with gdb's JIT interface. The JIT and the code stay
+// valid until av_jit_free, which unmaps the code (memory from the arena
+// stays the arena's).
 typedef struct av_jit av_jit;
 av_jit *av_jit_new(av_arena *, av_module *, av_resolver, void *ctx);
 av_jit *av_jit_objs(av_arena *, av_module *, av_str const *objs,
@@ -716,14 +843,18 @@ av_jit *av_jit_objs(av_arena *, av_module *, av_str const *objs,
 void   *av_jit_sym(av_jit *, av_str name);           // data or code
 void  (*av_jit_fn(av_jit *, av_str name))(void);     // code
 void    av_jit_free(av_jit *);
-// Run the image's constructors (.init_array), or with fini its
-// destructors (.fini_array, in reverse); the JIT runs neither by itself.
+// Run the image's constructors (.preinit_array, then .init_array), or
+// with fini its destructors (.fini_array, in reverse); the JIT runs
+// neither by itself.
 void    av_jit_ctors(av_jit *, int32_t fini);
 // Print every error to stderr; returns how many there were.
 int32_t av_printerrors(av_module *);
-// The av_cpu features this machine has.
+// The av_cpu features this machine has (0 when anvil was not built by gcc
+// or clang).
 int32_t av_hostcpu(void);
-// av_threads on pthreads: n threads (0: one per processor).
+// av_threads on pthreads: n threads (0: one per processor; at most 64;
+// below 2: one thread, as av_threads(m, 0)). Threads are made for each
+// output call and joined before it returns.
 void av_hostthreads(av_module *, int32_t n);
 #endif
 

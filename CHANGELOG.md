@@ -1,0 +1,112 @@
+# Changelog
+
+Versions before 1.0 promise no compatibility. From 1.0 on, the promise in
+`anvil.h` (next to `ANVIL_VERSION`) holds: within a major version names
+and values keep their meaning and minor versions only add.
+
+## 0.9.0 (2026-12-02): the 1.0 candidate
+
+The `gaps` branch, from 0.1.0 (`known-good`) through b14d00f.
+
+Added:
+
+- An AArch64 Linux target (`av_target(m, AV_AARCH64)`): AAPCS64, an
+  AArch64 encoder and code generator behind the shared optimizer and
+  allocator, ELF objects and static executables, thread-locals through
+  `tpidr_el0`, LDAXR/STLXR atomics. avcc `-target aarch64-linux-gnu`.
+- A Windows x64 target (`AV_X86_64_WIN`): the Win64 ABI as mingw-w64 has
+  it, COFF objects with `.pdata`/`.xdata`, and a PE linker for
+  executables and DLLs (import libraries, DLL exports, TLS, base
+  relocations, constructors, a built-in entry). avcc
+  `-target x86_64-windows-gnu` with mingw-w64's headers and libraries.
+- Vector values: `av_vector` types of 16 and 32 bytes in xmm and ymm
+  registers, the arithmetic, comparisons and conversions lane by lane,
+  `av_vconst`, `av_splat`, `av_lane`, `av_setlane`, `av_shuffle`,
+  `av_select`, and `av_x86` for single SSE and AVX instructions. avcc
+  compiles gcc's `<immintrin.h>` (SSE to AVX2, FMA, AES, PCLMUL).
+- `av_cpu` and `av_hostcpu`: CPU features beyond SSE2 (popcnt, SSE4.1,
+  LZCNT, BMI2, AVX, AVX2, FMA, SSE3, SSSE3, SSE4.2); avcc `-march=` and
+  `-m` flags set them.
+- Overflow-checked arithmetic (`av_addo`, `av_subo`, `av_mulo` and the
+  unsigned forms); `av_min`, `av_max`, `av_umin`, `av_umax`; float
+  `av_sqrt`, `av_fabs`, `av_floor`, `av_ceil`, `av_trunc`, `av_round`,
+  `av_rint`, `av_copysign`, `av_fma`.
+- `av_cold`: rarely run blocks laid out after the rest of the function.
+- Alias classes: `av_loadc` and `av_storec` (avcc: C's effective types
+  at `-O2`, `-fno-strict-aliasing`).
+- `av_threads` and `av_hostthreads`: optimization and code generation on
+  worker threads, with output identical to one thread. Modules compile
+  and load in parallel threads race-free.
+- `av_listing`: a built-in x86-64 disassembler that turns ELF objects into
+  GNU assembler source assembling back to the same object; avcc `-S`.
+- Linker: copy relocations, canonical PLT entries, GOTPCRELX relaxation,
+  `.hash`, `__dso_handle`, `av_linkopts.asneeded`, shared libraries
+  (`av_linkopts.shared`, `soname`, `av_pic`), static links against
+  glibc's `libc.a` (IFUNC, static TLS).
+- JIT: debug information registered with gdb through its JIT interface;
+  the host's extern thread-locals.
+- DWARF location lists for variables in optimized code.
+- `ANVIL_VERSION_MAJOR`, `_MINOR`, `_PATCH` and the compatibility promise.
+- avcc: MSVC `__asm` blocks, `__builtin_setjmp`, `__has_builtin`, more
+  builtins, file-scope asm and `.s` files for every target,
+  `__AVCC__`/`__AVCC_MINOR__`.
+
+Changed:
+
+- The optimizer: scalar replacement of stack slots, small memcpy/memset
+  as loads and stores, load CSE and store forwarding, promotion of loop
+  memory to registers, jump threading, loop rotation, tail duplication of
+  dispatch blocks, inlining of static functions called once and of
+  callees with structure parameters, division by constants as
+  multiplication.
+- The code generator: loads folded into ALU operations, compares and
+  float arithmetic; `lea` for three-address adds; frame pointer omission
+  at level 2 without debug information; caller-saved registers kept
+  across calls when cheaper than memory; RDX and R11 allocatable;
+  live-range splitting around loops under register pressure.
+- `av_symflags` replaces a symbol's flags; unknown bits are an error.
+- Compile time: liveness, SCCP and known bits made scalable (sqlite3.c at
+  `-O2` compiles in fewer instructions than with 0.1.0).
+
+Fixed:
+
+- Scalar replacement widened narrow stores by the wrong sign (Redis at
+  `-O2`).
+- `x - c` rewritten as `x + -c` took the constant's type (mbedtls at
+  `-O2`).
+- Phis with an undefined operand, jump threading through inline asm,
+  unsigned widening of small types, cast contracts, and a race in
+  threaded code generation over vector constants.
+- The JIT read the host's extern thread-locals wrongly.
+- avcc: cleanup attributes, designated initializers, flexible array
+  members of static objects, VLAs left by `goto`, `-g` records reached
+  through typedef'd pointers, file-scope asm failures, intrinsics
+  advertised where avcc has none.
+
+In progress: a WebAssembly (wasm32) target.
+
+## 0.1.0 (2026-11-25)
+
+The first version (`master`, tagged `known-good`).
+
+- The API: arenas, modules, types (integers to I128, F32, F64, the x87
+  F80, pointers, structs, unions, arrays, complex), values, variables,
+  stack slots, labels and structured control flow, calls of every
+  shape, varargs, a static chain for nested functions, inline assembly
+  with GCC constraints and asm goto, atomics, `av_stacksave`,
+  `av_frameaddr`, vectors as aggregates, named sections, aliases,
+  constructors, thread-locals, debug types.
+- An x86-64 code generator for the System V ABI with a linear-scan
+  register allocator, and an SSA optimizer (`av_optlevel`: SCCP, copy
+  propagation, value numbering, LICM, DCE, inlining, tail calls at level
+  2).
+- ELF objects; a linker for static and dynamic executables (GOT, PLT,
+  DT_NEEDED, symbol versions, `.eh_frame_hdr`), reading gcc's objects and
+  `.a` archives; a JIT with thread-locals and unwind registration; DWARF
+  line tables, functions, variables and types.
+- Errors recorded, never fatal; arenas for all memory; no libc in the
+  core.
+- Tests: QBE's suite through a translator, random ABI and program tests
+  against gcc, the encoder against GNU as, AFL fuzzers, gdb sessions.
+- avcc, a C compiler from cparse and anvil, building real projects
+  (SQLite, Lua, zlib, Redis and more; see `cc/CORPUS.md`).
