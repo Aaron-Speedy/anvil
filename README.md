@@ -15,7 +15,79 @@ either structured (if, loop, switch) or plain labels and jumps. The
 optimizer builds SSA form internally; the API never shows it.
 
 It's written in C99, allocates only from arenas you give it, and needs
-nothing from libc in the core. The API is documented in `anvil.h`.
+nothing from libc in the core. The API is documented in `anvil.h`, and
+`docs/guide.md` walks through it. `CHANGELOG.md` has the history.
+A WebAssembly target (wasm32) is in progress.
+
+## Quick start
+
+anvil is the one file `anvil.h`. In exactly one C file of your program,
+define `ANVIL_IMPLEMENTATION` before including it; elsewhere include it
+plain. Define `ANVIL_HOSTED` too (in every file) for the JIT, file I/O
+and the malloc-backed arena. The examples build with any C99 compiler:
+
+    cd examples
+    cc -o fact fact.c && ./fact      JIT: prints 10! = 3628800
+    cc -o hello hello.c && ./hello   writes a.out, dynamically linked
+    ./a.out world                    hello, world
+    cc -o point point.c && ./point   writes point.o, for gcc to link
+
+The hosted layer uses `mmap`, `dlsym` and pthreads; with glibc 2.34 or
+later they are in libc, older systems need `-ldl -lpthread`.
+
+### avcc
+
+avcc needs [cparse](../cparse) checked out next to anvil (it includes
+`../../cparse/cparse.h` from `cc/`), or the path given with
+`-DAVCC_CPARSE='"path/cparse.h"'`:
+
+    cc -O2 -o avcc cc/avcc.c -lm
+    ./avcc -O2 -o prog main.c util.c
+    ./avcc -run prog.c arg1 arg2
+
+It takes gcc's common flags and ignores the warning and code generation
+flags it does not know:
+
+- `-c`, `-S` (a listing: GNU as source, x86-64 Linux only), `-E`, `-o`,
+  `-r` (through the target's `ld`), `-shared`, `-fPIC`, `-static`
+  (anvil's linker with the C library's archives), `-nostdlib`,
+  `-nostartfiles`, `-run file args...` (JIT, x86-64 Linux only);
+- `-O0`, `-O1`, `-O2` (any other `-O` is `-O2`), `-g`;
+- `-I`, `-D`, `-U`, `-include`, `-isystem`, `-iquote`, `-std=`, `-x`,
+  `-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MP`, `-Wp,-MD,file`;
+- `-L`, `-l`, `-Wl,--as-needed`, `-Wl,--no-as-needed`, `-Wl,-soname,x`;
+- `-march=native`, `-march=x86-64-v2` and `-v3`, `-mpopcnt`, `-msse4.1`,
+  `-mavx2`, `-mfma` and the like, and their `-mno-` forms (`av_cpu`);
+- `-ffreestanding`, `-fno-builtin`, `-fno-strict-aliasing`;
+- `-target T` or `--target=T`: `x86_64-linux-gnu` (the default),
+  `aarch64-linux-gnu` (also `-march=armv8-a`), `x86_64-windows-gnu`
+  (also `x86_64-w64-mingw32`);
+- `--version`, `-dumpmachine`, `-dumpversion`, `-dump-ir` (`av_dump`).
+
+Environment:
+
+    AVCC_A64CC    the AArch64 C compiler driver, for .s/.S files, file-scope
+                  asm and -r (default: clang --target=aarch64-linux-gnu)
+    AVCC_WINCC    the mingw-w64 gcc, for headers, predefined macros,
+                  libraries and assembly (default: x86_64-w64-mingw32-gcc)
+    AVCC_THREADS  threads for optimization and code generation (default:
+                  one per processor; the output is the same)
+    AVCC_TIME     print the time each phase takes
+
+What each target supports, in anvil and through avcc:
+
+| | x86-64 Linux | AArch64 Linux | x86-64 Windows |
+|---|---|---|---|
+| objects | ELF | ELF | COFF |
+| executables | static, dynamic | static | PE32+ |
+| shared libraries | yes | no | DLLs |
+| JIT, `avcc -run` | yes | no | no |
+| inline assembly | yes | no | yes |
+| `long double` | x87 | no | x87 |
+| vector values, x86 intrinsics | yes | no | no |
+| listings, `avcc -S` | yes | no | no |
+| debug information | DWARF | DWARF | DWARF in objects |
+| C library for avcc | the system's | none (freestanding) | mingw-w64 |
 
 ## Example
 
@@ -262,18 +334,19 @@ kernel32, winpthreads, libgcc, and `-l` ones); `-shared` makes a DLL:
 
 ## Limits
 
-- Two targets, both Linux ELF: x86-64 (System V ABI) and AArch64
-  (AAPCS64). On AArch64: no JIT (it runs on the host, x86-64), static
-  executables only (no dynamic linking or shared libraries), no inline
-  assembly, no `long double` (`AV_F80` is an error: AArch64's is IEEE
-  quad), no constructors run by anvil's own `_start`, conditional branches
-  within a function's first megabyte of reach (a larger function is an
-  error), and avcc keeps cparse's `sizeof(va_list)` (24, not 32).
+- Three targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64)
+  and x86-64 Windows (Win64). WebAssembly is in progress. On AArch64: no
+  JIT (it runs on the host, x86-64), static executables only (no dynamic
+  linking or shared libraries), no inline assembly, no `long double`
+  (`AV_F80` is an error: AArch64's is IEEE quad), no constructors run by
+  anvil's own `_start`, conditional branches within a function's first
+  megabyte of reach (a larger function is an error), and avcc keeps
+  cparse's `sizeof(va_list)` (24, not 32).
 - On Windows: no JIT, no debug information in anvil's own executables
   (COFF objects carry DWARF for mingw's ld), data in DLLs only through
   `__imp_` pointers (no auto-import), destructors run when main returns
   (not from `exit`), a console subsystem, and the module's own exports
-  only in DLLs. avcc cannot run assembly files for Windows.
+  only in DLLs.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by
