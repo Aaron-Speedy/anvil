@@ -6934,6 +6934,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
         return system(cmd) != 0;
     }
+    int ncomp = nob;   // objects compiled here, before the given ones (wasm32)
     for (int i = 0; i < objs.n; i++) {
         objbytes[nob] = av_readfile(&aa, objs.v[i]);
         if (!objbytes[nob++].data) {
