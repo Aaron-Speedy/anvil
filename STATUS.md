@@ -42,6 +42,12 @@ new file in build/, mv over; the previous one stays as build/avcc.prev).
   (typedef struct N *P; struct N { P next; }) failed in av_dt_field;
   the record is now made before the pointer. Debug record names are the
   tag alone (gdb printed "struct struct N"); anonymous ones have none.
+- SIMD: avcc implements no intrinsics, and now advertises none on any
+  target (AArch64 had __ARM_NEON from clang; x86 already had no __SSE__,
+  and __has_builtin of __builtin_ia32_* is now 0). Code that uses
+  intrinsics anyway (stb_image on x86-64 and AArch64 always does) gets
+  one error that names the way out (STBI_NO_SIMD), not one per intrinsic.
+  Intrinsics proper are the unmerged gaps-simd branch's work.
 - cparse warnings that avcc makes fatal (member access on an incomplete
   type, unknown type name, ...) print as error:, not warning:.
 - Known interop caveat (unchanged): avcc compiles with -mno-sse, so

@@ -7,6 +7,7 @@
 # - a file-scope asm that does not assemble fails the compile: exit
 #   status 1 and no object
 # - -g on a self-referential record through a typedef'd pointer
+# - no SIMD predefined; SIMD intrinsics are one clear error
 # - an error is labelled error: (promoted cparse warnings too)
 # - __has_builtin is true for every builtin avcc's builtin() tests for
 AVCC=$(realpath "$1")
@@ -85,6 +86,16 @@ done
 # -g: a record first reached through a typedef'd pointer it contains
 printf 'typedef struct N *P;\nstruct N { P next; };\nint f(P n) { return n->next != 0; }\n' > rec.c
 $AVCC -g -c -o x.o rec.c > err 2>&1 && pass=$((pass+1)) || { bad "-g rec.c:"; head -3 err; }
+
+# no SIMD advertised (avcc has no intrinsics): no __SSE__/__SSE2__/__MMX__
+# or __ARM_NEON, __has_builtin 0 for them; using one is a single clear error
+printf '#if defined(__SSE__) || defined(__SSE2__) || defined(__MMX__) || defined(__ARM_NEON) || __has_builtin(__builtin_ia32_emms)\n#error SIMD advertised\n#endif\n' > simd.c
+for t in "" "-target aarch64-linux-gnu" "-target x86_64-windows-gnu"; do
+    $AVCC $t -E -o /dev/null simd.c > err 2>&1 && pass=$((pass+1)) || bad "SIMD predefined ($t)"
+done
+printf '#include <emmintrin.h>\nint f(int *p) { __m128i v = _mm_loadu_si128((void *)p); v = _mm_add_epi32(v, v); return _mm_cvtsi128_si32(_mm_packs_epi32(v, v)); }\n' > sse.c
+if $AVCC -c -o x.o sse.c > err 2>&1; then bad "SSE intrinsics compiled"
+else [ "$(grep -c 'error:' err)" = 1 ] && grep -q 'SIMD intrinsics are not supported' err && pass=$((pass+1)) || { bad "SSE intrinsics:"; head -3 err; }; fi
 
 # every builtin avcc tests for by name, __has_builtin has
 sed -n '/^static av_val builtin(cp_node \*e, int \*done)$/,/^}/p' $SRC/cc/avcc.c |

@@ -780,6 +780,7 @@ static void runcleanups(int downto)
     }
 }
 static int returns_twice, nanon;
+static int simderr;   // the unit used a SIMD intrinsic (reported once)
 static int builtin_setjmp;   // the function calls __builtin_setjmp: never inlined
 static cp_type *fnret;
 static cp_node *curfn;
@@ -2572,7 +2573,17 @@ static av_val builtin(cp_node *e, int *done)
             av_val r2 = mathbuiltin(e, name, done);
             if (*done) return r2;
             *done = 1;
-            error(e, "builtin %.*s is not supported", (int)name.len, name.data);
+            if (startswith(name, "__builtin_ia32_") || startswith(name, "__builtin_neon_")) {
+                // SIMD intrinsics (<emmintrin.h>, <arm_neon.h>): one error
+                // per unit that says what to do, not one per intrinsic
+                if (!simderr) error(e, "SIMD intrinsics are not supported (%.*s): avcc compiles without SSE "
+                                    "or NEON and does not define __SSE2__ or __ARM_NEON; build the code's "
+                                    "scalar path (stb_image: STBI_NO_SIMD)", (int)name.len, name.data);
+                else nerrors++;
+                simderr = 1;
+            } else {
+                error(e, "builtin %.*s is not supported", (int)name.len, name.data);
+            }
             return av_int(F, vty(e->ty, e) ? vty(e->ty, e) : AV_I32, 0);
         }
     }
@@ -5727,6 +5738,8 @@ int main(int argc, char **argv)
         // target (AVCC_A64CC: another compiler that reports them)
         push(&ppargs, "--cc");
         push(&ppargs, getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu");
+        push(&ppargs, "-U__ARM_NEON");   // no NEON intrinsics: code takes its scalar paths
+        push(&ppargs, "-U__ARM_NEON_FP");
         if (run || shared) {
             fprintf(stderr, "avcc: -target aarch64 makes objects and static executables (no -run or -shared)\n");
             return 2;
@@ -5737,6 +5750,7 @@ int main(int argc, char **argv)
     ccfg = cfg;
     for (int i = 0; i < srcs.n; i++) {
         curfile = srcs.v[i];
+        simderr = 0;
         CA = cp_newarena((ptrdiff_t)1 << 32);
         if (!CA.beg) CA = cp_newarena((ptrdiff_t)1 << 30);
         char *cabase = CA.beg;
@@ -5750,7 +5764,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "avcc: cannot read %s\n", srcs.v[i]);
             return 1;
         }
-        int bad = 0;
+        int bad = 0, noted = 0;
         for (cp_error *e = U->errors; e; e = e->next) {
             cp_str m = cp_errorstr(&CA, e);
             // cparse guesses at names it does not know (for code with
@@ -5773,6 +5787,11 @@ int main(int argc, char **argv)
                 m = cp_errorstr(&CA, e);
             }
             fprintf(stderr, "%.*s\n", (int)m.len, m.data);
+            if (!noted && (contains(m, "arm_neon.h") || contains(m, "arm_vector_types.h") || contains(m, "intrin.h:"))) {
+                fprintf(stderr, "avcc: note: SIMD intrinsic headers are not supported (avcc defines no "
+                                "__SSE2__ or __ARM_NEON); build the code's scalar path (stb_image: STBI_NO_SIMD)\n");
+                noted = 1;
+            }
             bad = 1;
         }
         if (bad) return 1;
