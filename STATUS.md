@@ -16,12 +16,15 @@ the other libraries is the question). The 100x speed push stays
 deferred; no speed regressions (benchmarks recorded below).
 
 Stabilize
-- [ ] WIP 55a830c: deep.sh passed (maint1: 600 prog seeds, 134 csmith)
-      and run.sh passed on it; reword it into one commit per change
-- [ ] merge gaps-corpus (19 commits: scalar-replacement fix 10e62ed and
-      corpus harnesses) after its tests; one clean corpus run, CORPUS.md
-- [ ] merge gaps-simd (11 commits: vectors, SSE/AVX intrinsics) after
-      its tests; then avcc may advertise SSE2 on x86-64 (stb_image)
+- [x] WIP 55a830c: deep.sh passed (maint1: 600 prog seeds, 134 csmith)
+      and run.sh passed on it; kept as one commit (splitting it would
+      change hashes recorded in this file and the benchmarks)
+- [x] merge gaps-corpus (19 commits: scalar-replacement fix 10e62ed and
+      corpus harnesses) after its tests (84ddbdf)
+- [ ] one clean corpus run (redis, libxml2 again first), CORPUS.md tables
+- [x] merge gaps-simd (11 commits: vectors, SSE/AVX intrinsics) after
+      its tests (081261e; rodata race fixed); avcc advertises SSE2 on
+      x86-64 Linux (stb_image's SSE2 path)
 - [ ] x86-64 Linux, AArch64 Linux, x86-64 Windows, JIT, ELF/PE linkers,
       threads: known gaps listed and closed or documented
 WebAssembly (wasm32)
@@ -37,8 +40,9 @@ WebAssembly (wasm32)
 - [ ] tests: progen/abigen vs clang --target=wasm32, language tests,
       corpus programs where feasible; anvil itself built as WASM
 API 1.0
-- [ ] review anvil.h names and consistency; ANVIL_VERSION macros and a
-      compatibility promise
+- [ ] review anvil.h names and consistency (the docs agent lists them)
+- [x] ANVIL_VERSION_MAJOR/MINOR/PATCH, the compatibility promise (0.9.0,
+      b14d00f; 1.0.0 at the tag)
 - [ ] no-libc core: setjmp-free unwinding option (Shokado's approach)
 Docs
 - [ ] reference for every public function and type; README quick start;
@@ -47,6 +51,13 @@ Release engineering
 - [ ] one runner over all targets (qemu, wine, node), sanitizers, the
       AFL++ API fuzzer plus allocation-failure injection; corpus results
       recorded; clean -Wall -Wextra -pedantic C99
+
+Helpers (2026-12-02): gaps-wasm (the WebAssembly target), gaps-docs
+(reference audit, README quick start, docs/guide.md, CHANGELOG.md),
+gaps-rel (sanitizers, allocation-failure injection, fuzzing, pedantic
+builds). Heavy runs go to panel-shop-1/2 (vigor is overloaded):
+work/gtmp/px.sh HOST 'cmd' runs through the company-home hop (ssh -T,
+quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 

@@ -219,7 +219,7 @@ void av_pic(av_module *, int32_t on);
 
 // The machine to make code for: x86-64 (the default) or AArch64 (Linux,
 // AAPCS64), for objects and executables; the JIT runs x86-64 only. Set
-// it before building any function: types depend on it (va_list is 32
+// it before making any type or function (an error otherwise): types depend on it (va_list is 32
 // bytes on AArch64). AArch64 has no x87 type (AV_F80 is an error) and no
 // inline assembly; av_cpu's features are x86's and do not apply.
 //
@@ -1059,6 +1059,7 @@ struct av_module {
     i32         nfntags;
     i32         opt;         // optimization level
     b32         pic;         // position-independent code (av_pic)
+    b32         vecmade;     // av_vector made a vector value type (the target's)
     void     *(*jittlsfn)(void *);   // JIT: this thread's TLS block (hosted layer)
     void       *jittlsctx;
     u64         jittp;       // JIT: the thread pointer (for the host's thread-locals)
@@ -1578,7 +1579,10 @@ av_type av_vector(av_module *m, av_type elem, int32_t count)
     GUARD(m, AV_I8);
     if (av_validtype_(m, elem) && count > 0 && count <= 32 && m->target == AV_X86_64) {
         av_type v = av_vecof_(elem, (i64)count * m->types[elem].size);
-        if (v && !av_isvec_(elem)) return v;
+        if (v && !av_isvec_(elem)) {
+            m->vecmade = 1;
+            return v;
+        }
     }
     av_type t = av_array(m, elem, count);
     if (t < AV_USERT) return t;
@@ -3383,8 +3387,8 @@ void av_target(av_module *m, int32_t target)
         av_merr_(m, "av_target: unknown target %d", target);
         return;
     }
-    if (m->fns) {
-        av_merr_(m, "av_target: set the target before building functions");
+    if (m->fns || m->ntypes > AV_USERT || m->vecmade) {   // types: sizes and forms are the target's
+        av_merr_(m, "av_target: set the target before making types or functions");
         return;
     }
     m->target = target;

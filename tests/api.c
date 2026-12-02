@@ -890,6 +890,19 @@ static void errors(void)
     av_module *m = av_new(&a);
     av_symflags(m, AV_S("x"), 1 << 20);
     CHECK(av_errors(m) && strstr(av_errors(m)->msg.data, "unknown flags"), "av_symflags bits");
+    // the target comes first: types (vector value forms, pointer sizes) are its
+    av_module *t = av_new(&a);
+    av_target(t, AV_AARCH64);
+    CHECK(!av_errors(t), "av_target on a new module");
+    av_type i32 = AV_I32;
+    av_module *u = av_new(&a);
+    av_struct(u, 1, &i32);
+    av_target(u, AV_AARCH64);
+    CHECK(av_errors(u) && strstr(av_errors(u)->msg.data, "before making types"), "av_target after a type");
+    av_module *v = av_new(&a);
+    av_vector(v, AV_I32, 4);
+    av_target(v, AV_X86_64_WIN);
+    CHECK(av_errors(v) != 0, "av_target after a vector type");
     av_freechain(&a);
 }
 
