@@ -5317,6 +5317,7 @@ typedef struct {
     av_cgfix  *fix; i32 nfix, cfix;
     b32        fused;
     b32        fusedsel;   // the flags of a compare, for the select that follows
+    i32        ovfat;      // 1 + an overflow check whose flags the operation before it set
     struct { i64 pool, lo; i32 n; iz base; } *swtab;   // jump tables made, for copies
     i32        nswtab, cswtab;
     i64        swpool;     // the pool index of the switch being lowered
@@ -5730,6 +5731,7 @@ static b32 av_usesrdx_(av_cg *g, av_ins *in)
         return 1;
     case O_BIN:
         if (in->sub == B_DIV || in->sub == B_UDIV || in->sub == B_REM || in->sub == B_UREM || in->sub == B_UMULH) return 1;
+        if (in->sub == B_MUL && in + 1 < f->ins + f->nins && in[1].op == O_CMP && in[1].sub == CO_UMULO) return 1;   // see av_ovfpair_
         break;
     case O_CMP:
         if (in->sub == CO_UMULO) return 1;   // mul: rdx:rax
@@ -6701,6 +6703,73 @@ static void av_x87st_(av_cg *g, i32 v)
 {
     if (v && g->f->vals[v].kind == V_REG && g->spill[v]) av_x87op_(g, 0xdb, 7, av_spillrm_(g, v));
     else av_x87raw_(g, 0xdd, 0xd8);   // fstp st(0)
+}
+
+// An add, subtract or multiply of I32 or I64 followed by the overflow
+// check of the same operands (av_addo and friends; an unsigned subtraction
+// and its a < b): the operation sets the flags the check reads, so it is
+// done once, and the check emits nothing.
+static b32 av_ovfpair_(av_cg *g, i32 i)
+{
+    av_fn *f = g->f;
+    if (i + 1 >= f->nins) return 0;
+    av_ins *in = &f->ins[i], *c = &f->ins[i + 1];
+    if (in->op != O_BIN || c->op != O_CMP || (in->type != AV_I32 && in->type != AV_I64)) return 0;
+    if (!in->dst || f->vals[in->dst].kind != V_REG || in->dst == in->a || in->dst == in->b) return 0;
+    if ((g->dead && (g->dead[i] || g->dead[i + 1])) || (g->foldld && (g->foldld[i] || g->foldld[i + 1]))) return 0;
+    if (f->vals[in->a].type != in->type || f->vals[in->b].type != in->type) return 0;
+    b32 same = c->a == in->a && c->b == in->b, swap = c->a == in->b && c->b == in->a;
+    switch (c->sub) {
+    case CO_ADDO: case CO_UADDO: return in->sub == B_ADD && (same || swap);
+    case CO_MULO: case CO_UMULO: return in->sub == B_MUL && (same || swap);
+    case CO_SUBO: case AV_ULT:   return in->sub == B_SUB && same;
+    }
+    return 0;
+}
+
+// The operation of such a pair, its flags left for the check (c).
+static void av_genovf_(av_cg *g, av_ins *in, av_ins *c)
+{
+    av_asm *a = &g->a;
+    av_fn *f = g->f;
+    i32 sz = in->type == AV_I64 ? 8 : 4, x = in->a, y = in->b;
+    if (c->sub == CO_UMULO) {   // mul: rdx:rax = rax * src
+        av_ldi_(g, RAX, x);
+        av_src s = av_isrc_(g, y, RCX, 0);
+        av_enc_(a, 0, sz == 8, 0, 0xf7, 4, s.x, 0);
+        av_sti_(g, in->dst, RAX);
+        return;
+    }
+    if (in->sub != B_SUB) {   // commutative: a constant second, or the result where y is
+        if ((f->vals[x].kind == V_INT && f->vals[y].kind != V_INT)
+                || (f->vals[y].kind == V_REG && g->reg[in->dst] >= 0 && g->reg[y] == g->reg[in->dst])) {
+            x = in->b;
+            y = in->a;
+        }
+    }
+    av_value *yv = &f->vals[y];
+    if (in->sub == B_MUL && yv->kind == V_INT && av_fits32_(yv->imm)) {
+        i32 r = av_dreg_(g, in->dst, 0, RAX);
+        av_src s = av_isrc_(g, x, RCX, 0);
+        av_enc_(a, 0, sz == 8, 0, av_fits8_(yv->imm) ? 0x6b : 0x69, r, s.x,
+                av_fits8_(yv->imm) ? 1 : 4);   // imul r, r/m, imm
+        if (av_fits8_(yv->imm)) av_e1_(a, yv->imm);
+        else av_e4_(a, yv->imm);
+        av_sti_(g, in->dst, r);
+        return;
+    }
+    i32 r = av_dreg_(g, in->dst, y, RAX);
+    av_ldi_(g, r, x);
+    if (in->sub == B_MUL) {
+        av_src s = av_isrc_(g, y, RCX, 0);
+        av_imul_(a, sz, r, s.x);
+    } else {
+        i32 op = in->sub == B_SUB ? 5 : 0;
+        av_src s = av_isrc_(g, y, RCX, 1);
+        if (s.isimm) av_alui_(a, op, sz, av_R_(r), s.imm);
+        else av_alu_(a, op, sz, r, s.x);
+    }
+    av_sti_(g, in->dst, r);
 }
 
 // Compare for O_CMP and set flags. Returns 1 for float.
@@ -10732,12 +10801,20 @@ static void av_genins_(av_cg *g, i32 i)
             }
         }
     } break;
-    case O_BIN: av_genbin_(g, in); break;
+    case O_BIN:
+        if (av_ovfpair_(g, i)) {   // the overflow check next reads its flags
+            av_genovf_(g, in, &f->ins[i + 1]);
+            g->ovfat = i + 2;
+        } else {
+            av_genbin_(g, in);
+        }
+        break;
     case O_UN:  av_genun_(g, in); break;
     case O_SELECT: av_genselect_(g, in); break;
     case O_VOP: av_genvop_(g, in); break;
     case O_CMP: {
-        b32 flt = av_gencmp_(g, in);
+        b32 flt = g->ovfat == i + 1 ? 0 : av_gencmp_(g, in);
+        g->ovfat = 0;
         av_ins *nx = i + 1 < f->nins ? &f->ins[i + 1] : 0;
         if (nx && nx->op == O_BR && nx->a == in->dst && g->nuse[in->dst] == 1
                 && g->ndef[in->dst] == 1) {
@@ -17182,6 +17259,51 @@ static i32 av_acc_(i32 op, b32 flt)
     return flt && op <= AV_UNO ? fcc[op] : icc[op];
 }
 
+// The operation of an overflow pair (av_ovfpair_), its flags left for
+// the check c: adds, subs, or the multiply with the high half compared.
+static void av_agenovf_(av_cg *g, av_ins *in, av_ins *c)
+{
+    av_fn *f = g->f;
+    b32 sf = in->type == AV_I64;
+    i32 x = in->a, y = in->b;
+    if (in->sub != B_SUB && f->vals[x].kind == V_INT && f->vals[y].kind != V_INT) {
+        x = in->b;
+        y = in->a;
+    }
+    if (in->sub == B_MUL) {
+        b32 uns = c->sub == CO_UMULO;
+        i32 ra = av_asrc_(g, x, A_T0), rb = av_asrc_(g, y, A_T1);
+        if (sf) {
+            av_amulh_(g, uns, A_T2, ra, rb);
+            i32 r = av_adreg_(g, in->dst, A_T0);
+            av_amadd_(g, 1, 0, r, ra, rb, A_ZR);
+            if (uns) av_aaddr_(g, 1, 1, 1, A_ZR, A_T2, A_ZR, 0, 0);   // cmp x15, #0 (xzr)
+            else av_aaddr_(g, 1, 1, 1, A_ZR, A_T2, r, 2, 63);         // cmp hi, lo, asr 63
+            av_asti_(g, in->dst, r);
+        } else {   // the 64-bit product; the result its low half, zero above (as known bits expect)
+            av_amull_(g, uns, A_T2, ra, rb);
+            if (uns) av_aaddr_(g, 1, 1, 1, A_ZR, A_ZR, A_T2, 1, 32);   // cmp xzr, x15, lsr 32
+            else av_aaddx_(g, 1, 1, A_ZR, A_T2, A_T2, 6, 0);          // cmp x15, w15, sxtw
+            i32 r = av_adreg_(g, in->dst, A_T0);
+            av_alogr_(g, 0, 1, 0, r, A_ZR, A_T2, 0, 0);                // mov w, w15
+            av_asti_(g, in->dst, r);
+        }
+        return;
+    }
+    b32 sub = in->sub == B_SUB;
+    i32 r = av_adreg_(g, in->dst, A_T0);
+    i32 ra = av_asrc_(g, x, A_T0);
+    av_value *yb = &f->vals[y];
+    i64 k = yb->kind == V_INT ? (sf ? yb->imm : (i64)(i32)yb->imm) : -1;
+    if (yb->kind == V_INT && ra != A_ZR && k >= 0 && k < 4096) {
+        av_aaddi_(g, sf, sub, 1, r, ra, (u32)k, 0);
+    } else {
+        i32 rb = av_asrc_(g, y, A_T1);
+        av_aaddr_(g, sf, sub, 1, r, ra, rb, 0, 0);
+    }
+    av_asti_(g, in->dst, r);
+}
+
 // Compare for O_CMP and set the flags; returns the condition that holds
 // when the comparison is true.
 static i32 av_agencmp_(av_cg *g, av_ins *in)
@@ -18221,6 +18343,11 @@ static void av_agenins_(av_cg *g, i32 i)
     } break;
     case O_BIN: {
         av_ins *nx = i + 1 < f->nins ? &f->ins[i + 1] : 0;
+        if (!g->A->mul && av_ovfpair_(g, i)) {   // the overflow check next reads its flags
+            av_agenovf_(g, in, nx);
+            g->ovfat = i + 2;
+            break;
+        }
         if (in->sub == B_MUL && av_isint_(in->type) && in->type != AV_I128 && nx && nx->op == O_BIN
                 && (nx->sub == B_ADD || (nx->sub == B_SUB && nx->b == in->dst)) && nx->type == in->type
                 && (nx->a == in->dst) != (nx->b == in->dst) && in->dst && f->vals[in->dst].kind == V_REG
@@ -18249,7 +18376,8 @@ static void av_agenins_(av_cg *g, i32 i)
             g->A->cbzne = in->sub == AV_NE;
             break;
         }
-        i32 cc = av_agencmp_(g, in);
+        i32 cc = g->ovfat == i + 1 ? av_acc_(in->sub, 0) : av_agencmp_(g, in);
+        g->ovfat = 0;
         if (nx && nx->op == O_BR && nx->a == in->dst && g->nuse[in->dst] == 1 && g->ndef[in->dst] == 1) {
             g->fused = 1;
             g->fop = cc;
