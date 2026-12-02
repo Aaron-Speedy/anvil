@@ -65,6 +65,9 @@ static int win;         // -target x86_64-windows-gnu: Windows (mingw-w64's head
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
+#define AVCC_MAJOR "1"   // __AVCC__ and __AVCC_MINOR__, and --version
+#define AVCC_MINOR "1"
+
 static int nerrors, gdebug;
 static char const *curfile;
 
@@ -744,6 +747,7 @@ static void runcleanups(int downto)
     }
 }
 static int returns_twice, nanon;
+static int builtin_setjmp;   // the function calls __builtin_setjmp: never inlined
 static cp_type *fnret;
 static cp_node *curfn;
 
@@ -962,7 +966,8 @@ static av_val lvload(LV lv, cp_node *where)
     if (lv.k == LV_MEM) {
         if (isrec(lv.t) || isarr(lv.t)) return lv.p;
         if (isatomicq(lv.t) && av_sizeof(M, t) <= 8 && t != AV_F80) return av_aload(F, t, lv.p);
-        return cp_typeis(lv.t, CP_IS_VOLATILE) ? av_vload(F, t, lv.p) : av_loadc(F, t, lv.p, lv.cls);
+        // after a setjmp returns again, memory must hold the latest values (as gcc gives)
+        return cp_typeis(lv.t, CP_IS_VOLATILE) || returns_twice ? av_vload(F, t, lv.p) : av_loadc(F, t, lv.p, lv.cls);
     }
     // bit-field: load the bytes covering it, shift and mask in 64 bits
     int64_t b0 = lv.boff / 8, sh = lv.boff % 8;
@@ -997,7 +1002,7 @@ static void lvstore(LV lv, av_val v, cp_node *where)
         else if (isatomicq(lv.t) && (av_typeof(F, v) == AV_F32 || av_typeof(F, v) == AV_F64)) {
             av_astore(F, lv.p, av_bitcast(F, av_typeof(F, v) == AV_F32 ? AV_I32 : AV_I64, v));
         }
-        else if (cp_typeis(lv.t, CP_IS_VOLATILE)) av_vstore(F, lv.p, v);
+        else if (cp_typeis(lv.t, CP_IS_VOLATILE) || returns_twice) av_vstore(F, lv.p, v);
         else av_storec(F, lv.p, v, lv.cls);
         return;
     }
@@ -1751,8 +1756,10 @@ static MT defpromote(cp_type *t, cp_node *where)
 // The C library's math functions as builtins cparse has no prototype
 // for: a call to the function itself, with arguments converted by its
 // signature. Codes: d double, f float, l long double, i int, L long,
-// p pointer; the first is the result.
-static av_val mathbuiltin(cp_node *e, cp_str name, int *done)
+// p pointer; the first is the result. mathsig gives the signature of
+// __builtin_<name> ("d:dd": returns double, takes two) and its precision
+// in *prec (d, or f or l from the suffix); 0 if it is not one.
+static char const *mathsig(cp_str name, int *prec)
 {
     static const char *const sigs[] = {
         "d:d", "sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh exp exp2 expm1 "
@@ -1774,37 +1781,46 @@ static av_val mathbuiltin(cp_node *e, cp_str name, int *done)
         for (char const *w = list; *w;) {
             char const *end = strchr(w, ' ');
             size_t wl = end ? (size_t)(end - w) : strlen(w);
-            int match = 0, prec = 'd';
+            int match = 0, p = 'd';
             if ((size_t)n.len == wl && !memcmp(n.data, w, wl)) match = 1;
             else if ((size_t)n.len == wl + 1 && !memcmp(n.data, w, wl) && (suffix == 'f' || suffix == 'l')) {
                 match = 1;
-                prec = suffix;
+                p = suffix;
             }
             if (match) {
-                char const *sig = sigs[k];
-                av_type ft = prec == 'f' ? AV_F32 : prec == 'l' ? AV_F80 : AV_F64;
-                #define CODE(ch) ((ch) == 'd' ? ft : (ch) == 'i' ? AV_I32 : (ch) == 'L' ? AV_I64 : AV_PTR)
-                av_val args[3];
-                int na = 0;
-                cp_node *a = e->list;
-                for (char const *q = sig + 2; *q && a; q++, a = a->next) {
-                    av_type t = CODE(*q);
-                    MT from = mt(a->ty, a), to = {t, 0};
-                    args[na++] = t == AV_PTR ? rval(a) : mcvt(rval(a), from, to);
-                }
-                av_type rt = CODE(sig[0]);
-                #undef CODE
-                char fname[64];
-                snprintf(fname, sizeof fname, "%.*s", (int)n.len, n.data);
-                *done = 1;
-                av_val r = av_call(F, av_sym(F, avs(xstrdup(fname, strlen(fname)))), rt, na, args);
-                MT rm = {rt, 0};
-                return mcvt(r, rm, mt(e->ty, e));
+                *prec = p;
+                return sigs[k];
             }
             w += wl + (end != 0);
         }
     }
-    return AV_NONE;
+    return 0;
+}
+
+static av_val mathbuiltin(cp_node *e, cp_str name, int *done)
+{
+    int prec;
+    char const *sig = mathsig(name, &prec);
+    if (!sig) return AV_NONE;
+    cp_str n = {name.data + 10, name.len - 10};
+    av_type ft = prec == 'f' ? AV_F32 : prec == 'l' ? AV_F80 : AV_F64;
+    #define CODE(ch) ((ch) == 'd' ? ft : (ch) == 'i' ? AV_I32 : (ch) == 'L' ? AV_I64 : AV_PTR)
+    av_val args[3];
+    int na = 0;
+    cp_node *a = e->list;
+    for (char const *q = sig + 2; *q && a; q++, a = a->next) {
+        av_type t = CODE(*q);
+        MT from = mt(a->ty, a), to = {t, 0};
+        args[na++] = t == AV_PTR ? rval(a) : mcvt(rval(a), from, to);
+    }
+    av_type rt = CODE(sig[0]);
+    #undef CODE
+    char fname[64];
+    snprintf(fname, sizeof fname, "%.*s", (int)n.len, n.data);
+    *done = 1;
+    av_val r = av_call(F, av_sym(F, avs(xstrdup(fname, strlen(fname)))), rt, na, args);
+    MT rm = {rt, 0};
+    return mcvt(r, rm, mt(e->ty, e));
 }
 
 static av_val builtin(cp_node *e, int *done);
@@ -1886,6 +1902,14 @@ static int bitbuiltin(cp_str n)
         if ((size_t)n.len == strlen(b) && !memcmp(n.data, b, strlen(b))) return 1;
     }
     return 0;
+}
+
+// the operand type of a bit builtin by its suffix: none int, l long
+// (32 bits on Windows), ll long long
+static av_type lsuffix(cp_str n)
+{
+    if (n.len > 2 && n.data[n.len - 1] == 'l' && n.data[n.len - 2] == 'l') return AV_I64;
+    return n.data[n.len - 1] == 'l' && !win ? AV_I64 : AV_I32;
 }
 
 static char const *libcbuiltins[] = {
@@ -2199,6 +2223,11 @@ static av_val builtin(cp_node *e, int *done)
         if (r.id) return r;
     }
     if (namedis(c, "__builtin_constant_p")) return I32(a0 && a0->isconst ? 1 : 0);
+    if (namedis(c, "__builtin_choose_expr") && a2) {   // cparse folds it when the choice is constant
+        cp_node *sel = constof(a0) ? a1 : a2;
+        if (isvoid(sel->ty)) { discard(sel); return I32(0); }
+        return rval(sel);
+    }
     if (namedis(c, "__builtin_prefetch") || namedis(c, "__builtin_ia32_pause")
             || namedis(c, "__builtin_speculation_safe_value")) {
         av_val v = I32(0);
@@ -2216,7 +2245,7 @@ static av_val builtin(cp_node *e, int *done)
         return av_cast(F, sty(e->ty, e), x);
     }
     if (bitbuiltin(name)) {
-        av_type t = name.data[name.len - 1] == 'l' ? AV_I64 : AV_I32;   // ...l, ...ll
+        av_type t = lsuffix(name);
         av_val x = av_ucast(F, t, rval(a0)), r;
         char k = name.data[10];
         if (k == 'p') r = av_popcount(F, x);
@@ -2258,6 +2287,90 @@ static av_val builtin(cp_node *e, int *done)
     if (namedis(c, "__builtin_huge_valf") || namedis(c, "__builtin_inff")) return av_float(F, AV_F32, 1e308 * 10);
     if (namedis(c, "__builtin_nan")) return av_bitcast(F, AV_F64, I64(0x7ff8000000000000));
     if (namedis(c, "__builtin_nanf")) return av_bitcast(F, AV_F32, I32(0x7fc00000));
+    // unknown sizes (GCC's answer when it cannot tell); the operands are
+    // not evaluated
+    if ((namedis(c, "__builtin_object_size") || namedis(c, "__builtin_dynamic_object_size")) && a1) {
+        return av_int(F, AV_I64, constof(a1) & 2 ? 0 : -1);
+    }
+    if (namedis(c, "__builtin_assume")) return I32(0);   // not evaluated
+    if ((namedis(c, "__builtin_launder") || namedis(c, "__builtin_extract_return_addr")) && a0) return rval(a0);
+    if (namedis(c, "__builtin_clrsb") || namedis(c, "__builtin_clrsbl") || namedis(c, "__builtin_clrsbll")) {
+        // the redundant sign bits: clz of x ^ (x >> (w - 1)), less one
+        av_type t = lsuffix(name);
+        int w = t == AV_I64 ? 64 : 32;
+        av_val x = av_cast(F, t, rval(a0));
+        x = av_xor(F, x, av_shr(F, x, av_int(F, t, w - 1)));
+        av_val r = av_var(F, t);
+        av_set(F, r, av_int(F, t, w - 1));
+        av_if(F, av_ne(F, x, av_int(F, t, 0)));
+            av_set(F, r, av_sub(F, av_clz(F, x), av_int(F, t, 1)));
+        av_end(F);
+        return av_cast(F, AV_I32, r);
+    }
+    if (namedis(c, "__builtin_infl") || namedis(c, "__builtin_huge_vall")) return av_float(F, AV_F80, 1e308 * 10);
+    if (namedis(c, "__builtin_signbitl")) {   // the sign is bit 79
+        av_val p = av_local(F, AV_F80);
+        av_store(F, p, mcvt(rval(a0), mt(a0->ty, a0), (MT){AV_F80, 0}));
+        return av_ushr(F, av_ucast(F, AV_I32, av_load(F, AV_I16, av_add(F, p, I64(8)))), I32(15));
+    }
+    // math.h's comparison macros (quiet: false when either side is NaN),
+    // on the operands' common floating type
+    if ((namedis(c, "__builtin_isgreater") || namedis(c, "__builtin_isgreaterequal")
+            || namedis(c, "__builtin_isless") || namedis(c, "__builtin_islessequal")
+            || namedis(c, "__builtin_islessgreater") || namedis(c, "__builtin_isunordered")
+            || namedis(c, "__builtin_iseqsig")) && a0 && a1) {
+        av_type t = AV_F32;
+        for (cp_node *x = a0; x && x != a1->next; x = x->next) {
+            av_type xt = isflt(x->ty) ? vty(x->ty, x) : AV_F64;
+            if (xt == AV_F80 || (xt == AV_F64 && t == AV_F32)) t = xt;
+        }
+        av_val x = mcvt(rval(a0), mt(a0->ty, a0), (MT){t, 0}), y = mcvt(rval(a1), mt(a1->ty, a1), (MT){t, 0});
+        cp_str k = {name.data + 12, name.len - 12};   // after __builtin_is
+        int op = k.data[0] == 'u' ? AV_UNO : k.data[0] == 'e' ? AV_EQ : k.data[0] == 'g' ? (k.len > 7 ? AV_GE : AV_GT)
+               : k.len == 4 ? AV_LT : k.len == 9 ? AV_LE : -1;
+        if (op >= 0) return av_cmp(F, op, x, y);
+        return av_or(F, av_lt(F, x, y), av_gt(F, x, y));   // islessgreater
+    }
+    if (namedis(c, "__builtin_isnormal") && a0) {   // finite, and at least the smallest normal
+        av_type t = isflt(a0->ty) ? vty(a0->ty, a0) : AV_F64;
+        av_val ax = av_fabs(F, mcvt(rval(a0), mt(a0->ty, a0), (MT){t, 0}));
+        av_val mn = t == AV_F80 ? av_float80(F, 0x8000000000000000ull, 1)
+                  : av_float(F, t, t == AV_F32 ? 1.17549435e-38 : 2.2250738585072014e-308);
+        return av_and(F, av_ge(F, ax, mn), av_lt(F, ax, av_float(F, t, 1e308 * 10)));
+    }
+    // GCC's __builtin_setjmp and __builtin_longjmp. The buffer is five
+    // words; like GCC, the first three hold the frame pointer, the resume
+    // address and the stack pointer. The setjmp is an inline asm, so every
+    // value live across it is in memory and the function saves every
+    // callee-saved register (anvil does both for any asm); the function
+    // takes its locals in memory (returns_twice) and is never inlined.
+    // longjmp restores rbp and rsp and jumps back into the asm, which then
+    // gives 1.
+    if (namedis(c, "__builtin_setjmp") && a0 && !a1) {
+        if (a64) {
+            error(e, "__builtin_setjmp is not supported for aarch64");
+            return I32(0);
+        }
+        av_val r = av_var(F, AV_I32);
+        av_asmop out = {AV_S("=a"), r}, in = {AV_S("r"), rval(a0)};
+        av_inlineasm(F, AV_S("lea 1f(%%rip), %%rax\n\tmovq %%rbp, (%1)\n\tmovq %%rax, 8(%1)\n\t"
+                             "movq %%rsp, 16(%1)\n\txorl %%eax, %%eax\n\tjmp 2f\n1:\n\tmovl $1, %%eax\n2:"),
+                     1, &out, 1, &in, AV_S("memory, cc"));
+        return r;
+    }
+    if (namedis(c, "__builtin_longjmp") && a0 && a1 && !a1->next) {
+        if (a64) {
+            error(e, "__builtin_longjmp is not supported for aarch64");
+            return I32(0);
+        }
+        av_asmop in = {AV_S("r"), rval(a0)};
+        discard(a1);   // GCC requires 1, and the setjmp gives 1
+        av_inlineasm(F, AV_S("movq 8(%0), %%rax\n\tmovq 16(%0), %%rsp\n\tmovq (%0), %%rbp\n\tjmp *%%rax"),
+                     0, 0, 1, &in, AV_S("rax, memory"));
+        av_unreachable(F);
+        deadend();
+        return I32(0);
+    }
     // complex parts, as gcc does inline
     {
         cp_str b = name;
@@ -4216,6 +4329,38 @@ static av_val stmtexpr(cp_node *e)
     return r;
 }
 
+// __has_builtin: true for the builtins avcc compiles. cparse answers as
+// the configured compiler would (guess), which is most of GCC's or
+// Clang's; avcc has fewer. Keep this in step with builtin(), mathop,
+// smallmem and atomicop; cc/tests/builtins.sh checks the names builtin()
+// tests for.
+static int32_t hasbuiltin(void *ctx, cp_str n, int32_t guess)
+{
+    (void)ctx;
+    static char const *const yes[] = {
+        "add_overflow", "add_overflow_p", "alloca", "alloca_with_align", "assume", "assume_aligned",
+        "bswap16", "bswap32", "bswap64", "c23_va_start", "choose_expr", "cimag", "cimagf", "cimagl",
+        "clrsb", "clrsbl", "clrsbll", "complex", "conj", "conjf", "conjl", "constant_p",
+        "convertvector", "creal", "crealf", "creall", "dynamic_object_size", "expect",
+        "expect_with_probability", "extract_return_addr", "fabs", "fabsf", "fpclassify",
+        "frame_address", "huge_val", "huge_valf", "huge_vall", "ia32_pause", "inf", "inff", "infl",
+        "iseqsig", "isfinite", "isgreater", "isgreaterequal", "isinf", "isinf_sign", "isless",
+        "islessequal", "islessgreater", "isnan", "isnormal", "isunordered", "launder", "longjmp",
+        "memcpy", "memmove", "memset", "mul_overflow", "mul_overflow_p", "nan", "nanf", "nanl",
+        "object_size", "offsetof", "prefetch", "return_address", "setjmp", "shuffle", "signbit",
+        "signbitf", "signbitl", "speculation_safe_value", "sub_overflow", "sub_overflow_p", "trap",
+        "types_compatible_p", "unreachable", "va_arg", "va_copy", "va_end", "va_start", 0,
+    };
+    if (startswith(n, "__atomic_") || startswith(n, "__sync_") || startswith(n, "__c11_atomic_")) return guess;
+    if (!startswith(n, "__builtin_") || n.len == 10) return 0;
+    cp_str b = {n.data + 10, n.len - 10};
+    if (a64 && (cp_equals(b, cp_cstr("setjmp")) || cp_equals(b, cp_cstr("longjmp")))) return 0;   // x86-64 asm
+    for (int i = 0; yes[i]; i++) if (cp_equals(b, cp_cstr((char *)yes[i]))) return 1;
+    for (int i = 0; libcbuiltins[i]; i++) if (cp_equals(b, cp_cstr((char *)libcbuiltins[i]))) return 1;
+    int prec;
+    return bitbuiltin(n) || mathsig(n, &prec) != 0;
+}
+
 // ---------------------------------------------------------------- functions
 
 static int32_t prescan(void *ctx, cp_node *n, cp_node *parent)
@@ -4224,7 +4369,8 @@ static int32_t prescan(void *ctx, cp_node *n, cp_node *parent)
     (void)parent;
     if (n->kind == CP_E_CALL && n->a && n->a->kind == CP_E_IDENT) {
         cp_str t = n->a->text;
-        if (startswith(t, "setjmp") || startswith(t, "_setjmp") || startswith(t, "sigsetjmp")
+        if (namedis(n->a, "__builtin_setjmp")) builtin_setjmp = 1;
+        if (startswith(t, "setjmp") || startswith(t, "_setjmp") || startswith(t, "sigsetjmp") || builtin_setjmp
                 || startswith(t, "__sigsetjmp") || startswith(t, "savectx")
                 || startswith(t, "vfork") || startswith(t, "getcontext")) {
             returns_twice = 1;
@@ -4368,7 +4514,7 @@ static void blockfn(Block *b)
     mapclear(&locals);
     mapclear(&labels);
     mapclear(&vlasz);
-    returns_twice = 0;
+    returns_twice = builtin_setjmp = 0;
     nvlasp = brkh = conth = 0;
     ncln = bdepth = brkc = contc = 0;
     curenv = 0;
@@ -4551,12 +4697,14 @@ static void funcdef(cp_node *d)
     }
     if (s->linkage == CP_LINK_INTERNAL || s->func) av_symflags(M, avs(name), AV_STATIC);
     else if ((d->flags & CP_SC_INLINE) || symattr(s, "weak")) av_symflags(M, avs(name), AV_WEAK);
+    int inlfl;
     {   // inlining hints keep the linkage flags
         int fl = s->linkage == CP_LINK_INTERNAL || s->func ? AV_STATIC
                : (d->flags & CP_SC_INLINE) || symattr(s, "weak") ? AV_WEAK : 0;
         if (symattr(s, "noinline")) fl |= AV_NOINLINE;
         if (symattr(s, "always_inline") || symattr(s, "__forceinline")) fl |= AV_INLINE;
         if (fl & (AV_NOINLINE | AV_INLINE)) av_symflags(M, avs(name), fl);
+        inlfl = fl;
     }
     for (int k = 0; k < 2; k++) {   // constructors and destructors: .init_array / .fini_array
         cp_attr *a = symattr(s, k ? "destructor" : "constructor");
@@ -4588,10 +4736,11 @@ static void funcdef(cp_node *d)
     mapclear(&vlasz);
     mapclear(&addrlabels);
     mapclear(&asmmem);
-    returns_twice = 0;
+    returns_twice = builtin_setjmp = 0;
     nvlasp = brkh = conth = 0;
     ncln = bdepth = brkc = contc = 0;
     cp_walk(d->a, prescan, 0);
+    if (builtin_setjmp) av_symflags(M, avs(name), (inlfl & ~AV_INLINE) | AV_NOINLINE);
     loc(d);
     // parameters
     cp_type *syn = functype(decl->type);
@@ -5228,26 +5377,40 @@ static char *toplevelasmtext(size_t *len)
     return text;
 }
 
-// the unit's file-scope asm statements, assembled by the system assembler
-// into obj; 0 if there are none
+// the target's assembler (a C compiler driver, for .S files too) and
+// linker for -r: the host's, clang for AArch64 (AVCC_A64CC), mingw-w64's
+// for Windows (AVCC_WINCC, whose objects are COFF)
+static char const *targetcc(void)
+{
+    if (a64) return getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu";
+    if (win) return getenv("AVCC_WINCC") ? getenv("AVCC_WINCC") : "x86_64-w64-mingw32-gcc";
+    return "cc";
+}
+
+static char const *targetld(void)
+{
+    return a64 ? "ld.lld" : win ? "x86_64-w64-mingw32-ld" : "ld";
+}
+
+// the unit's file-scope asm statements, assembled by the target's
+// assembler into obj; 0 if there are none, or on an error (counted)
 static int toplevelasm(char const *obj)
 {
     size_t n;
     char *text = toplevelasmtext(&n);
     if (!n) return 0;
-    if (a64) {
-        error(U->decls, "file-scope asm is not supported for aarch64");
-        return 0;
-    }
     char *src = fmt("%s.s", obj);
     FILE *f = fopen(src, "w");
-    if (!f) return 0;
-    fwrite(text, 1, n, f);
-    fclose(f);
+    if (!f || fwrite(text, 1, n, f) != n || fclose(f)) {
+        error(U->decls, "cannot write %s", src);
+        return 0;
+    }
     free(text);
-    int r = system(fmt("cc -c -x assembler -o '%s' '%s'", obj, src));
+    int r = system(fmt("%s -c -x assembler -o '%s' '%s'", targetcc(), obj, src));
     remove(src);
-    if (r) error(U->decls, "file-scope asm does not assemble");
+    cp_node *first = U->decls;
+    while (first->kind != CP_S_ASM || !first->a) first = first->next;
+    if (r) error(first, "file-scope asm does not assemble");
     return !r;
 }
 
@@ -5337,6 +5500,8 @@ int main(int argc, char **argv)
 {
     timing = getenv("AVCC_TIME") != 0;
     Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0};
+    push(&ppargs, "-D__AVCC__=" AVCC_MAJOR);   // first: -U can take them back
+    push(&ppargs, "-D__AVCC_MINOR__=" AVCC_MINOR);
     char *out = 0;
     int compileonly = 0, asmout = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
     int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
@@ -5378,7 +5543,7 @@ int main(int argc, char **argv)
         }
         if (!strncmp(a, "-march=armv8", 12) || !strncmp(a, "-march=armv9", 12)) { a64 = 1; continue; }
         if (!strcmp(a, "-dumpversion") || !strcmp(a, "-dumpfullversion")) { puts("14"); return 0; }
-        if (!strcmp(a, "--version")) { puts("avcc (anvil) 1.0\nC compiler: cparse front end, anvil back end"); return 0; }
+        if (!strcmp(a, "--version")) { puts("avcc (anvil) " AVCC_MAJOR "." AVCC_MINOR "\nC compiler: cparse front end, anvil back end"); return 0; }
         if (!strncmp(a, "-print-", 7)) return system(fmt("cc '%s'", a)) != 0;   // the system's paths
         if (!strcmp(a, "-c")) compileonly = 1;
         else if (!strcmp(a, "-S")) compileonly = asmout = 1;
@@ -5486,8 +5651,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < asms.n; i++) {
         char *o = compileonly && out && asms.n == 1 && !srcs.n ? out : objname(asms.v[i]);
         if (endswith(o, ".S") || endswith(o, ".s")) o = fmt("%.*s.o", (int)strlen(o) - 2, o);
-        char *cmd = fmt("cc -c -o '%s' '%s'", o, asms.v[i]);
-        for (int k = 0; k < ppargs.n; k++) cmd = fmt("%s '%s'", cmd, ppargs.v[k]);
+        char *cmd = fmt("%s -c -o '%s' '%s'", targetcc(), o, asms.v[i]);
+        for (int k = 0; k < ppargs.n && !endswith(asms.v[i], ".s"); k++) cmd = fmt("%s '%s'", cmd, ppargs.v[k]);   // .S is preprocessed
         if (deps) cmd = fmt("%s %s%s%s%s", cmd, deps == 2 ? "-MMD" : "-MD", depfile ? fmt(" -MF '%s'", depfile) : "",
                             deptarget ? fmt(" -MT '%s'", deptarget) : "", depphony ? " -MP" : "");
         if (system(cmd)) return 1;
@@ -5516,8 +5681,8 @@ int main(int argc, char **argv)
         push(&ppargs, "-mno-mmx");
         push(&ppargs, "-mno-sse");
         push(&ppargs, "-mno-sse2");
-        if (run || asms.n) {
-            fprintf(stderr, "avcc: -target x86_64-windows-gnu makes objects, executables and DLLs (no -run or assembly)\n");
+        if (run) {
+            fprintf(stderr, "avcc: -target x86_64-windows-gnu makes objects, executables and DLLs (no -run)\n");
             return 2;
         }
     } else if (!a64) {
@@ -5529,12 +5694,13 @@ int main(int argc, char **argv)
         // target (AVCC_A64CC: another compiler that reports them)
         push(&ppargs, "--cc");
         push(&ppargs, getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu");
-        if (run || shared || asms.n) {
-            fprintf(stderr, "avcc: -target aarch64 makes objects and static executables (no -run, -shared or assembly)\n");
+        if (run || shared) {
+            fprintf(stderr, "avcc: -target aarch64 makes objects and static executables (no -run or -shared)\n");
             return 2;
         }
     }
     cp_config *cfg = srcs.n ? cp_hostconfig(&cfga, ppargs.n, ppargs.v) : 0;
+    if (cfg) cfg->hasbuiltin = hasbuiltin;
     ccfg = cfg;
     for (int i = 0; i < srcs.n; i++) {
         curfile = srcs.v[i];
@@ -5625,6 +5791,7 @@ int main(int argc, char **argv)
         }
         // file-scope asm goes to the system assembler, as .s files do
         char *asmobj = 0;
+        int errs = nerrors;
         if (toplevelasm(fmt("%s.%d.asm.o", out ? out : "a.out", i))) {
             asmobj = fmt("%s.%d.asm.o", out ? out : "a.out", i);
             if (!compileonly) {
@@ -5632,6 +5799,7 @@ int main(int argc, char **argv)
                 remove(asmobj);
             }
         }
+        if (nerrors > errs) return 1;
         if (compileonly) {
             av_str o = av_object(&aa, M);
             if (timing) fprintf(stderr, "avcc: compile %.0f ms\n", now() - t0);
@@ -5643,7 +5811,7 @@ int main(int argc, char **argv)
             }
             if (asmobj) {   // one object: merged with ld -r
                 char *tmp = fmt("%s.tmp.o", name);
-                int r = system(fmt("ld -r -o '%s' '%s' '%s'", tmp, name, asmobj));
+                int r = system(fmt("%s -r -o '%s' '%s' '%s'", targetld(), tmp, name, asmobj));
                 remove(asmobj);
                 if (r || rename(tmp, name)) {
                     fprintf(stderr, "avcc: cannot merge the file-scope asm of %s\n", srcs.v[i]);
@@ -5668,7 +5836,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "avcc: -r takes objects, not sources\n");
             return 1;
         }
-        char *cmd = fmt("ld -r -o '%s'", out ? out : "a.out");
+        char *cmd = fmt("%s -r -o '%s'", targetld(), out ? out : "a.out");
         for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
         return system(cmd) != 0;
     }

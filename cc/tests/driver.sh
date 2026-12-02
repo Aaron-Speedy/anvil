@@ -1,0 +1,81 @@
+#!/bin/sh
+# avcc's driver: cc/tests/driver.sh AVCC
+# - file-scope asm (.incbin) and .s sources on each target: the host, and
+#   AArch64 (clang, qemu-aarch64-static) and Windows (mingw-w64, wine)
+#   when they are there; linked in one step, and through -c objects
+#   (merged with the target's ld -r) and -r
+# - a file-scope asm that does not assemble fails the compile: exit
+#   status 1 and no object
+# - __has_builtin is true for every builtin avcc's builtin() tests for
+AVCC=$(realpath "$1")
+SRC=$(cd "$(dirname "$0")/../.." && pwd)
+T=${TMPDIR:-/tmp}/avcc-driver.$$
+mkdir -p $T && cd $T || exit 1
+pass=0 fail=0
+bad() { echo "$1"; fail=$((fail+1)); }
+
+printf 'ABCDEFGHIJ' > data.bin
+cat > a.c <<'EOF'
+#include <stdio.h>
+__asm__(".section .rodata\n.globl blob\n.balign 16\nblob:\n.incbin \"data.bin\"\n.globl blob_end\nblob_end:\n.byte 0\n.text");
+extern const unsigned char blob[], blob_end[], three[];
+int count(void);
+int main(void) { printf("%d %c %d %d\n", (int)(blob_end - blob), blob[2], count(), three[0]); return 0; }
+EOF
+cat > b.c <<'EOF'
+__asm__(".section .rodata\n.globl two\ntwo:\n.incbin \"data.bin\", 1, 2\n.text");
+extern const unsigned char two[];
+int count(void) { return two[0] + two[1]; }
+EOF
+printf '\t.section .rodata\n\t.globl three\nthree:\n\t.byte 7\n' > c.s
+printf '__asm__(".incbin \\"no-such-file.bin\\"");\nint main(void) { return 0; }\n' > missing.c
+want="10 C 133 7"
+
+# check NAME RUN AVCC-ARGS...: the program, built three ways, prints $want
+check() {
+    name=$1 run=$2; shift 2
+    for how in one c r; do
+        rm -f x x.exe *.o
+        case $how in
+        one) $AVCC "$@" -o x a.c b.c c.s $EXTRA ;;
+        c)   $AVCC "$@" -c a.c && $AVCC "$@" -c b.c && $AVCC "$@" -c c.s && $AVCC "$@" -o x a.o b.o c.o $EXTRA ;;
+        r)   $AVCC "$@" -c a.c && $AVCC "$@" -c b.c && $AVCC "$@" -c c.s && $AVCC "$@" -r -o ab.o a.o b.o c.o &&
+             $AVCC "$@" -o x ab.o $EXTRA ;;
+        esac > err 2>&1
+        [ -f x ] || mv x.exe x 2>/dev/null
+        got=$($run ./x 2>&1 | tr -d '\r')
+        if [ "$got" = "$want" ]; then pass=$((pass+1)); else bad "$name $how: $got"; head -3 err; fi
+    done
+    rm -f missing.o
+    if $AVCC "$@" -c missing.c > err 2>&1; then bad "$name: missing .incbin compiled"; else pass=$((pass+1)); fi
+    grep -q 'file-scope asm does not assemble' err || bad "$name: no error for the missing .incbin"
+    [ -f missing.o ] && bad "$name: missing .incbin left an object"
+}
+
+EXTRA= check host ""
+mkdir -p rt
+if command -v qemu-aarch64-static > /dev/null && echo 'int x;' | clang --target=aarch64-linux-gnu -x c -c -o /dev/null - 2>/dev/null; then
+    clang --target=aarch64-linux-gnu -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -w -O1 -c -o rt/rt.o $SRC/tests/a64rt.c &&
+        EXTRA=$T/rt/rt.o check aarch64 qemu-aarch64-static -target aarch64-linux-gnu
+else
+    echo "aarch64: skipped"
+fi
+if command -v x86_64-w64-mingw32-gcc > /dev/null && command -v wine > /dev/null; then
+    export WINEPREFIX=${ANVIL_WINEPREFIX:-${TMPDIR:-/tmp}/anvil-wineprefix} WINEDEBUG=-all
+    export WINEDLLOVERRIDES="winedbg.exe=d;mscoree=d;mshtml=d"
+    unset DISPLAY WAYLAND_DISPLAY
+    EXTRA= check windows "timeout 30 wine" -target x86_64-windows-gnu
+    wineserver -k > /dev/null 2>&1
+else
+    echo "windows: skipped"
+fi
+
+# every builtin avcc tests for by name, __has_builtin has
+sed -n '/^static av_val builtin(cp_node \*e, int \*done)$/,/^}/p' $SRC/cc/avcc.c |
+    grep -o 'namedis(c, "__builtin_[a-z0-9_]*")' | grep -o '__builtin_[a-z0-9_]*' | sort -u |
+    while read n; do printf '#if !__has_builtin(%s)\n#error no %s\n#endif\n' $n $n; done > hb.c
+if [ -s hb.c ] && $AVCC -E -o /dev/null hb.c > err 2>&1; then pass=$((pass+1)); else bad "__has_builtin:"; head -5 err; fi
+
+cd / && rm -rf $T
+echo "avcc driver tests: $pass passed, $fail failed"
+[ $fail = 0 ]

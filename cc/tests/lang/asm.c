@@ -18,5 +18,12 @@ int main(void)
     asm("imul $7, %0" : "+r"(k));
     asm volatile("" ::: "memory");
     printf("%ld %d %ld %ld %ld %ld %u %u %ld\n", sum, top, old, x, cnt, cur, lo, hi, k);
+    // local labels by address and by call; indirect jumps through registers
+    void *l1, *l2;
+    int r;
+    asm volatile("lea 1f(%%rip), %0\n\tcall 2f\n1:\n\tmovl $1, %%eax\n\tjmp 3f\n2:\n\tpop %1\n\t"
+                 "lea 4f(%%rip), %%rax\n\tjmp *%%rax\n\tud2\n4:\n\tmovl $2, %%eax\n3:"
+                 : "=r"(l1), "=c"(l2), "=a"(r) :: "memory", "cc");
+    printf("%d %d\n", l1 == l2, r);
     return 0;
 }

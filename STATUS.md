@@ -9,6 +9,43 @@ during a run do not spoil it).
 
 ## Journal
 
+### 2026-12-02 (maintenance for the library agents)
+
+avcc is now the fast C compiler of the agents writing Galley, Platen and
+Brayer; their bug reports come here. Installed avcc:
+~/.local/bin/my_tools/avcc -> build/avcc (replace atomically: build to a
+new file in build/, mv over; the previous one stays as build/avcc.prev).
+
+- File-scope asm: a failure to assemble (a missing .incbin) now fails the
+  compile (exit 1, no object); was exit 0 with the object written.
+  AArch64 assembles it with clang (AVCC_A64CC) and merges -c objects with
+  ld.lld -r; Windows with mingw-w64's gcc (AVCC_WINCC) and its ld -r
+  (COFF). .s/.S sources and -r work on both cross targets too.
+- __builtin_setjmp/__builtin_longjmp (GCC's five-word buffer: frame
+  pointer, resume address, stack pointer) on x86-64 and Windows; not on
+  AArch64 (no inline asm there; __has_builtin says 0). Functions calling
+  setjmp of any kind now access memory volatile, so locals changed after
+  the setjmp read back as gcc gives them.
+- __has_builtin answers for avcc (cparse's new cp_config.hasbuiltin hook,
+  cparse commit on main): __builtin_ia32_* (but pause), stack_save,
+  shufflevector, typed overflow builtins and the like are now 0.
+  cc/tests/driver.sh checks every name builtin() tests for.
+- New builtins: isgreater and the other math.h comparisons, isnormal,
+  iseqsig, signbitl, infl, huge_vall, clrsb, object_size (unknown sizes),
+  assume, launder, extract_return_addr, choose_expr with a non-constant
+  chosen operand (mingw's math.h). Bit builtins with an l suffix are 32
+  bits on Windows.
+- Inline assembler: jmp/call *%reg were encoded as jmp *0 (wrong code,
+  silently); call 1f and lea 1f(%rip) to local labels added.
+- __AVCC__ (1) and __AVCC_MINOR__ (1) predefined; --version says 1.1.
+- Known interop caveat (unchanged): avcc compiles with -mno-sse, so
+  headers that pick an alignment from __SSE__ (incbin.h: 16 with SSE, 8
+  without) align data less than gcc's units expect. A gcc unit using
+  data an avcc unit defined may assume 16-byte alignment it does not get
+  (work/incbin-test/mix.c). incbin.h has no override (and -D__SSE__
+  would send other headers to intrinsics avcc lacks): build the units
+  that define and use such data with one compiler.
+
 ### 2026-11-30
 
 - Thread safety: no mutable globals written while compiling (the bisect

@@ -7714,6 +7714,7 @@ static b32 av_asmop_(av_asmp *A, av_aop *o)
         seg = A->p[1] == 'f' ? 0x64 : 0x65;
         A->p += 4;
     }
+    if (*A->p == '*') A->p++;   // indirect jump operand: *%reg or *mem
     if (*A->p == '$') {
         A->p++;
         o->kind = AO_IMM;
@@ -7724,7 +7725,6 @@ static b32 av_asmop_(av_asmp *A, av_aop *o)
         o->reg = av_asmreg_(A, &o->size);
         return o->reg >= 0;
     }
-    if (*A->p == '*') A->p++;   // indirect jump operand
     if (*A->p == '@') {   // an asm goto label
         A->p++;
         i64 k = 0;
@@ -7739,6 +7739,8 @@ static b32 av_asmop_(av_asmp *A, av_aop *o)
         o->lbl = *A->p - '0';
         o->back = A->p[1] == 'b';
         A->p += 2;
+        av_asmskip_(A);   // 1f(%rip): its address, for lea
+        if (A->end - A->p >= 6 && av_eq_((av_str){(char *)A->p, 6}, S("(%rip)"))) A->p += 6;
         return 1;
     }
     // memory: disp(base, index, scale)
@@ -7892,8 +7894,18 @@ static b32 av_asminsn_(av_asmp *A, av_str mn, av_aop *op, i32 nop)
     }
     if (which < 0) return 0;
     if (!sz) sz = 8;
-    if (which >= 1000 || (which == 36 && dst->kind == AO_LBL)) {   // jumps to local labels
-        iz at = which >= 1000 ? av_jcc32_(a, which - 1000) : av_jmp32_(a);
+    if (which >= 1000 || ((which == 36 || which == 37) && dst->kind == AO_LBL)
+            || (which == 9 && nop == 2 && src->kind == AO_LBL && dst->kind == AO_REG)) {   // local labels
+        iz at;
+        if (which >= 1000) at = av_jcc32_(a, which - 1000);
+        else if (which == 36) at = av_jmp32_(a);
+        else if (which == 37) { av_e1_(a, 0xe8); av_e4_(a, 0); at = a->b->len - 4; }   // call 1f
+        else {   // lea 1f(%rip), reg: the displacement ends the instruction
+            if (dst->lbl >= 100) return 0;
+            av_enc_(a, 0, 1, 0, 0x8d, dst->reg, av_M_(RIP, 0), 0);
+            at = a->b->len - 4;
+            dst = src;
+        }
         if (dst->lbl >= 100) {   // to a label of the function
             struct av_asmrec *rec = &A->g->f->asms[A->g->f->ins[A->at].imm];
             av_fixto_(A->g, at, A->g->lblk[rec->labels[dst->lbl - 100]], 0);
