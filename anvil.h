@@ -1044,6 +1044,7 @@ struct av_module {
     av_arena   *arena;   // where allocation goes now: home, or an output arena
     av_arena   *home;    // the module's own (a worker copy's: its arena)
     jmp_buf     jb;
+    b32         nest;    // the next GUARD is inside another entry point's
     b32         oom;
     b32         inplace; // changing the module itself (lowering, optimizing)
     b32         outoom;  // oomerr is an output function's: dropped by the next
@@ -1134,9 +1135,15 @@ static void *av_grow_(av_module *m, void *p, i32 *cap, i32 need, iz size, iz ali
 #define PUSH(m, arr, n, cap) (GROW(m, arr, n, cap, (n)+1), &(arr)[(n)++])
 
 // Entry guard for public functions: catch out-of-memory unwinding.
+// A public function called inside another (or inside an output function)
+// is called after NEST(m): it then catches nothing, so running out of
+// memory unwinds to the outer entry point, whose frame is still live (its
+// own setjmp would leave jb at a frame gone once it returns).
 #define GUARD(m, r) \
-    if (!(m) || (m)->oom) return r; \
-    if (setjmp((m)->jb)) return r
+    if (!(m)) return r; \
+    if ((m)->nest) (m)->nest = 0; \
+    else { if ((m)->oom) return r; if (setjmp((m)->jb)) return r; }
+#define NEST(m) ((m)->nest = 1)
 
 static av_str av_strdup_(av_module *m, av_str s)
 {
@@ -1602,6 +1609,7 @@ av_type av_complex(av_module *m, av_type elem)
 {
     GUARD(m, AV_I8);
     av_type f[2] = {elem, elem};
+    NEST(m);
     av_type t = av_struct(m, 2, f);
     if (elem == AV_F80 && t >= AV_USERT) m->types[t].cx87 = 1;
     return t;
@@ -1614,12 +1622,14 @@ av_type av_vector(av_module *m, av_type elem, int32_t count)
         av_type v = av_vecof_(elem, (i64)count * m->types[elem].size);
         if (v && !av_isvec_(elem)) return v;
     }
+    NEST(m);
     av_type t = av_array(m, elem, count);
     if (t < AV_USERT) return t;
     i64 size = m->types[t].size;
     i32 al = size >= 16 ? 16 : size >= 8 ? 8 : (i32)(size ? size : 1);
     if (size > 16 && size <= 64) al = (i32)size;   // like gcc: aligned to its size
     if (m->target == AV_X86_64_WIN && al > 16) al = 16;   // Win64 stack objects: 16 at most
+    NEST(m);
     t = av_aligned(m, t, al);
     m->types[t].vec = 1;
     return t;
@@ -1629,7 +1639,9 @@ av_type av_vector(av_module *m, av_type elem, int32_t count)
 static av_type av_vtwin_(av_module *m, av_type t)
 {
     if (m->types[t].twin) return m->types[t].twin;
+    NEST(m);
     av_type a = av_array(m, av_vlane_(t), av_vcount_(t));
+    NEST(m);
     a = av_aligned(m, a, 16);
     m->types[a].vec = 1;
     m->types[t].twin = a;
@@ -3556,6 +3568,7 @@ av_val av_callc(av_fn *f, av_val callee, av_val chain, av_type ret, int32_t n, a
     i32 c = av_use_(f, chain, "av_callc");
     if (!c) return AV_NONE;
     i32 nins = f->nins;
+    NEST(f->m);
     av_val r = av_call(f, callee, ret, n, args);
     if (f->nins > nins && f->ins[f->nins - 1].op == O_CALL) f->ins[f->nins - 1].idx = c;
     return r;
@@ -3704,6 +3717,7 @@ void av_inlineasmgoto(av_fn *f, av_str text, int32_t nout, av_asmop const *out, 
         if (!ids[i]) return;
     }
     i32 nasm = f->nasms;
+    NEST(f->m);
     av_inlineasm(f, text, nout, out, nin, in, clobbers);
     if (f->nasms == nasm) return;
     struct av_asmrec *r = &f->asms[f->nasms - 1];
@@ -11524,7 +11538,15 @@ static void av_lower128_(av_fn *f)
     L.was = NEW(m, f->nvals, u8);
     av_type i64x2[2] = {AV_I64, AV_I64};
     // (Win64 returns __int128 in xmm0, as a vector)
-    L.t128 = av_win_(m) ? av_vector(m, AV_I64, 2) : av_aligned(m, av_struct(m, 2, i64x2), 16);
+    if (av_win_(m)) {
+        NEST(m);
+        L.t128 = av_vector(m, AV_I64, 2);
+    } else {
+        NEST(m);
+        L.t128 = av_struct(m, 2, i64x2);
+        NEST(m);
+        L.t128 = av_aligned(m, L.t128, 16);
+    }
     L.c = f->nins * 2 + 16;
     L.ni = NEW(m, L.c, av_ins);
     // parameters arrive as a 16-byte pair in memory or two registers
@@ -15115,12 +15137,14 @@ static void av_optimize_(av_module *m, av_fn *f)
 }
 
 // Threads (av_threads): each worker has a copy of the module that
-// allocates from its own arena, which takes blocks from the output arena
-// under the lock; a function is worked on by one worker at a time, its m
-// pointing at that copy meanwhile. Errors are gathered back in order.
+// allocates from its own arenas, which take blocks under the lock: a from
+// the module's current arena (the output arena in code generation), h
+// from its home arena (the copy's home: changes to functions, errors); a
+// function is worked on by one worker at a time, its m pointing at that
+// copy meanwhile. Errors are gathered back in order.
 typedef struct {
     av_module  m;         // the worker's view of the module
-    av_arena   a;
+    av_arena   a, h;
 } av_worker;
 
 typedef struct {
@@ -15145,6 +15169,18 @@ static void *av_wgrow_(void *ctx, iz *size)
     return p;
 }
 
+static void *av_whgrow_(void *ctx, iz *size)
+{
+    av_par *P = (av_par *)ctx;
+    av_module *m = P->m;
+    iz want = *size < (1 << 16) ? (1 << 16) : *size;
+    m->wk.lock(m->wk.ctx);
+    void *p = av_alloc(m->home, want, 16);
+    m->wk.unlock(m->wk.ctx);
+    if (p) *size = want;
+    return p;
+}
+
 static void av_parinit_(av_par *P, av_module *m)
 {
     av_zero_(P, (iz)sizeof(*P));
@@ -15154,12 +15190,14 @@ static void av_parinit_(av_par *P, av_module *m)
         av_worker *w = &P->w[k];
         w->m = *m;
         w->m.arena = &w->a;
-        w->m.home = &w->a;
+        w->m.home = &w->h;
         w->m.errors = w->m.lasterr = 0;
         w->m.nerrors = 0;
         w->m.oom = 0;
         w->a.grow = av_wgrow_;
         w->a.ctx = P;
+        w->h.grow = av_whgrow_;
+        w->h.ctx = P;
     }
 }
 
@@ -15880,6 +15918,9 @@ static void av_genfn_(av_out *out, av_fn *f)
     g->a.m = m;
     g->a.b = &text->b;
     g->a.sec = text;
+    // the last changes to the function: in the home arena (the module's)
+    av_arena *outa = m->arena;
+    m->arena = m->home;
     if (f->optimized && !f->rotated && av_optstop_ > 6 && !(av_optbits_ & 1024)) {
         f->rotated = 1;
         av_orotate_(m, f);
@@ -15888,6 +15929,7 @@ static void av_genfn_(av_out *out, av_fn *f)
     if (f->optimized && m->opt >= 2 && !(av_optbits_ & 131072)) av_splitloops_(g, m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_sinkcmps_(m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_foldloads_(g);
+    m->arena = outa;
     // no frame pointer where nothing needs one: rbp is then a register
     g->fpo = m->opt >= 2 && !out->debug && !f->variadic && !f->hasframe && !f->hasasm && !win
              && !(av_optbits_ & 16384);
@@ -18268,12 +18310,15 @@ static void av_agenfn_(av_out *out, av_fn *f)
         av_cgerr_(g, -1, "inline assembly is not supported on aarch64");
         return;
     }
+    av_arena *outa = m->arena;   // changes to the function: in the home arena
+    m->arena = m->home;
     if (f->optimized && !f->rotated && av_optstop_ > 6 && !(av_optbits_ & 1024)) {
         f->rotated = 1;
         av_orotate_(m, f);
     }
     if (f->optimized && m->opt >= 2 && !(av_optbits_ & 8192)) av_taildup_(m, f);
     if (f->optimized && !(av_optbits_ & 8192)) av_sinkcmps_(m, f);
+    m->arena = outa;
     for (i32 i = 0; i < f->nins; i++) {
         u8 op = f->ins[i].op;
         if (op == O_ALLOCA || op == O_SPRESTORE) A.dynsp = 1;
