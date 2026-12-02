@@ -5705,12 +5705,13 @@ static void av_regalloc_(av_cg *g)
     struct { i32 s, e, next; } *rp = 0;
     i32 nrp = 0, crp = 0;
     i32 *head = NEW(m, n, i32), *tail = NEW(m, n, i32), *open = NEW(m, n, i32), *opened = NEW(m, n, i32);
+    i32 *inopen = NEW(m, n, i32);   // the block (k) that last put d in opened
     i64 *wt = NEW(m, n, i64);
     i32 *r11use = NEW(m, f->nins + 1, i32), nr11 = 0;   // where R11 is scratch
     i32 *rdxuse = NEW(m, f->nins + 1, i32), nrdx = 0;   // where RDX is
     struct { i32 d, s, e; } *br = 0;   // one block's ranges, latest first
     i32 nbr = 0, cbr = 0;
-    for (i32 d = 0; d < n; d++) head[d] = tail[d] = open[d] = -1;
+    for (i32 d = 0; d < n; d++) head[d] = tail[d] = open[d] = inopen[d] = -1;
     for (i32 k = 0; k < g->nblk; k++) {
         av_blk *b = &g->blk[k];
         if (!b->reach) continue;
@@ -5740,7 +5741,7 @@ static void av_regalloc_(av_cg *g)
         for (i32 q = 0; q < b->nlout; q++) {
             i32 d = b->lout[q];
             open[d] = b->bend;
-            opened[no++] = d;
+            if (inopen[d] != k) { inopen[d] = k; opened[no++] = d; }
         }
         for (i32 i = b->last; i >= b->first; i--) {
             av_ins *in = &f->ins[i];
@@ -5763,7 +5764,11 @@ static void av_regalloc_(av_cg *g)
             i32 nu = av_uses_(g, in);
             for (i32 j = 0; j < nu; j++) {
                 i32 d = g->dense[g->tmp[j]];
-                if (d >= 0 && open[d] < 0) { open[d] = pos; opened[no++] = d; }
+                if (d >= 0 && open[d] < 0) {
+                    open[d] = pos;
+                    // once each: a value defined again reopens (opened holds n)
+                    if (inopen[d] != k) { inopen[d] = k; opened[no++] = d; }
+                }
             }
         }
         for (i32 j = 0; j < no; j++) {
