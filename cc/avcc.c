@@ -3192,7 +3192,7 @@ static av_val builtin(cp_node *e, int *done)
         int32_t ix[64];
         int k = 0, ok = n <= 64;
         for (cp_node *x = a1->next; x && k < n && ok; x = x->next) {
-            int64_t v;
+            int64_t v = 0;
             ok = x->isconst && cp_constint(x, &v) && v >= -1 && v < 2*na;
             ix[k++] = (int32_t)v;
         }
@@ -6841,7 +6841,6 @@ int main(int argc, char **argv)
         for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
         return system(cmd) != 0;
     }
-    int ncomp = nob;   // objects compiled here, before the given ones
     for (int i = 0; i < objs.n; i++) {
         objbytes[nob] = av_readfile(&aa, objs.v[i]);
         if (!objbytes[nob++].data) {
