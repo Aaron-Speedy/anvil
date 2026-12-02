@@ -37,6 +37,19 @@
 // operations. Not supported: MMX intrinsics, MSVC inline assembly,
 // catching hardware exceptions with __except. Bit-field types promote as cparse
 // types them, which for fields wider than int differs from gcc.
+//
+// -target wasm32-wasi (wasm32-wasip1, wasm32-unknown-wasi): WebAssembly
+// modules for WASI, against wasi-libc (--sysroot, AVCC_WASI_SYSROOT;
+// default /usr/share/wasi-sysroot) with clang's predefined macros
+// (AVCC_WASMCC) and C23 unless -std says otherwise, linked by wasm-ld
+// (AVCC_WASMLD) with crt1-command.o, -lsetjmp, -lc and compiler-rt's
+// builtins (AVCC_WASMRT); -c makes wasm-ld objects. ILP32; main is named
+// as clang names it (__main_argc_argv, __main_void). One ABI difference
+// from clang: long double is double (8 bytes; clang's is IEEE quad, 16),
+// so code passing long double to clang-built code, or printing it with
+// %Lf through wasi-libc, does not agree. setjmp and longjmp use the
+// exception handling proposal (node 22+). Not on wasm32: -run, inline
+// assembly, x86 intrinsics, __builtin_setjmp, threads.
 #define _POSIX_C_SOURCE 200809L   // clock_gettime (AVCC_TIME)
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
@@ -2987,23 +3000,41 @@ static av_val builtin(cp_node *e, int *done)
     cp_str name = c->text;
     cp_node *a0 = argn(e, 0), *a1 = argn(e, 1), *a2 = argn(e, 2);
     *done = 1;
-    // (va_list is an array on System V, a pointer on Windows: the
-    // va_list object is where the array decays to, or the variable)
+    // (va_list is an array on System V, a pointer on Windows and wasm32:
+    // the va_list object is where the array decays to, or the variable,
+    // which may be in a register: then through a copy in memory)
     if (namedis(c, "__builtin_va_start") || namedis(c, "__builtin_c23_va_start")) {
-        av_vastart(F, win || wasm ? addr(a0) : rval(a0));
+        if (!win && !wasm) { av_vastart(F, rval(a0)); return I32(0); }
+        LV lv = lval(a0);
+        av_val p = lv.k == LV_VAR ? av_local(F, AV_VALIST) : lv.p;
+        av_vastart(F, p);
+        if (lv.k == LV_VAR) av_set(F, lv.p, av_load(F, AV_PTR, p));
         return I32(0);
     }
     if (namedis(c, "__builtin_va_end")) { discard(a0); return I32(0); }
     if (namedis(c, "__builtin_va_copy")) {
-        av_val d = win || wasm ? addr(a0) : rval(a0);
-        av_copy(F, d, win || wasm ? addr(a1) : rval(a1), AV_VALIST);
+        if (!win && !wasm) { av_val d = rval(a0); av_copy(F, d, rval(a1), AV_VALIST); return I32(0); }
+        av_val v = rval(a1);   // a pointer: copied as one
+        LV lv = lval(a0);
+        if (lv.k == LV_VAR) av_set(F, lv.p, v); else av_store(F, lv.p, v);
         return I32(0);
     }
     if (namedis(c, "__builtin_va_arg")) {
         cp_type *t = ST(e->ty);
-        av_val ap = win || wasm ? addr(a0) : rval(a0);
-        if (isrec(t)) return av_addrof(F, av_vaarg(F, rect(t, e), ap));
-        return av_vaarg(F, sty(t, e), ap);
+        if (!win && !wasm) {
+            av_val ap = rval(a0);
+            if (isrec(t)) return av_addrof(F, av_vaarg(F, rect(t, e), ap));
+            return av_vaarg(F, sty(t, e), ap);
+        }
+        LV lv = lval(a0);
+        av_val ap = lv.p;
+        if (lv.k == LV_VAR) {
+            ap = av_local(F, AV_VALIST);
+            av_store(F, ap, lv.p);
+        }
+        av_val r = isrec(t) ? av_addrof(F, av_vaarg(F, rect(t, e), ap)) : av_vaarg(F, sty(t, e), ap);
+        if (lv.k == LV_VAR) av_set(F, lv.p, av_load(F, AV_PTR, ap));
+        return r;
     }
     if (namedis(c, "__builtin_expect") || namedis(c, "__builtin_expect_with_probability")
             || namedis(c, "__builtin_assume_aligned")) {
@@ -4335,7 +4366,7 @@ static void sfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
     }
     // a later initializer replaces an earlier one
     for (int i = 0; i < c->nr; i++) {
-        if (c->r[i].off < off + (t->size > 0 ? t->size : 1) && c->r[i].off + 8 > off) {
+        if (c->r[i].off < off + (t->size > 0 ? t->size : 1) && c->r[i].off + (wasm ? 4 : 8) > off) {
             c->r[i--] = c->r[--c->nr];
         }
     }
@@ -4470,7 +4501,7 @@ static char const *staticobj(cp_type *t, cp_node *init, int flags, char const *n
         if (c.r[i].off < at) continue;
         if (c.r[i].off > at) av_dbytes(d, c.b + at, c.r[i].off - at);
         av_daddr(d, avs(c.r[i].sym), c.r[i].add);
-        at = c.r[i].off + 8;
+        at = c.r[i].off + (wasm ? 4 : 8);   // a pointer
     }
     int nonzero = 0;
     for (int64_t i = at; i < size; i++) nonzero |= c.b[i];
@@ -6497,7 +6528,7 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
     for (int k = 0; k < ldirs->n; k++) cmd = fmt("%s -L'%s'", cmd, ldirs->v[k]);
     for (int k = 0; k < libs->n; k++) cmd = fmt("%s -l'%s'", cmd, libs->v[k]);
     if (!nostart) {
-        cmd = fmt("%s -lc", cmd);
+        cmd = fmt("%s -lsetjmp -lc", cmd);
         char *rt = fmt("%s/libclang_rt.builtins.a", lib);
         FILE *f = fopen(rt, "rb");
         if (!f) {   // clang's own, where installed
@@ -6769,6 +6800,7 @@ int main(int argc, char **argv)
             "-U__LDBL_DENORM_MIN__", "-D__LDBL_DENORM_MIN__=4.94065645841246544177e-324L", 0,
         };
         for (int k = 0; ld[k]; k++) push(&ppargs, ld[k]);
+        push(&ppargs, "-D__wasm_exception_handling__");   // setjmp: anvil throws as clang -mllvm -wasm-enable-sjlj does
         int std = 0;   // C23 unless asked otherwise, as gcc's default (clang's is gnu17)
         for (int k = 0; k < ppargs.n; k++) std |= !strncmp(ppargs.v[k], "-std=", 5);
         if (!std) push(&ppargs, "-std=gnu23");

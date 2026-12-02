@@ -3,7 +3,9 @@
 # Programs built by avcc -target wasm32-wasi (at -O0 and -O2) run under
 # node's WASI, their output compared with clang --target=wasm32-wasip1's
 # (or NAME.out for avcc-only tests): avcc's language tests that are not
-# about x86 or threads, then random programs. Every module must pass
+# about x86 or threads; with CTS (a c-testsuite checkout) its tests; with
+# CSMITH (bin/csmith, include/) $NCSMITH random programs (default 20)
+# against clang's. Every module must pass
 # WebAssembly.validate (run.mjs checks). Needs node, wasm-ld, clang and a
 # wasi-libc sysroot (AVCC_WASI_SYSROOT, with libclang_rt.builtins.a in
 # lib/wasm32-wasip1); skips when one is missing.
@@ -23,21 +25,50 @@ import { readFileSync } from 'node:fs';
 import { WASI } from 'node:wasi';
 const bytes = readFileSync(process.argv[2]);
 if (!WebAssembly.validate(bytes)) { console.log('invalid module'); process.exit(125); }
-const wasi = new WASI({ version: 'preview1', args: process.argv.slice(2), env: {}, returnOnExit: true });
+const wasi = new WASI({ version: 'preview1', args: process.argv.slice(2), env: {}, preopens: { '.': '.' }, returnOnExit: true });
 const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), wasi.getImportObject());
 process.exit(wasi.start(inst));
 JS
 RT=$S/lib/wasm32-wasip1/libclang_rt.builtins.a
 CL="clang --target=wasm32-wasip1 --sysroot=$S -nodefaultlibs -w -std=gnu2x"
-run() { timeout 60 node --no-warnings $T/run.mjs "$@"; }
+run() { (cd $T && timeout 60 node --no-warnings $T/run.mjs "$@"); }   # files in $T
 pass=0 fail=0
 note() { echo "$1"; fail=$((fail+1)); }
-# language tests, less those about x86, threads and long double
+# the API (tests/wasmapi.c): a library's exports called, a WASI program,
+# an object wasm-ld links, av_wasmexport's names in each
+cat > $T/api.mjs <<'JS'
+import { readFileSync } from 'node:fs';
+const names = b => WebAssembly.Module.exports(new WebAssembly.Module(b)).map(e => e.name).sort().join(' ');
+for (const o of [0, 2]) {
+    const { instance } = await WebAssembly.instantiate(readFileSync(`lib${o}.wasm`), {});
+    const e = instance.exports;
+    console.log(e.fact(20n), [1, 2, 3, 100, 7, -5].map(e.classify).join(' '), e.sumarr(10), e.narrow(100), e.narrow(-200),
+        e.fmix(1.5, 2.5), e.indirect(3), e.bump(), e.bump(), e.irr(3), e.irr(8), e.ucast8(-3).toString(16));
+    console.log(names(readFileSync(`prog${o}.wasm`)), '|', names(readFileSync(`link${o}.wasm`)));
+}
+JS
+if cc -std=c99 -w -I. -o $T/api tests/wasmapi.c -lm && (cd $T && ./api) > $T/err 2>&1; then
+    for o in 0 2; do wasm-ld --no-entry --allow-undefined -o $T/link$o.wasm $T/obj$o.o 2>> $T/err; done
+    (cd $T && node --no-warnings api.mjs && for o in 0 2; do node --no-warnings run.mjs prog$o.wasm; echo "exit $?"; done) > $T/got 2>&1
+    cat > $T/want <<'OUT'
+2432902008176640000n 10 20 20 30 0 -1 409114n -56 -100 4.75 20 42 43 201 404 fffffffd
+_start main memory speak | main memory speak
+2432902008176640000n 10 20 20 30 0 -1 409114n -56 -100 4.75 20 42 43 201 404 fffffffd
+_start main memory speak | main memory speak
+hello from anvil
+exit 41
+hello from anvil
+exit 41
+OUT
+    cmp -s $T/want $T/got && pass=$((pass+1)) || { note "API: differs"; diff $T/want $T/got | head; head -3 $T/err; }
+else note "API: $(head -c 200 $T/err)"; fi
+# language tests, less those about x86, threads, long double and 64-bit
+# long (switch, overflow)
 for f in cc/tests/lang/*.c; do
     n=$(basename $f .c)
     case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|int128|bitint_big|smallmem|mathops|switch|overflow) continue;; esac
     if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
-    elif [ $n = initrange ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges clang lacks
+    elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj
     else $CL -o $T/c.wasm $f -lc -lm $RT 2> /dev/null && run $T/c.wasm > $T/want 2>&1 || { note "$n: clang failed"; continue; }; fi
     r=""
     for o in 0 2; do
@@ -46,6 +77,33 @@ for f in cc/tests/lang/*.c; do
     done
     if [ -n "$r" ]; then note "$n:$r"; else pass=$((pass+1)); fi
 done
+lang=$((pass - 1))   # less the API
+# c-testsuite at -O2: clang's output (its expected output assumes LP64),
+# or the expected output where clang fails
+if [ -n "$CTS" ]; then
+    for c in $CTS/tests/single-exec/*.c; do
+        n=$(basename $c .c)
+        $CL -std=gnu17 -o $T/c.wasm $c -lc -lm $RT 2> /dev/null && run $T/c.wasm > $T/want 2>&1 || cp $c.expected $T/want
+        if timeout 60 $AVCC -target wasm32-wasi -std=gnu17 -O2 -o $T/x.wasm $c -lm > $T/err 2>&1 && run $T/x.wasm > $T/out 2>&1 &&
+            cmp -s $T/out $T/want; then pass=$((pass+1)); else note "c-testsuite $n: $(head -c 120 $T/err | tr '\n' ' ')"; fi
+    done
+fi
+cts=$((pass - lang - 1))
+# csmith: the checksums clang's program prints (skipped when it takes over 10 s)
+if [ -n "$CSMITH" ]; then
+    i=1 skip=0
+    while [ $i -le ${NCSMITH:-20} ]; do
+        $CSMITH/bin/csmith --seed $i -o $T/p.c > /dev/null 2>&1
+        if ! $CL -O1 -I$CSMITH/include -o $T/c.wasm $T/p.c -lc $RT 2> /dev/null || ! timeout 10 node --no-warnings $T/run.mjs $T/c.wasm > $T/want 2>&1; then
+            skip=$((skip+1)); i=$((i+1)); continue
+        fi
+        for o in 0 2; do
+            timeout 120 $AVCC -target wasm32-wasi -w -O$o -I$CSMITH/include -o $T/a.wasm $T/p.c > $T/err 2>&1 && run $T/a.wasm > $T/got 2>&1 &&
+                cmp -s $T/want $T/got && pass=$((pass+1)) || { note "csmith seed $i -O$o: $(head -c 120 $T/err | tr '\n' ' ')"; cp $T/p.c ${TMPDIR:-/tmp}/wasm-csmith-$i.c; }
+        done
+        i=$((i+1))
+    done
+fi
 rm -rf $T
-echo "wasm tests: $pass passed, $fail failed"
+echo "wasm tests: $pass passed ($lang language, $cts c-testsuite), $fail failed"
 [ $fail = 0 ]

@@ -8,6 +8,7 @@
 #   TCC=dir       a tcc source tree (its tests2, for avcc)
 #   CSMITH=dir    a csmith install (bin/csmith, include/), for avcc
 #   CPARSE_H=file another cparse.h to build avcc with (default ../cparse)
+#   AVCC_WASI_SYSROOT=dir  wasi-libc (with node, clang, wasm-ld): wasm32
 cd "$(dirname "$0")/.." || exit 1
 full=0; [ "$1" = full ] && full=1
 T=${TMPDIR:-/tmp}/anvil-run.$$
@@ -89,6 +90,10 @@ if [ -f ../cparse/cparse.h ]; then
         cc/tests/csmith.sh $T/avcc $CSMITH 1 $n > $T/csm 2>&1; r=$(last $T/csm)
         case "$r" in *" 0 failed"*) note "avcc: csmith" "ok: $r";; *) note "avcc: csmith" "$r";; esac
     fi
+    # WebAssembly: the API, avcc -target wasm32-wasi (and CTS, CSMITH) under node
+    NCSMITH=$((full ? 100 : 20)) tests/wasm.sh $T/avcc > $T/wasm 2>&1; r=$(last $T/wasm)
+    case "$r" in *skipped*) note "wasm32 (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "wasm32 (node)" "ok: ${r#wasm tests: }";;
+        *) note "wasm32 (node)" "$r"; head -10 $T/wasm;; esac
 else
     note "avcc" "skipped (no ../cparse/cparse.h)"
 fi
