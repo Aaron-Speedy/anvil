@@ -69,6 +69,12 @@ Brayer; their bug reports come here. Installed avcc:
 new file in build/, mv over; the previous one stays as build/avcc.prev).
 
 Installed builds:
+- 2026-12-02 16:16: 9200175 (avcc 1.1): Core3's fixes (atomic orders,
+  -rdynamic, max_align_t in C99, av_hostlibs) and two UBSan findings;
+  run.sh (m8, core-customs) passed its x86-64 Linux parts (no cross tools
+  there; aarch64/Windows checked on vigor earlier).
+- 2026-12-02 15:43: 0752599 (avcc 1.1): the SIMD and docs merges
+  (__builtin_cpu_init/cpu_supports, Core3's cpu.c).
 - 2026-12-02: df4430d (avcc 1.1), after run.sh (maint4) and deep.sh
   (maint1) passed; build/avcc.prev is the Nov 27 opt-push build (1.0).
 
