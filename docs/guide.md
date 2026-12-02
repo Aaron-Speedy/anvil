@@ -449,10 +449,51 @@ mingw's ld), data in DLLs only through `__imp_` pointers, destructors run
 when `main` returns (not from `exit`), console programs only, and the
 module's own exports only in DLLs.
 
-### WebAssembly
+### WebAssembly (`AV_WASM32`)
 
-A wasm32 target is in progress. This section will describe it when it is
-part of a release.
+WebAssembly with 32-bit memory, the C ABI clang has for wasm32: `PTR` is
+4 bytes (as are `av_daddr`'s addresses) and `va_list` a pointer; `I64`
+and `F64` are aligned to 8. `#if ANVIL_HAS_WASM32` tells a front end the
+target exists. Values are WebAssembly locals (`I8` to `I32` and `PTR` an
+i32, kept normalized; `I64` an i64), control flow becomes structured
+blocks and loops, and an irreducible function becomes a loop over a
+`br_table`. Stack objects live in linear memory below the
+`__stack_pointer` global. Aggregates are passed by reference to a copy
+(a struct of one scalar member as that scalar) and returned through a
+hidden pointer; variadic arguments are passed in a memory buffer, so a
+call to a variadic function needs its named parameter count: `av_callv`,
+or the callee's `av_func` or `av_extern`.
+
+WebAssembly imports every function it calls by type, and must know an
+address is a function's: `av_extern(m, name, ret, n, params, variadic)`
+declares an external function. `av_wasmimport(m, name, module, field)`
+imports one from a given module (default `env`, its own name), such as
+WASI's `fd_write`. `av_wasmexport(m, name, as)` exports a function under
+a name of its choice.
+
+`av_object` writes a relocatable object for `wasm-ld` (the WASI SDK's
+linker), with exported functions marked so wasm-ld keeps and exports
+them. `av_link` writes a whole module: data from address 1024, a 1 MiB
+stack, a function table for addresses taken, the memory and the entry
+exported, and a `name` section. Its own `_start` runs the constructors,
+gets the arguments through WASI and calls `main`, then `proc_exit`;
+destructors are registered with `atexit`. `shared` exports every global
+function and has no entry; `av_wasmexport`'s names are exported either
+way.
+
+setjmp and longjmp, called by those names, are lowered as clang's
+`-mllvm -wasm-enable-sjlj` does it, with the exception handling proposal
+(`try_table`, exnref: node 22 and later, wasmtime with `-W exceptions`).
+setjmp records its site in the `jmp_buf` through wasi-libc's
+`__wasm_setjmp`, longjmp throws the `__c_longjmp` tag, and the function
+that called setjmp catches it and resumes after that site. Locals keep
+their latest values, as volatile ones do. Such code needs `wasm-ld` and
+wasi-libc's `-lsetjmp`; `av_link` refuses it.
+
+Limits: no JIT, no `AV_F80`, no inline assembly, no static chains, no
+vector values or `av_x86`, no `av_listing`; thread-locals are ordinary
+data (one thread). avcc's `long double` is `double` on wasm32 (clang's is
+IEEE quad): they disagree on it across a call.
 
 ## 8. Objects
 

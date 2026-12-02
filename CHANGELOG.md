@@ -4,6 +4,39 @@ Versions before 1.0 promise no compatibility. From 1.0 on, the promise in
 `anvil.h` (next to `ANVIL_VERSION`) holds: within a major version names
 and values keep their meaning and minor versions only add.
 
+## Unreleased (toward 1.0)
+
+Added:
+
+- A WebAssembly target (`AV_WASM32`, `#if ANVIL_HAS_WASM32`): clang's
+  wasm32 C ABI, structured control flow from any CFG, relocatable
+  objects for wasm-ld and whole WASI modules from `av_link`; setjmp and
+  longjmp with the exception handling proposal; `av_callv`,
+  `av_extern`, `av_wasmimport`, `av_wasmexport`. avcc
+  `-target wasm32-wasi` with wasi-libc.
+- Memory orders for atomics: `av_aloado`, `av_astoreo` (`AV_SEQCST`,
+  `AV_RELAXED`, `AV_ACQUIRE`, `AV_RELEASE`, `AV_ACQREL`); relaxed and
+  release stores are plain stores.
+- `av_linkopts.exportdynamic` (avcc `-rdynamic`) and, hosted,
+  `av_hostlibs`: link options for this machine's C library as gcc
+  links.
+- Out of memory: output functions change the module only in its home
+  arena, so an output arena may be freed; running out there leaves the
+  module usable.
+
+Changed:
+
+- `av_target` after making a type or function is an error.
+- Scalar replacement through whole-aggregate copies (by-value struct
+  temporaries in registers), overflow checks computed once, comparison
+  identities folded.
+
+Fixed:
+
+- A register-allocation list overflow (values reopened in a block wrote
+  past it), sanitizer findings (an out-of-bounds lane-type read, shifts
+  by 64), and avcc's `max_align_t` under `-std=c99`.
+
 ## 0.9.0 (2026-12-02): the 1.0 candidate
 
 The `gaps` branch, from 0.1.0 (`known-good`) through b14d00f.
@@ -82,8 +115,6 @@ Fixed:
   members of static objects, VLAs left by `goto`, `-g` records reached
   through typedef'd pointers, file-scope asm failures, intrinsics
   advertised where avcc has none.
-
-In progress: a WebAssembly (wasm32) target.
 
 ## 0.1.0 (2026-11-25)
 

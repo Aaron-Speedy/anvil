@@ -325,6 +325,14 @@ kernel32, winpthreads, libgcc, and `-l` ones); `-shared` makes a DLL:
 
     ./avcc -target x86_64-windows-gnu -O2 -o prog.exe prog.c
 
+With `-target wasm32-wasi` (or `wasm32-wasip1`, `wasm32-unknown-wasi`) it
+makes WebAssembly modules for WASI: wasi-libc's headers and clang's wasm32
+macros (`--sysroot` or `AVCC_WASI_SYSROOT`), objects for `wasm-ld`, and
+programs linked by `wasm-ld` with wasi-libc and compiler-rt's builtins.
+They run under node, wasmtime or a browser's WASI shim:
+
+    ./avcc -target wasm32-wasi --sysroot=$WASI_SYSROOT -O2 -o prog.wasm prog.c
+
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
@@ -347,6 +355,11 @@ kernel32, winpthreads, libgcc, and `-l` ones); `-shared` makes a DLL:
   `__imp_` pointers (no auto-import), destructors run when main returns
   (not from `exit`), a console subsystem, and the module's own exports
   only in DLLs.
+- On WebAssembly: `long double` is `double` (clang's is IEEE quad, 16
+  bytes: they disagree on it across a call, and wasi-libc's `%Lf` reads
+  quad); setjmp and longjmp need the exception handling proposal and
+  wasm-ld (`av_link` refuses them); no JIT, `AV_F80`, inline assembly,
+  vector values, static chains or threads.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by

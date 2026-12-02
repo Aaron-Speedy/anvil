@@ -260,7 +260,30 @@ void av_pic(av_module *, int32_t on);
 // executable or DLL (see av_linkopts). Thread-locals go through the TEB
 // and _tls_index; frames and alloca over a page touch each page. No JIT,
 // no vector values or av_x86, and no av_listing.
-enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN };
+//
+// AV_WASM32 is WebAssembly (32-bit memory), the C ABI clang has for
+// wasm32: PTR is 4 bytes (av_daddr too) and va_list a pointer; I64 and
+// F64 are aligned to 8. av_object writes a relocatable WebAssembly object
+// for wasm-ld (the WASI SDK's linker), av_link a whole module (see
+// av_linkopts). Stack objects live in linear memory below the
+// __stack_pointer global. Aggregates are passed by reference to a copy
+// (a struct of one scalar member as that scalar), and returned through a
+// hidden pointer; variadic arguments are passed in memory, so calls to a
+// variadic function need its named parameter count (av_callv, or the
+// callee's av_func or av_extern). Integer values are WebAssembly i32
+// (I8 to I32, PTR) and i64 locals; control flow becomes structured
+// blocks and loops (an irreducible function a loop over a br_table).
+// Calls to setjmp and longjmp (by those names, and _setjmp, sigsetjmp)
+// are clang's -mllvm -wasm-enable-sjlj lowering, with the exception
+// handling proposal (try_table, exnref; node 22+, wasmtime with -W
+// exceptions): setjmp records its site in the jmp_buf through wasi-libc's
+// __wasm_setjmp, longjmp throws the __c_longjmp tag, and a function that
+// calls setjmp catches it and resumes after the site; its locals keep
+// their latest values. Such objects need wasm-ld and -lsetjmp (av_link
+// refuses them). Not supported: AV_F80, inline assembly, static chains,
+// vector values, the JIT; thread-locals are ordinary data (one thread).
+enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32 };
+#define ANVIL_HAS_WASM32 1   // for #if: AV_WASM32 exists
 void av_target(av_module *, int32_t target);
 
 // Symbols are named by string. A name used (av_sym, av_daddr) but not
@@ -281,6 +304,21 @@ enum {
 // av_frameaddr, AV_I128 values, av_chain or a call with a static chain,
 // or takes or returns AV_F80.
 void av_symflags(av_module *, av_str name, int32_t flags);
+// Declare an external function's type (WebAssembly needs one for every
+// function it imports, and must know an address is a function's, not
+// data's: one used only as av_sym has no other source). Other targets
+// ignore it. Calls give the type of functions declared neither way.
+void av_extern(av_module *, av_str name, av_type ret, int32_t nparams,
+               av_type const *params, int32_t variadic);
+// WebAssembly: import function name as field of module (default "env",
+// name), as av_link and wasm-ld do; e.g. "wasi_snapshot_preview1",
+// "fd_write". Other targets ignore it.
+void av_wasmimport(av_module *, av_str name, av_str module, av_str field);
+// WebAssembly: export function name as as (as.len 0: as name). av_link
+// exports these (and, shared, every global function); an object marks
+// them exported (wasm-ld keeps them; another as is an alias of name).
+// Other targets ignore it.
+void av_wasmexport(av_module *, av_str name, av_str as);
 // Put data in a named section (".init_array" and ".fini_array" entries,
 // or any name; the linker defines __start_X and __stop_X for a section
 // named X). Functions stay in .text, and thread-locals in .tdata/.tbss.
@@ -332,8 +370,9 @@ void av_dfloat(av_data *, av_type, double);
 void av_dfloat80(av_data *, uint64_t significand, uint16_t signexp);  // 16 bytes
 void av_dbytes(av_data *, void const *, ptrdiff_t);
 void av_dzero(av_data *, int64_t);
-// The 8-byte address of sym plus addend (a relocation: sym may be defined
-// anywhere, here or in another object or library).
+// The address of sym plus addend, PTR's size (8 bytes, 4 on wasm32): a
+// relocation (sym may be defined anywhere, here or in another object or
+// library).
 void av_daddr(av_data *, av_str sym, int64_t addend);
 
 // ----------------------------------------------------------------------
@@ -617,6 +656,12 @@ av_val av_addrof(av_fn *, av_val agg);
 av_val av_call(av_fn *, av_val callee, av_type ret, int32_t n, av_val const *args);
 // A call that also passes a static chain (see av_chain).
 av_val av_callc(av_fn *, av_val callee, av_val chain, av_type ret, int32_t n, av_val const *args);
+// A call to a variadic function whose first nfixed arguments are its
+// named parameters (the rest are "..."). The same as av_call except on
+// WebAssembly, where the rest are passed in memory; there a plain av_call
+// of a variadic function defined in the module or declared by av_extern
+// uses its count.
+av_val av_callv(av_fn *, av_val callee, av_type ret, int32_t nfixed, int32_t n, av_val const *args);
 #define AV_ARGS(...) \
     (int32_t)(sizeof((av_val[]){__VA_ARGS__})/sizeof(av_val)), (av_val[]){__VA_ARGS__}
 
@@ -1230,7 +1275,10 @@ struct av_module {
     i32         noptfns;     // functions optimized so far (for bisecting)
     i32         cpu;         // av_cpu features
     av_buf      vbytes;      // the lanes of constant vectors (V_VEC), 32-byte aligned
-    i32         target;      // AV_X86_64, AV_AARCH64, AV_X86_64_WIN
+    i32         target;      // AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32
+    struct av_wimp *wimps; i32 nwimps, cwimps;   // av_wasmimport
+    struct av_wexp *wexps; i32 nwexps, cwexps;   // av_wasmexport
+    struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -1906,6 +1954,70 @@ void av_symsection(av_module *m, av_str name, av_str section)
     m->syms[s].section = av_strdup_(m, section);
 }
 
+// av_extern's declarations and av_wasmimport's names, by symbol
+struct av_wsig { i32 sym; av_type ret; i32 nparams; av_type *params; b32 variadic; };
+struct av_wimp { i32 sym; av_str module, field; };
+struct av_wexp { i32 sym; av_str as; };
+
+void av_extern(av_module *m, av_str name, av_type ret, int32_t nparams,
+               av_type const *params, int32_t variadic)
+{
+    GUARD(m, );
+    if (!av_goodname_(name) || nparams < 0 || (nparams && !params)) {
+        av_merr_(m, "av_extern: bad name or parameters");
+        return;
+    }
+    if (ret != AV_VOID && (!av_validtype_(m, ret) || ret == AV_VALIST)) {
+        av_merr_(m, "av_extern: %S: bad return type %d", name, ret);
+        return;
+    }
+    for (i32 i = 0; i < nparams; i++) {
+        if (!av_validtype_(m, params[i]) || params[i] == AV_VOID || params[i] == AV_VALIST) {
+            av_merr_(m, "av_extern: %S: parameter %d has bad type %d", name, i, params[i]);
+            return;
+        }
+    }
+    i32 s = av_intern_(m, name);
+    struct av_wsig *w = 0;
+    for (i32 i = 0; i < m->nwsigs && !w; i++) if (m->wsigs[i].sym == s) w = &m->wsigs[i];
+    if (!w) w = PUSH(m, m->wsigs, m->nwsigs, m->cwsigs);
+    w->sym = s;
+    w->ret = ret;
+    w->nparams = nparams;
+    w->params = NEW(m, nparams + 1, av_type);
+    for (i32 i = 0; i < nparams; i++) w->params[i] = params[i];
+    w->variadic = variadic != 0;
+}
+
+void av_wasmimport(av_module *m, av_str name, av_str module, av_str field)
+{
+    GUARD(m, );
+    if (!av_goodname_(name) || !module.len || !field.len) {
+        av_merr_(m, "av_wasmimport: bad name");
+        return;
+    }
+    i32 s = av_intern_(m, name);
+    struct av_wimp *w = 0;
+    for (i32 i = 0; i < m->nwimps && !w; i++) if (m->wimps[i].sym == s) w = &m->wimps[i];
+    if (!w) w = PUSH(m, m->wimps, m->nwimps, m->cwimps);
+    w->sym = s;
+    w->module = av_strdup_(m, module);
+    w->field = av_strdup_(m, field);
+}
+
+void av_wasmexport(av_module *m, av_str name, av_str as)
+{
+    GUARD(m, );
+    if (!as.len) as = name;
+    if (!av_goodname_(name) || !av_goodname_(as)) {
+        av_merr_(m, "av_wasmexport: bad name");
+        return;
+    }
+    struct av_wexp *w = PUSH(m, m->wexps, m->nwexps, m->cwexps);
+    w->sym = av_intern_(m, name);
+    w->as = av_strdup_(m, as);
+}
+
 void av_alias(av_module *m, av_str name, av_str target)
 {
     GUARD(m, );
@@ -2232,7 +2344,7 @@ void av_daddr(av_data *d, av_str sym, int64_t addend)
     r->add = addend;
     d->m->syms[r->sym].used = 1;
     d->nonzero = 1;
-    av_putz_(d->m, &d->bytes, 8);
+    av_putz_(d->m, &d->bytes, d->m->types[AV_PTR].size);
 }
 
 // ----------------------------------------------------------------------
@@ -3617,7 +3729,7 @@ void av_pic(av_module *m, int32_t on)
 void av_target(av_module *m, int32_t target)
 {
     GUARD(m, );
-    if (target != AV_X86_64 && target != AV_AARCH64 && target != AV_X86_64_WIN) {
+    if (target != AV_X86_64 && target != AV_AARCH64 && target != AV_X86_64_WIN && target != AV_WASM32) {
         av_merr_(m, "av_target: unknown target %d", target);
         return;
     }
@@ -3626,7 +3738,9 @@ void av_target(av_module *m, int32_t target)
         return;
     }
     m->target = target;
-    m->types[AV_VALIST].size = target == AV_AARCH64 ? 32 : target == AV_X86_64_WIN ? 8 : 24;
+    m->types[AV_VALIST].size = target == AV_AARCH64 ? 32 : target == AV_X86_64_WIN ? 8 : target == AV_WASM32 ? 4 : 24;
+    m->types[AV_VALIST].align = target == AV_WASM32 ? 4 : 8;
+    m->types[AV_PTR].size = m->types[AV_PTR].align = target == AV_WASM32 ? 4 : 8;
 }
 
 void av_store(av_fn *f, av_val addr, av_val v)
@@ -3755,6 +3869,22 @@ av_val av_callc(av_fn *f, av_val callee, av_val chain, av_type ret, int32_t n, a
     NEST(f->m);
     av_val r = av_call(f, callee, ret, n, args);
     if (f->nins > nins && f->ins[f->nins - 1].op == O_CALL) f->ins[f->nins - 1].idx = c;
+    return r;
+}
+
+av_val av_callv(av_fn *f, av_val callee, av_type ret, int32_t nfixed, int32_t n, av_val const *args)
+{
+    FGUARD(f, AV_NONE);
+    if (nfixed < 0 || nfixed > n || nfixed > 254) {
+        av_ferr_(f, "av_callv: bad named argument count %d of %d", nfixed, n);
+        nfixed = n < 254 ? n : 254;
+    }
+    i32 nins = f->nins;
+    av_val r = av_call(f, callee, ret, n, args);
+    if (f->nins > nins && f->ins[f->nins - 1].op == O_CALL) {
+        f->ins[f->nins - 1].sub = 1;   // variadic: scale named arguments
+        f->ins[f->nins - 1].scale = (u8)nfixed;
+    }
     return r;
 }
 
@@ -4628,7 +4758,7 @@ static av_str av_dump_(av_module *m)
                 av_fmt_(m, &b, " $%S", m->syms[d->rels[r].sym].name);
                 if (d->rels[r].add) av_fmt_(m, &b, "%s%D", d->rels[r].add > 0 ? "+" : "",
                                             d->rels[r].add);
-                i += 7;
+                i += m->types[AV_PTR].size - 1;
                 r++;
                 continue;
             }
@@ -20433,10 +20563,14 @@ static av_str av_writecoff_(av_module *m, av_obj *o)
     return (av_str){(char *)out.data, out.len};
 }
 
+static av_str av_wasmobj_(av_module *m);
+static av_str av_wasmlink_(av_module *m, av_linkopts const *opt);
+
 static av_str av_object_(av_module *m)
 {
     av_out out = {0};
     av_str r = {0, 0};
+    if (m->target == AV_WASM32) return av_wasmobj_(m);
     if (av_compile_(&out, m, 0)) r = av_win_(m) ? av_writecoff_(m, &out.o) : av_writeobj_(m, &out.o);
     return r;
 }
@@ -25350,6 +25484,7 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
 
 static av_str av_link_(av_module *m, av_linkopts const *opt)
 {
+    if (m->target == AV_WASM32) return av_wasmlink_(m, opt);
     if (av_win_(m)) return av_wlink_(m, opt);
     av_str none = {0, 0};
     av_linkopts dflt = {0};
@@ -25463,6 +25598,10 @@ av_str av_link(av_arena *a, av_module *m, av_linkopts const *opt)
 static av_image *av_image_new_(av_module *m, av_str const *objs, i32 nobjs,
                                av_resolver resolve, void *ctx)
 {
+    if (m->target == AV_WASM32) {
+        av_merr_(m, "wasm32: no JIT or in-memory image (use av_object or av_link)");
+        return 0;
+    }
     av_image *L = av_linkinit_(m, objs, nobjs, 1, 0, 0);
     if (L) {
         L->resolve = resolve;
@@ -25517,6 +25656,2500 @@ void *av_image_sym(av_image *L, void *mem, av_str name)
     i32 gi = av_findgsym_(L, name);
     if (gi < 0 || L->g[gi].obj < 0) return 0;
     return (u8 *)mem + L->g[gi].addr;
+}
+
+// ----------------------------------------------------------------------
+// WebAssembly target
+// ----------------------------------------------------------------------
+//
+// AV_WASM32. Every scalar value is a local of its WebAssembly type: I8 to
+// I32 and PTR an i32, kept normalized (sign- or zero-extended from their
+// width, so they compare and convert as they are), I64 an i64, F32 and
+// F64 themselves. Stack slots are in a frame in linear memory, below the
+// __stack_pointer global. Control flow is structured from the dominator
+// tree, as in Ramsey's "Beyond Relooper" (2022): a loop at each loop
+// header, a block ending before each merge point, other forward edges
+// inlined; an irreducible function runs as a loop over a br_table on a
+// label variable. Every index and address in code is a padded LEB with a
+// relocation, so one code generator serves both outputs: a relocatable
+// object in the convention wasm-ld links (tool-conventions, Linking.md),
+// and av_link's whole module, where the linker fills them in.
+
+enum { WT_I32 = 0x7f, WT_I64 = 0x7e, WT_F32 = 0x7d, WT_F64 = 0x7c };
+enum {  // relocation types
+    RW_TAG_LEB = 10, RW_FUNC_LEB = 0, RW_TABLE_SLEB = 1, RW_TABLE_I32 = 2, RW_MEM_SLEB = 4, RW_MEM_I32 = 5,
+    RW_TYPE_LEB = 6, RW_GLOBAL_LEB = 7, RW_TABLENUM_LEB = 20,
+};
+enum { WSK_FUNC = 0, WSK_DATA = 1, WSK_GLOBAL = 2, WSK_TAG = 4, WSK_TABLE = 5 };   // symbol kinds
+
+typedef struct { u32 off; u8 type; i32 sym; i64 add; } av_wrel;
+
+static int av_wcmpmem_(void const *a, void const *b, size_t n)   // memcmp, without string.h
+{
+    u8 const *p = (u8 const *)a, *q = (u8 const *)b;
+    for (size_t i = 0; i < n; i++) if (p[i] != q[i]) return p[i] < q[i] ? -1 : 1;
+    return 0;
+}
+
+typedef struct {
+    u8     kind;      // WS_*
+    av_str name;
+    b32    undef, local, weak;
+    i32    index;     // function or global index (functions: imports first)
+    i32    type;      // function: its type
+    i32    seg;       // data: its segment (-1: undefined)
+    i64    off, size; // data: in the segment
+    av_str module, field;   // imported function
+    i64    addr;      // av_link: data address, function table slot
+    i32    msym;      // the module's symbol, -1 if none
+} av_wsym;
+
+typedef struct {
+    av_str  name;
+    i32     align;
+    av_buf  b;
+    av_wrel *rel; i32 nrel, crel;   // offsets in b
+} av_wseg;
+
+typedef struct {
+    av_module *m;
+    av_str  *types;  i32 ntypes, ctypes;   // function types: params, results
+    av_wsym *syms;   i32 nsyms, csyms;
+    i32     *wsym;                         // module symbol -> wasm symbol, -1
+    i32      nimp;                         // imported functions
+    i32      nfn;                          // all functions
+    av_buf   code;                         // code section payload, after the count
+    av_wrel *crel;   i32 ncrel, ccrel;
+    av_wseg *segs;   i32 nsegs, csegs;
+    i32      spsym, tblsym;                // __stack_pointer, the table: -1 until used
+    i32     *ctors;  i32 nctors, cctors;   // .init_array: priority, wasm symbol pairs
+    i32      sjset, sjtest;                // setjmp: __wasm_setjmp and __wasm_setjmp_test, -1 if unused
+    i32      tagsym;                       // the __c_longjmp tag, -1 until used
+} av_wout;
+
+// The WebAssembly type a scalar is kept in (aggregates: their address).
+static u8 av_wt_(av_type t)
+{
+    return t == AV_I64 ? WT_I64 : t == AV_F32 ? WT_F32 : t == AV_F64 ? WT_F64 : WT_I32;
+}
+
+// Clang's single element rule: the scalar type an aggregate is passed
+// and returned as (it has one non-empty member, recursively, filling it),
+// else 0.
+static av_type av_wsingle_(av_module *m, av_type t)
+{
+    for (i32 depth = 0; depth < 64; depth++) {
+        if (!av_isagg_(t)) return t;
+        av_tinfo *ti = &m->types[t];
+        if (ti->kind == TK_ARRAY) {
+            if (ti->count != 1) return 0;
+            t = ti->elem;
+            continue;
+        }
+        if (ti->kind != TK_STRUCT && ti->kind != TK_UNION) return 0;
+        av_type one = 0;
+        i32 n = 0;
+        for (i32 i = 0; i < ti->nfields; i++) {
+            if (m->types[ti->ftype[i]].size == 0) continue;
+            one = ti->ftype[i];
+            n++;
+        }
+        if (n != 1 || m->types[one].size != ti->size) return 0;
+        t = one;
+    }
+    return 0;
+}
+
+// How a value of type t is passed: 0 not at all (an empty aggregate), a
+// WT_* for a scalar or single element aggregate, or 1 for a reference.
+static i32 av_wpass_(av_module *m, av_type t)
+{
+    if (!av_isagg_(t)) return av_wt_(t);
+    if (m->types[t].size == 0) return 0;
+    av_type s = av_wsingle_(m, t);
+    return s ? av_wt_(s) : 1;
+}
+
+static i32 av_wtype_(av_wout *W, u8 const *p, i32 n)
+{
+    for (i32 i = 0; i < W->ntypes; i++) {
+        if (W->types[i].len == n && !av_wcmpmem_(W->types[i].data, p, (size_t)n)) return i;
+    }
+    av_str *s = PUSH(W->m, W->types, W->ntypes, W->ctypes);
+    s->data = NEW(W->m, n, char);
+    s->len = n;
+    av_cpy_(s->data, p, n);
+    return W->ntypes - 1;
+}
+
+// The function type for return type ret and parameter types ps (n of
+// them, variadic or not); -1 if it has an unsupported type.
+static i32 av_wfntype_(av_wout *W, av_type ret, av_type const *ps, i32 n, b32 variadic)
+{
+    av_module *m = W->m;
+    u8 *p = NEW(m, n + 8, u8);
+    i32 k = 0, np = 0;
+    p[k++] = 0;   // params count, patched (fewer than 128: one byte)
+    if (ret == AV_F80 || ret == AV_I128) return -1;
+    i32 rp = ret == AV_VOID ? 0 : av_wpass_(m, ret);
+    if (rp == 1) { p[k++] = WT_I32; np++; }
+    for (i32 i = 0; i < n; i++) {
+        if (ps[i] == AV_F80 || ps[i] == AV_I128) return -1;
+        i32 a = av_wpass_(m, ps[i]);
+        if (!a) continue;
+        p[k++] = a == 1 ? WT_I32 : (u8)a;
+        np++;
+    }
+    if (variadic) { p[k++] = WT_I32; np++; }
+    if (np > 127) return -1;
+    p[0] = (u8)np;
+    if (rp > 1) { p[k++] = 1; p[k++] = (u8)rp; }
+    else p[k++] = 0;
+    return av_wtype_(W, p, k);
+}
+
+static i32 av_waddsym_(av_wout *W, u8 kind, av_str name, i32 msym)
+{
+    av_wsym *s = PUSH(W->m, W->syms, W->nsyms, W->csyms);
+    av_zero_(s, (iz)sizeof(*s));
+    s->kind = kind;
+    s->name = name;
+    s->seg = -1;
+    s->msym = msym;
+    return W->nsyms - 1;
+}
+
+// ---- code generation, one function
+
+enum { WK_LOOP, WK_FOLLOW, WK_IF, WK_OTHER, WK_DISPATCH };
+typedef struct { u8 kind; i32 blk; } av_wctx;
+
+typedef struct {
+    av_wout  *W;
+    av_module *m;
+    av_fn    *f;
+    av_buf    b;
+    av_wrel  *rel;  i32 nrel, crel;
+    i32      *loc;                   // value -> local, -1
+    u8       *lt;   i32 nlt, clt;    // types of the locals after the parameters
+    i32       nparam;                // WebAssembly parameters
+    i32       fb, sp0, vaptr, sret, disp, t32, t64, t64b, tf32, tf64;   // locals, -1 if none
+    i64       frame, callarea;
+    i64      *slotoff;
+    b32       dynsp, needfb;
+    // the control flow graph
+    i32       nb;
+    i32      *bstart, *bend;         // instructions [start, end), end at the terminator
+    i32      *bat;                   // instruction -> block of the label there
+    i32      *succ, *nsucc, *succat; // successors (distinct) of each block
+    i32      *rpo, *order, nrpo;     // block -> reverse postorder number (-1 unreachable); number -> block
+    i32      *idom;
+    u8       *merge, *loophead;
+    i32      *kids, *nkids, *kidat;  // dominator tree children, in reverse postorder
+    av_wctx  *ctx;  i32 nctx, cctx;
+    b32       irreducible;
+    // setjmp (see av_wsjlj_): its call sites, the value longjmp passed,
+    // the invocation's id (a frame address)
+    i32      *sjins, nsj;
+    i32       sjval, sjarg;
+    i64       sjid;
+} av_wcg;
+
+static void av_wb_(av_wcg *g, i64 x) { av_put1_(g->m, &g->b, x); }
+static void av_wuleb_(av_wcg *g, u64 x) { av_putuleb_(g->m, &g->b, x); }
+static void av_wsleb_(av_wcg *g, i64 x) { av_putsleb_(g->m, &g->b, x); }
+
+// A 5-byte padded LEB to be relocated.
+static void av_wreloc_(av_wcg *g, u8 type, i32 sym, i64 add)
+{
+    av_wrel *r = PUSH(g->m, g->rel, g->nrel, g->crel);
+    r->off = (u32)g->b.len;
+    r->type = type;
+    r->sym = sym;
+    r->add = add;
+    for (i32 i = 0; i < 4; i++) av_wb_(g, 0x80);
+    av_wb_(g, 0);
+}
+
+static i32 av_wlocal_(av_wcg *g, u8 t)
+{
+    *PUSH(g->m, g->lt, g->nlt, g->clt) = t;
+    return g->nparam + g->nlt - 1;
+}
+
+static void av_wget_(av_wcg *g, i32 l) { av_wb_(g, 0x20); av_wuleb_(g, (u64)l); }
+static void av_wset_(av_wcg *g, i32 l) { av_wb_(g, 0x21); av_wuleb_(g, (u64)l); }
+static void av_wtee_(av_wcg *g, i32 l) { av_wb_(g, 0x22); av_wuleb_(g, (u64)l); }
+static void av_wi32_(av_wcg *g, i64 v) { av_wb_(g, 0x41); av_wsleb_(g, (i32)v); }
+static void av_wi64_(av_wcg *g, i64 v) { av_wb_(g, 0x42); av_wsleb_(g, v); }
+
+static void av_wsp_(av_wcg *g, b32 set)
+{
+    if (g->W->spsym < 0) {
+        g->W->spsym = av_waddsym_(g->W, WSK_GLOBAL, S("__stack_pointer"), -1);
+        g->W->syms[g->W->spsym].undef = 1;
+    }
+    av_wb_(g, set ? 0x24 : 0x23);
+    av_wreloc_(g, RW_GLOBAL_LEB, g->W->spsym, 0);
+}
+
+static void av_werr_(av_wcg *g, char const *what)
+{
+    av_merr_(g->m, "%S: %s is not supported on wasm32", g->m->syms[g->f->sym].name, what);
+}
+
+// The wasm symbol for module symbol s (made by av_wsyms_).
+static i32 av_wsymof_(av_wcg *g, i32 s) { return g->W->wsym[s]; }
+
+// Keep an i32 holding a value of type t normalized.
+static void av_wnorm_(av_wcg *g, av_type t)
+{
+    switch (t) {
+    case AV_I8:  av_wb_(g, 0xc0); break;                  // i32.extend8_s
+    case AV_I16: av_wb_(g, 0xc1); break;                  // i32.extend16_s
+    case AV_U8:  av_wi32_(g, 0xff); av_wb_(g, 0x71); break;
+    case AV_U16: av_wi32_(g, 0xffff); av_wb_(g, 0x71); break;
+    }
+}
+
+// Reinterpret a normalized narrow value on the stack as signed or unsigned
+// of its width.
+static void av_wsx_(av_wcg *g, av_type t)
+{
+    if (t == AV_U8) av_wb_(g, 0xc0);
+    if (t == AV_U16) av_wb_(g, 0xc1);
+}
+static void av_wzx_(av_wcg *g, av_type t)
+{
+    if (t == AV_I8) { av_wi32_(g, 0xff); av_wb_(g, 0x71); }
+    if (t == AV_I16) { av_wi32_(g, 0xffff); av_wb_(g, 0x71); }
+}
+
+static i64 av_wslot_(av_wcg *g, i32 v)
+{
+    return g->slotoff[g->f->vals[v].ref] + g->f->vals[v].imm;
+}
+
+// Push value v as WebAssembly type want (i32 and i64 convert: PTR and
+// I64 mix; an i32 widens as unsigned).
+static void av_wval_(av_wcg *g, i32 v, u8 want)
+{
+    av_fn *f = g->f;
+    av_value *x = &f->vals[v];
+    u8 have = av_isagg_(x->type) ? WT_I32 : av_wt_(x->type);
+    switch (x->kind) {
+    case V_INT: {
+        i64 k = x->imm;
+        switch (x->type) {
+        case AV_I8: k = (i8)k; break;
+        case AV_U8: k = (u8)k; break;
+        case AV_I16: k = (i16)k; break;
+        case AV_U16: k = (u16)k; break;
+        case AV_I32: k = (i32)k; break;
+        case AV_PTR: k = (u32)k; break;
+        }
+        if (want == WT_I64) av_wi64_(g, x->type == AV_I64 ? k : have == WT_I32 ? (i64)(u32)k : k);
+        else if (want == WT_I32) av_wi32_(g, k);
+        else if (want == WT_F64) { av_wb_(g, 0x44); av_putle_(g->m, &g->b, (u64)k, 8); }
+        else { av_wb_(g, 0x43); av_putle_(g->m, &g->b, (u64)k, 4); }
+        return;
+    }
+    case V_FLT:
+        if (x->type == AV_F32) { av_wb_(g, 0x43); av_putle_(g->m, &g->b, (u64)x->imm, 4); }
+        else { av_wb_(g, 0x44); av_putle_(g->m, &g->b, (u64)x->imm, 8); }
+        break;
+    case V_SYM: {
+        av_symbol *s = &g->m->syms[x->ref];
+        i32 w = av_wsymof_(g, x->ref);
+        av_wb_(g, 0x41);
+        if (g->W->syms[w].kind == WSK_FUNC) av_wreloc_(g, RW_TABLE_SLEB, w, 0);
+        else av_wreloc_(g, RW_MEM_SLEB, w, x->imm);
+        (void)s;
+        have = WT_I32;
+    } break;
+    case V_SLOT:
+        av_wget_(g, g->fb);
+        if (av_wslot_(g, v)) {
+            av_wi32_(g, av_wslot_(g, v));
+            av_wb_(g, 0x6a);
+        }
+        have = WT_I32;
+        break;
+    default:
+        if (g->loc[v] < 0) {   // never assigned: any value
+            if (want == WT_I64) av_wi64_(g, 0);
+            else if (want == WT_F32) { av_wb_(g, 0x43); av_putle_(g->m, &g->b, 0, 4); }
+            else if (want == WT_F64) { av_wb_(g, 0x44); av_putle_(g->m, &g->b, 0, 8); }
+            else av_wi32_(g, 0);
+            return;
+        }
+        av_wget_(g, g->loc[v]);
+        break;
+    }
+    if (have == want) return;
+    if (have == WT_I32 && want == WT_I64) av_wb_(g, 0xad);        // i64.extend_i32_u
+    else if (have == WT_I64 && want == WT_I32) av_wb_(g, 0xa7);   // i32.wrap_i64
+}
+
+// A condition (an integer, nonzero is true) as an i32 0 or nonzero.
+static void av_wcond_(av_wcg *g, i32 v)
+{
+    if (av_wt_(av_vtype_(g->f, v)) == WT_I64) {
+        av_wval_(g, v, WT_I64);
+        av_wb_(g, 0x50);   // i64.eqz
+        av_wb_(g, 0x45);   // i32.eqz
+    } else {
+        av_wval_(g, v, WT_I32);
+    }
+}
+
+static void av_wdst_(av_wcg *g, i32 v)
+{
+    if (v && g->loc[v] >= 0) av_wset_(g, g->loc[v]);
+    else av_wb_(g, 0x1a);   // drop
+}
+
+// load and store opcodes by type
+static u8 av_wldop_(av_type t)
+{
+    switch (t) {
+    case AV_I8: return 0x2c;
+    case AV_U8: return 0x2d;
+    case AV_I16: return 0x2e;
+    case AV_U16: return 0x2f;
+    case AV_I64: return 0x29;
+    case AV_F32: return 0x2a;
+    case AV_F64: return 0x2b;
+    default: return 0x28;
+    }
+}
+static u8 av_wstop_(av_type t)
+{
+    switch (t) {
+    case AV_I8: case AV_U8: return 0x3a;
+    case AV_I16: case AV_U16: return 0x3b;
+    case AV_I64: return 0x37;
+    case AV_F32: return 0x38;
+    case AV_F64: return 0x39;
+    default: return 0x36;
+    }
+}
+
+// The address of a load or store, with what of imm fits the offset
+// field returned (the rest is added).
+static u64 av_waddr_(av_wcg *g, av_ins *in)
+{
+    av_wval_(g, in->a, WT_I32);
+    if (in->idx) {
+        av_wval_(g, in->idx, WT_I32);
+        if (in->scale) { av_wi32_(g, in->scale); av_wb_(g, 0x74); }
+        av_wb_(g, 0x6a);
+    }
+    i64 k = in->imm;
+    if (k >= 0 && k <= 0x7fffffff) return (u64)k;
+    av_wi32_(g, k);
+    av_wb_(g, 0x6a);
+    return 0;
+}
+
+static void av_wmemarg_(av_wcg *g, u64 off) { av_wb_(g, 0); av_wuleb_(g, off); }
+
+static void av_wmemcpy_(av_wcg *g, i64 size)
+{
+    // on the stack: dst, src
+    av_wi32_(g, size);
+    av_wb_(g, 0xfc); av_wuleb_(g, 10); av_wb_(g, 0); av_wb_(g, 0);   // memory.copy
+}
+
+// Load a scalar of type t from the address on the stack.
+static void av_wload_(av_wcg *g, av_type t) { av_wb_(g, av_wldop_(t)); av_wmemarg_(g, 0); }
+
+static void av_wfconst_(av_wcg *g, av_type t, double d)
+{
+    if (t == AV_F32) {
+        float x = (float)d;
+        u32 u;
+        av_cpy_(&u, &x, 4);
+        av_wb_(g, 0x43);
+        av_putle_(g->m, &g->b, u, 4);
+    } else {
+        u64 u;
+        av_cpy_(&u, &d, 8);
+        av_wb_(g, 0x44);
+        av_putle_(g->m, &g->b, u, 8);
+    }
+}
+
+static void av_wbin_(av_wcg *g, av_ins *in)
+{
+    av_type t = in->type;
+    u8 w = av_wt_(t);
+    i32 a = in->a, b = in->b;
+    if (t == AV_F32 || t == AV_F64) {
+        b32 d = t == AV_F64;
+        if (in->sub == B_MIN || in->sub == B_MAX) {   // C's fmin and fmax: a NaN gives the other
+            i32 ta = d ? g->tf64 : g->tf32;
+            i32 tb = ta + 1;
+            av_wval_(g, a, w); av_wset_(g, ta);
+            av_wval_(g, b, w); av_wset_(g, tb);
+            av_wget_(g, ta); av_wget_(g, tb);
+            av_wb_(g, in->sub == B_MIN ? (d ? 0xa4 : 0x96) : (d ? 0xa5 : 0x97));
+            av_wget_(g, tb);
+            av_wget_(g, tb); av_wget_(g, tb); av_wb_(g, d ? 0x62 : 0x5c);   // b != b
+            av_wb_(g, 0x1b);
+            av_wget_(g, ta);
+            av_wget_(g, ta); av_wget_(g, ta); av_wb_(g, d ? 0x62 : 0x5c);
+            av_wb_(g, 0x1b);
+            return;
+        }
+        av_wval_(g, a, w);
+        av_wval_(g, b, w);
+        u8 op = 0;
+        switch (in->sub) {
+        case B_ADD: op = d ? 0xa0 : 0x92; break;
+        case B_SUB: op = d ? 0xa1 : 0x93; break;
+        case B_MUL: op = d ? 0xa2 : 0x94; break;
+        case B_DIV: op = d ? 0xa3 : 0x95; break;
+        case B_COPYSIGN: op = d ? 0xa6 : 0x98; break;
+        default: av_werr_(g, "this float operation"); return;
+        }
+        av_wb_(g, op);
+        return;
+    }
+    b32 l = w == WT_I64;
+    if (in->sub == B_UMULH) {   // from 32-bit halves
+        i32 x = g->t64, y = g->t64b, p = av_wlocal_(g, WT_I64), q = av_wlocal_(g, WT_I64);
+        av_wval_(g, a, WT_I64); av_wset_(g, x);
+        av_wval_(g, b, WT_I64); av_wset_(g, y);
+        #define LO(v) av_wget_(g, v), av_wi64_(g, 0xffffffff), av_wb_(g, 0x83)
+        #define HI(v) av_wget_(g, v), av_wi64_(g, 32), av_wb_(g, 0x88)
+        // p = lo(x) * lo(y); q = hi(x) * lo(y) + (p >> 32)
+        LO(x); LO(y); av_wb_(g, 0x7e); av_wset_(g, p);
+        HI(x); LO(y); av_wb_(g, 0x7e); HI(p); av_wb_(g, 0x7c); av_wset_(g, q);
+        // p = lo(x) * hi(y) + lo(q); result hi(x) * hi(y) + hi(q) + hi(p)
+        LO(x); HI(y); av_wb_(g, 0x7e); LO(q); av_wb_(g, 0x7c); av_wset_(g, p);
+        HI(x); HI(y); av_wb_(g, 0x7e); HI(q); av_wb_(g, 0x7c); HI(p); av_wb_(g, 0x7c);
+        #undef LO
+        #undef HI
+        return;
+    }
+    b32 sgn = in->sub == B_DIV || in->sub == B_REM || in->sub == B_SHR;
+    b32 uns = in->sub == B_UDIV || in->sub == B_UREM || in->sub == B_USHR;
+    av_wval_(g, a, w);
+    if (sgn) av_wsx_(g, t);
+    if (uns) av_wzx_(g, t);
+    av_wval_(g, b, w);
+    if ((sgn && in->sub != B_SHR) ) av_wsx_(g, t);
+    if (in->sub == B_UDIV || in->sub == B_UREM) av_wzx_(g, t);
+    static const u8 op32[] = {0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76};
+    if (in->sub > B_USHR) { av_werr_(g, "this integer operation"); return; }
+    av_wb_(g, l ? op32[in->sub] + 0x12 : op32[in->sub]);
+    av_wnorm_(g, t);
+}
+
+static void av_wun_(av_wcg *g, av_ins *in)
+{
+    av_type t = in->type;
+    u8 w = av_wt_(t);
+    b32 l = w == WT_I64;
+    if (t == AV_F32 || t == AV_F64) {
+        b32 d = t == AV_F64;
+        if (in->sub == U_ROUND) {   // half away from zero: trunc, then one more if |x - trunc| >= 0.5
+            i32 x = d ? g->tf64 : g->tf32, r = x + 1;
+            av_wval_(g, in->a, w); av_wset_(g, x);
+            av_wget_(g, x); av_wb_(g, d ? 0x9d : 0x8f); av_wset_(g, r);
+            av_wget_(g, r);
+            av_wfconst_(g, t, 1.0); av_wget_(g, x); av_wb_(g, d ? 0xa6 : 0x98);   // copysign(1, x)
+            av_wb_(g, d ? 0xa0 : 0x92);
+            av_wget_(g, r);
+            av_wget_(g, x); av_wget_(g, r); av_wb_(g, d ? 0xa1 : 0x93); av_wb_(g, d ? 0x99 : 0x8b);
+            av_wfconst_(g, t, 0.5); av_wb_(g, d ? 0x66 : 0x60);   // ge
+            av_wb_(g, 0x1b);
+            return;
+        }
+        av_wval_(g, in->a, w);
+        u8 op = 0;
+        switch (in->sub) {
+        case U_NEG: op = d ? 0x9a : 0x8c; break;
+        case U_SQRT: op = d ? 0x9f : 0x91; break;
+        case U_FABS: op = d ? 0x99 : 0x8b; break;
+        case U_FLOOR: op = d ? 0x9c : 0x8e; break;
+        case U_CEIL: op = d ? 0x9b : 0x8d; break;
+        case U_TRUNC: op = d ? 0x9d : 0x8f; break;
+        case U_RINT: op = d ? 0x9e : 0x90; break;
+        default: av_werr_(g, "this float operation"); return;
+        }
+        av_wb_(g, op);
+        return;
+    }
+    i32 bits = t == AV_I8 || t == AV_U8 ? 8 : t == AV_I16 || t == AV_U16 ? 16 : l ? 64 : 32;
+    switch (in->sub) {
+    case U_NEG:
+        if (l) av_wi64_(g, 0); else av_wi32_(g, 0);
+        av_wval_(g, in->a, w);
+        av_wb_(g, l ? 0x7d : 0x6b);
+        break;
+    case U_NOT:
+        av_wval_(g, in->a, w);
+        if (l) av_wi64_(g, -1); else av_wi32_(g, -1);
+        av_wb_(g, l ? 0x85 : 0x73);
+        break;
+    case U_CTZ:
+        av_wval_(g, in->a, w);
+        av_wb_(g, l ? 0x7a : 0x68);
+        break;
+    case U_CLZ:
+        av_wval_(g, in->a, w);
+        av_wzx_(g, t);
+        av_wb_(g, l ? 0x79 : 0x67);
+        if (bits < 32) { av_wi32_(g, 32 - bits); av_wb_(g, 0x6b); }
+        break;
+    case U_POPCNT:
+        av_wval_(g, in->a, w);
+        av_wzx_(g, t);
+        av_wb_(g, l ? 0x7b : 0x69);
+        break;
+    case U_BSWAP:
+        if (bits == 16) {
+            av_wval_(g, in->a, w); av_wi32_(g, 8); av_wb_(g, 0x74);
+            av_wval_(g, in->a, w); av_wzx_(g, t); av_wi32_(g, 8); av_wb_(g, 0x76);
+            av_wb_(g, 0x72);
+        } else if (bits == 32) {   // (x rotr 8) & 0xff00ff00 | (x rotl 8) & 0x00ff00ff
+            av_wval_(g, in->a, w); av_wi32_(g, 8); av_wb_(g, 0x78); av_wi32_(g, (i32)0xff00ff00u); av_wb_(g, 0x71);
+            av_wval_(g, in->a, w); av_wi32_(g, 8); av_wb_(g, 0x77); av_wi32_(g, 0x00ff00ff); av_wb_(g, 0x71);
+            av_wb_(g, 0x72);
+        } else {   // bytes in pairs, pairs of those, then halves
+            i32 x = g->t64;
+            av_wval_(g, in->a, w); av_wset_(g, x);
+            static const u64 mk[2] = {0x00ff00ff00ff00ffu, 0x0000ffff0000ffffu};
+            for (i32 k = 0; k < 2; k++) {
+                i64 sh = k ? 16 : 8;
+                av_wget_(g, x); av_wi64_(g, sh); av_wb_(g, 0x88); av_wi64_(g, (i64)mk[k]); av_wb_(g, 0x83);
+                av_wget_(g, x); av_wi64_(g, (i64)mk[k]); av_wb_(g, 0x83); av_wi64_(g, sh); av_wb_(g, 0x86);
+                av_wb_(g, 0x84);
+                av_wset_(g, x);
+            }
+            av_wget_(g, x); av_wi64_(g, 32); av_wb_(g, 0x89);
+        }
+        break;
+    default:
+        av_werr_(g, "this integer operation");
+        return;
+    }
+    av_wnorm_(g, t);
+}
+
+static void av_wcmp_(av_wcg *g, av_ins *in)
+{
+    av_type t = in->type;
+    if (!t) t = av_vtype_(g->f, in->a);
+    u8 w = av_wt_(t);
+    i32 a = in->a, b = in->b;
+    if (t == AV_F32 || t == AV_F64) {
+        b32 d = t == AV_F64;
+        if (in->sub == AV_ORD || in->sub == AV_UNO) {
+            b32 ord = in->sub == AV_ORD;
+            av_wval_(g, a, w); av_wval_(g, a, w); av_wb_(g, ord ? (d ? 0x61 : 0x5b) : (d ? 0x62 : 0x5c));
+            av_wval_(g, b, w); av_wval_(g, b, w); av_wb_(g, ord ? (d ? 0x61 : 0x5b) : (d ? 0x62 : 0x5c));
+            av_wb_(g, ord ? 0x71 : 0x72);
+            return;
+        }
+        static const u8 fo[] = {0x5b, 0x5c, 0x5d, 0x5f, 0x5e, 0x60};   // eq ne lt le gt ge
+        if (in->sub > AV_GE) { av_werr_(g, "this float comparison"); return; }
+        av_wval_(g, a, w);
+        av_wval_(g, b, w);
+        av_wb_(g, fo[in->sub] + (d ? 6 : 0));
+        return;
+    }
+    b32 l = w == WT_I64;
+    if (in->sub > AV_UNO) {   // overflow of the operation
+        u8 k = in->sub;
+        if (!l) {   // in 64 bits
+            b32 s = k != CO_UADDO && k != CO_UMULO;
+            i32 x = g->t64;
+            av_wval_(g, a, WT_I32); av_wb_(g, s ? 0xac : 0xad);
+            av_wval_(g, b, WT_I32); av_wb_(g, s ? 0xac : 0xad);
+            av_wb_(g, k == CO_SUBO ? 0x7d : k == CO_MULO || k == CO_UMULO ? 0x7e : 0x7c);
+            av_wtee_(g, x);
+            if (s) { av_wget_(g, x); av_wb_(g, 0xa7); av_wb_(g, 0xac); av_wb_(g, 0x52); }   // != sext(wrap)
+            else { av_wi64_(g, 32); av_wb_(g, 0x88); av_wi64_(g, 0); av_wb_(g, 0x52); }   // high half
+            return;
+        }
+        i32 x = g->t64, y = g->t64b, r = av_wlocal_(g, WT_I64);
+        av_wval_(g, a, WT_I64); av_wset_(g, x);
+        av_wval_(g, b, WT_I64); av_wset_(g, y);
+        switch (k) {
+        case CO_ADDO:   // ((x ^ r) & (y ^ r)) < 0
+            av_wget_(g, x); av_wget_(g, y); av_wb_(g, 0x7c); av_wset_(g, r);
+            av_wget_(g, x); av_wget_(g, r); av_wb_(g, 0x85);
+            av_wget_(g, y); av_wget_(g, r); av_wb_(g, 0x85);
+            av_wb_(g, 0x83); av_wi64_(g, 0); av_wb_(g, 0x53);
+            break;
+        case CO_UADDO:   // x + y < x
+            av_wget_(g, x); av_wget_(g, y); av_wb_(g, 0x7c); av_wget_(g, x); av_wb_(g, 0x54);
+            break;
+        case CO_SUBO:   // ((x ^ y) & (x ^ r)) < 0
+            av_wget_(g, x); av_wget_(g, y); av_wb_(g, 0x7d); av_wset_(g, r);
+            av_wget_(g, x); av_wget_(g, y); av_wb_(g, 0x85);
+            av_wget_(g, x); av_wget_(g, r); av_wb_(g, 0x85);
+            av_wb_(g, 0x83); av_wi64_(g, 0); av_wb_(g, 0x53);
+            break;
+        case CO_MULO:   // x == -1 ? y == min : x != 0 && x * y / x != y
+        case CO_UMULO: {   // x != 0 && x * y / x != y
+            b32 s = k == CO_MULO;
+            // the quotient by x, or by 1 where x is 0 or -1 (no trap)
+            av_wget_(g, x); av_wget_(g, y); av_wb_(g, 0x7e);
+            av_wi64_(g, 1); av_wget_(g, x);
+            av_wget_(g, x); av_wb_(g, 0x50);
+            if (s) { av_wget_(g, x); av_wi64_(g, -1); av_wb_(g, 0x51); av_wb_(g, 0x72); }
+            av_wb_(g, 0x1b);
+            av_wb_(g, s ? 0x7f : 0x80);
+            av_wget_(g, y); av_wb_(g, 0x52);
+            av_wget_(g, x); av_wb_(g, 0x50); av_wb_(g, 0x45); av_wb_(g, 0x71);   // and x != 0
+            if (s) {
+                av_wget_(g, x); av_wi64_(g, -1); av_wb_(g, 0x52); av_wb_(g, 0x71);   // and x != -1
+                av_wget_(g, x); av_wi64_(g, -1); av_wb_(g, 0x51);
+                av_wget_(g, y); av_wi64_(g, INT64_MIN); av_wb_(g, 0x51);
+                av_wb_(g, 0x71); av_wb_(g, 0x72);   // or x == -1 and y == min
+            }
+        } break;
+        default: av_werr_(g, "this overflow check");
+        }
+        return;
+    }
+    // integers: signedness from the comparison, width from the type
+    b32 sgn = in->sub >= AV_LT && in->sub <= AV_GE;
+    b32 uns = in->sub >= AV_ULT && in->sub <= AV_UGE;
+    av_wval_(g, a, w);
+    if (sgn) av_wsx_(g, t);
+    if (uns) av_wzx_(g, t);
+    av_wval_(g, b, w);
+    if (sgn) av_wsx_(g, t);
+    if (uns) av_wzx_(g, t);
+    static const u8 io[] = {0x46, 0x47, 0x48, 0x4c, 0x4a, 0x4e, 0x49, 0x4d, 0x4b, 0x4f};
+    if (in->sub > AV_UGE) { av_werr_(g, "this comparison"); return; }
+    av_wb_(g, io[in->sub] + (l ? 0x0b : 0));
+}
+
+static void av_wcast_(av_wcg *g, av_ins *in)
+{
+    av_fn *f = g->f;
+    av_type to = f->vals[in->dst].type, from = av_vtype_(f, in->a);
+    u8 wt = av_wt_(to), wf = av_wt_(from);
+    b32 fi = from == AV_F32 || from == AV_F64, ti = to == AV_F32 || to == AV_F64;
+    b32 u = in->sub == K_UNSIGNED;
+    av_wval_(g, in->a, wf);
+    if (in->sub == K_BITS && fi != ti) {   // reinterpret
+        av_wb_(g, to == AV_I32 ? 0xbc : to == AV_I64 ? 0xbd : to == AV_F32 ? 0xbe : 0xbf);
+        return;
+    }
+    if (fi && ti) {
+        if (from != to) av_wb_(g, to == AV_F64 ? 0xbb : 0xb6);
+        return;
+    }
+    if (fi) {   // float to integer, saturating (out of range is undefined)
+        b32 d = from == AV_F64;
+        b32 su = u || to == AV_U8 || to == AV_U16;
+        u8 sub = wt == WT_I64 ? (d ? 6 : 4) : (d ? 2 : 0);
+        av_wb_(g, 0xfc);
+        av_wuleb_(g, (u64)(sub + su));
+        av_wnorm_(g, to);
+        return;
+    }
+    // from an integer, read as signed or unsigned: an I8 or I16 as the
+    // int it holds (so that copies between I8 and I32 stay free, as the
+    // optimizer takes them: av_ucast(I64, an I8 of -3) is 0xfffffffd)
+    if (u || from == AV_PTR) { if (from != AV_I8 && from != AV_I16) av_wzx_(g, from); }
+    else av_wsx_(g, from);
+    b32 ru = u || from == AV_PTR || ((from == AV_U8 || from == AV_U16) && in->sub == K_BITS);
+    if (ti) {
+        static const u8 cv[2][2] = {{0xb2, 0xb4}, {0xb7, 0xb9}};   // f32/f64 from i32/i64, signed; +1 unsigned
+        av_wb_(g, cv[to == AV_F64][wf == WT_I64] + ru);
+        return;
+    }
+    if (wf == WT_I32 && wt == WT_I64) av_wb_(g, ru ? 0xad : 0xac);
+    else if (wf == WT_I64 && wt == WT_I32) av_wb_(g, 0xa7);
+    av_wnorm_(g, to);
+}
+
+// ---- calls
+
+typedef struct { av_type ret; i32 n; av_type *ps; b32 variadic; i32 nfixed; } av_wsigs;
+
+// What a call to callee (a symbol, or -1) should look like: the callee's
+// definition or declaration, else the call's own types.
+static av_wsigs av_wcallsig_(av_wcg *g, av_ins *in, i32 sym)
+{
+    av_module *m = g->m;
+    av_fn *f = g->f;
+    av_wsigs s = {0};
+    if (sym >= 0 && m->syms[sym].kind == SK_FUNC) {
+        av_fn *c = m->syms[sym].fn;
+        s.ret = c->ret;
+        s.n = c->nparams;
+        s.ps = NEW(m, c->nparams + 1, av_type);
+        for (i32 i = 0; i < c->nparams; i++) s.ps[i] = c->vals[c->params[i]].type;
+        s.variadic = c->variadic;
+        s.nfixed = c->nparams;
+        return s;
+    }
+    for (i32 i = 0; sym >= 0 && i < m->nwsigs; i++) {
+        struct av_wsig *w = &m->wsigs[i];
+        if (w->sym != sym) continue;
+        s.ret = w->ret;
+        s.n = w->nparams;
+        s.ps = w->params;
+        s.variadic = w->variadic;
+        s.nfixed = w->nparams;
+        return s;
+    }
+    s.ret = in->type;
+    s.variadic = in->sub == 1;
+    s.nfixed = s.variadic ? in->scale : (i32)in->imm;
+    if (s.nfixed > in->imm) s.nfixed = (i32)in->imm;
+    s.n = s.nfixed;
+    s.ps = NEW(m, s.n + 1, av_type);
+    for (i32 i = 0; i < s.n; i++) s.ps[i] = f->vals[(i32)f->pool[in->b + i]].type;
+    return s;
+}
+
+// The bytes the variadic arguments of a call take, and where each goes.
+static i64 av_wvarea_(av_wcg *g, av_ins *in, i32 nfixed, i64 *at)
+{
+    av_fn *f = g->f;
+    i64 off = 0;
+    for (i32 i = nfixed; i < in->imm; i++) {
+        av_type t = f->vals[(i32)f->pool[in->b + i]].type;
+        i32 p = av_wpass_(g->m, t);
+        i64 size = p == 1 ? 4 : p == WT_I64 || p == WT_F64 ? 8 : p ? 4 : 0;
+        i64 al = size == 8 ? 8 : 4;
+        off = (off + al - 1) & -al;
+        if (at) at[i] = off;
+        off += size;
+    }
+    return off;
+}
+
+// The memory a call needs in the caller's frame: copies of aggregates
+// passed by reference, then the variadic area.
+static i64 av_wcallmem_(av_wcg *g, av_ins *in, i32 nfixed)
+{
+    av_fn *f = g->f;
+    i64 n = 0;
+    for (i32 i = 0; i < in->imm; i++) {
+        av_type t = f->vals[(i32)f->pool[in->b + i]].type;
+        if (av_wpass_(g->m, t) != 1) continue;
+        i64 al = g->m->types[t].align < 16 ? g->m->types[t].align : 16;
+        n = (n + al - 1) & -al;
+        n += g->m->types[t].size;
+    }
+    n = (n + 15) & -16;
+    return n + av_wvarea_(g, in, nfixed, 0);
+}
+
+// Push argument v as passed as p (av_wpass_), its copy (by reference)
+// at frame offset copy.
+static void av_wpusharg_(av_wcg *g, i32 v, i32 p, i64 copy)
+{
+    av_type t = av_vtype_(g->f, v);
+    if (p == 1) {
+        av_wget_(g, g->fb); av_wi32_(g, g->callarea + copy); av_wb_(g, 0x6a);
+        av_wval_(g, v, WT_I32);
+        av_wmemcpy_(g, g->m->types[t].size);
+        av_wget_(g, g->fb); av_wi32_(g, g->callarea + copy); av_wb_(g, 0x6a);
+    } else if (av_isagg_(t)) {
+        av_wval_(g, v, WT_I32);
+        av_wload_(g, av_wsingle_(g->m, t));
+    } else {
+        av_wval_(g, v, (u8)p);
+    }
+}
+
+static void av_wcall_(av_wcg *g, av_ins *in)
+{
+    av_module *m = g->m;
+    av_fn *f = g->f;
+    av_value *c = &f->vals[in->a];
+    i32 sym = c->kind == V_SYM && !c->imm ? c->ref : -1;
+    if (sym >= 0 && sym == g->W->sjset) {   // setjmp: __wasm_setjmp(env, site, id), then 0
+        i32 site = 0;
+        while (site < g->nsj && &f->ins[g->sjins[site]] != in) site++;
+        av_wval_(g, (i32)f->pool[in->b], WT_I32);
+        av_wi32_(g, site + 1);
+        av_wget_(g, g->fb); av_wi32_(g, g->sjid); av_wb_(g, 0x6a);
+        av_wb_(g, 0x10);
+        av_wreloc_(g, RW_FUNC_LEB, av_wsymof_(g, sym), 0);
+        if (in->dst) { av_wi32_(g, 0); av_wnorm_(g, f->vals[in->dst].type); av_wdst_(g, in->dst); }
+        return;
+    }
+    if (in->idx) { av_werr_(g, "a static chain"); return; }
+    av_wsigs s = av_wcallsig_(g, in, sym);
+    i32 type = av_wfntype_(g->W, s.ret, s.ps, s.n, s.variadic);
+    if (type < 0) { av_werr_(g, "a call with long double or __int128"); return; }
+    i32 nfixed = s.variadic ? s.nfixed : (i32)in->imm;
+    if (!s.variadic && in->imm != s.n) {
+        av_merr_(m, "%S: call to %S with %D arguments, but it takes %d", m->syms[f->sym].name,
+                 m->syms[sym].name, in->imm, s.n);
+        return;
+    }
+    if (nfixed > in->imm) {
+        av_merr_(m, "%S: call to %S with %D arguments, but it takes %d and more", m->syms[f->sym].name,
+                 m->syms[sym].name, in->imm, nfixed);
+        return;
+    }
+    // the hidden return pointer: the result's slot (the callee's type
+    // decides; the call's may differ for an unprototyped call)
+    av_type rt = in->type;
+    i32 rp = s.ret == AV_VOID ? 0 : av_wpass_(m, s.ret);
+    if (rp == 1 && (!av_isagg_(rt) || av_wpass_(m, rt) != 1)) {
+        av_merr_(m, "%S: call to %S: its return type differs from its declaration's", m->syms[f->sym].name,
+                 sym >= 0 ? m->syms[sym].name : S("a function pointer"));
+        return;
+    }
+    if (rp == 1) {
+        if (in->dst) av_wval_(g, in->dst, WT_I32);
+        else { av_wget_(g, g->fb); av_wi32_(g, g->callarea); av_wb_(g, 0x6a); }   // unused: scratch
+    }
+    i64 copy = 0;
+    for (i32 i = 0; i < nfixed; i++) {
+        i32 v = (i32)f->pool[in->b + i];
+        av_type t = av_vtype_(f, v);
+        i32 p = av_wpass_(m, t);
+        if (!p) continue;
+        if (p == 1) {
+            i64 al = m->types[t].align < 16 ? m->types[t].align : 16;
+            copy = (copy + al - 1) & -al;
+        }
+        // the declared type's passing, when the argument's differs (an
+        // unprototyped call)
+        i32 want = i < s.n ? av_wpass_(m, s.ps[i]) : p;
+        if (want != p && p != 1 && want > 1 && !av_isagg_(t)) {
+            av_wval_(g, v, (u8)want);
+            if (want == WT_I64 && p == WT_I32) {}   // widened as unsigned by av_wval_
+        } else {
+            av_wpusharg_(g, v, p, copy);
+        }
+        if (p == 1) copy += m->types[t].size;
+    }
+    if (s.variadic) {
+        i64 *at = NEW(m, in->imm + 1, i64);
+        i64 base = (copy + 15) & -16;
+        for (i32 i = nfixed; i < in->imm; i++) {   // aggregates by reference: their copies first
+            i32 v = (i32)f->pool[in->b + i];
+            av_type t = av_vtype_(f, v);
+            if (av_wpass_(m, t) != 1) continue;
+            i64 al = m->types[t].align < 16 ? m->types[t].align : 16;
+            copy = (copy + al - 1) & -al;
+            at[i] = copy;
+            copy += m->types[t].size;
+        }
+        base = (copy + 15) & -16;
+        i64 *va = NEW(m, in->imm + 1, i64);
+        av_wvarea_(g, in, nfixed, va);
+        for (i32 i = nfixed; i < in->imm; i++) {
+            i32 v = (i32)f->pool[in->b + i];
+            av_type t = av_vtype_(f, v);
+            i32 p = av_wpass_(m, t);
+            if (!p) continue;
+            av_wget_(g, g->fb); av_wi32_(g, g->callarea + base + va[i]); av_wb_(g, 0x6a);
+            u8 st;
+            if (p == 1) {
+                av_wget_(g, g->fb); av_wi32_(g, g->callarea + at[i]); av_wb_(g, 0x6a);
+                av_wval_(g, v, WT_I32);
+                av_wmemcpy_(g, m->types[t].size);
+                av_wget_(g, g->fb); av_wi32_(g, g->callarea + at[i]); av_wb_(g, 0x6a);
+                st = 0x36;
+            } else if (av_isagg_(t)) {
+                av_type e = av_wsingle_(m, t);
+                av_wval_(g, v, WT_I32);
+                av_wload_(g, e);
+                st = av_wt_(e) == WT_I64 ? 0x37 : av_wt_(e) == WT_F32 ? 0x38 : av_wt_(e) == WT_F64 ? 0x39 : 0x36;
+            } else {
+                av_wval_(g, v, (u8)p);
+                st = p == WT_I64 ? 0x37 : p == WT_F32 ? 0x38 : p == WT_F64 ? 0x39 : 0x36;
+            }
+            av_wb_(g, st);
+            av_wmemarg_(g, 0);
+        }
+        av_wget_(g, g->fb); av_wi32_(g, g->callarea + base); av_wb_(g, 0x6a);
+    }
+    if (sym >= 0) {
+        av_wb_(g, 0x10);
+        av_wreloc_(g, RW_FUNC_LEB, av_wsymof_(g, sym), 0);
+    } else {
+        av_wval_(g, in->a, WT_I32);
+        if (g->W->tblsym < 0) {
+            g->W->tblsym = av_waddsym_(g->W, WSK_TABLE, S("__indirect_function_table"), -1);
+            g->W->syms[g->W->tblsym].undef = 1;
+        }
+        av_wb_(g, 0x11);
+        av_wreloc_(g, RW_TYPE_LEB, type, 0);
+        av_wreloc_(g, RW_TABLENUM_LEB, g->W->tblsym, 0);
+    }
+    if (rp == 0 && in->dst && !av_isagg_(rt)) {   // declared void, used: any value
+        av_wval_(g, in->dst, av_wt_(rt));
+        av_wdst_(g, in->dst);
+    }
+    if (rp > 1) {
+        if (!in->dst) av_wb_(g, 0x1a);
+        else if (av_isagg_(rt)) {   // a single element aggregate: into its slot
+            i32 tmp = rp == WT_I64 ? g->t64 : rp == WT_F32 ? g->tf32 : rp == WT_F64 ? g->tf64 : g->t32;
+            av_wset_(g, tmp);
+            av_wval_(g, in->dst, WT_I32);
+            av_wget_(g, tmp);
+            av_wb_(g, av_wstop_(av_wsingle_(m, rt)));
+            av_wmemarg_(g, 0);
+        } else {
+            u8 w = av_wt_(rt);
+            if (w == WT_I64 && rp == WT_I32) av_wb_(g, s.ret == AV_PTR || s.ret == AV_U8 || s.ret == AV_U16 ? 0xad : 0xac);
+            else if (w == WT_I32 && rp == WT_I64) av_wb_(g, 0xa7);
+            else if (w != rp) {
+                av_merr_(m, "%S: call to %S: its return type differs from its declaration's", m->syms[f->sym].name,
+                         sym >= 0 ? m->syms[sym].name : S("a function pointer"));
+                return;
+            }
+            av_wnorm_(g, rt);
+            av_wdst_(g, in->dst);
+        }
+    }
+}
+
+// ---- the body
+
+static void av_wret_(av_wcg *g, i32 v)
+{
+    av_module *m = g->m;
+    av_type rt = g->f->ret;
+    i32 rp = rt == AV_VOID ? 0 : av_wpass_(m, rt);
+    if (rp == 1 && v) {   // copy to the hidden pointer
+        av_wget_(g, g->sret);
+        av_wval_(g, v, WT_I32);
+        av_wmemcpy_(g, m->types[rt].size);
+    }
+    if (g->sp0 >= 0) { av_wget_(g, g->sp0); av_wsp_(g, 1); }
+    if (rp > 1) {
+        if (!v) {
+            if (rp == WT_I64) av_wi64_(g, 0);
+            else if (rp == WT_F32) av_wfconst_(g, AV_F32, 0);
+            else if (rp == WT_F64) av_wfconst_(g, AV_F64, 0);
+            else av_wi32_(g, 0);
+        } else if (av_isagg_(rt)) {
+            av_wval_(g, v, WT_I32);
+            av_wload_(g, av_wsingle_(m, rt));
+        } else {
+            av_wval_(g, v, (u8)rp);
+        }
+    }
+    av_wb_(g, 0x0f);
+}
+
+static void av_wins_(av_wcg *g, av_ins *in)
+{
+    av_module *m = g->m;
+    av_fn *f = g->f;
+    switch (in->op) {
+    case O_LABEL: case O_NOP:
+        break;
+    case O_COPY: {
+        av_type t = f->vals[in->dst].type;
+        if (av_isagg_(t)) {
+            av_wval_(g, in->dst, WT_I32);
+            av_wval_(g, in->a, WT_I32);
+            av_wmemcpy_(g, m->types[t].size);
+            break;
+        }
+        av_wval_(g, in->a, av_wt_(t));
+        if (av_vtype_(f, in->a) != t) av_wnorm_(g, t);
+        av_wdst_(g, in->dst);
+    } break;
+    case O_BIN: av_wbin_(g, in); av_wdst_(g, in->dst); break;
+    case O_UN: av_wun_(g, in); av_wdst_(g, in->dst); break;
+    case O_CMP: av_wcmp_(g, in); av_wnorm_(g, f->vals[in->dst].type); av_wdst_(g, in->dst); break;
+    case O_CAST: av_wcast_(g, in); av_wdst_(g, in->dst); break;
+    case O_SELECT: {
+        av_type t = f->vals[in->dst].type;
+        av_wval_(g, in->a, av_wt_(t));
+        av_wval_(g, in->b, av_wt_(t));
+        av_wcond_(g, in->idx);
+        av_wb_(g, 0x1b);
+        av_wdst_(g, in->dst);
+    } break;
+    case O_LOAD: {
+        av_type t = f->vals[in->dst].type;
+        if (av_isagg_(t)) {
+            av_wval_(g, in->dst, WT_I32);
+            u64 off = av_waddr_(g, in);
+            if (off) { av_wi32_(g, (i64)off); av_wb_(g, 0x6a); }
+            av_wmemcpy_(g, m->types[t].size);
+            break;
+        }
+        u64 off = av_waddr_(g, in);
+        av_wb_(g, av_wldop_(t));
+        av_wmemarg_(g, off);
+        av_wdst_(g, in->dst);
+    } break;
+    case O_STORE: {
+        av_type t = in->type ? in->type : av_vtype_(f, in->b);
+        if (av_isagg_(t)) {
+            u64 off = av_waddr_(g, in);
+            if (off) { av_wi32_(g, (i64)off); av_wb_(g, 0x6a); }
+            av_wval_(g, in->b, WT_I32);
+            av_wmemcpy_(g, m->types[t].size);
+            break;
+        }
+        u64 off = av_waddr_(g, in);
+        av_wval_(g, in->b, av_wt_(t));
+        av_wb_(g, av_wstop_(t));
+        av_wmemarg_(g, off);
+    } break;
+    case O_COPYMEM:
+        av_wval_(g, in->a, WT_I32);
+        av_wval_(g, in->b, WT_I32);
+        av_wmemcpy_(g, m->types[in->type].size);
+        break;
+    case O_ALLOCA: {
+        i64 al = in->imm > 16 ? in->imm : 16;
+        av_wsp_(g, 0);
+        av_wval_(g, in->a, WT_I32);
+        av_wb_(g, 0x6b);
+        av_wi32_(g, -al);
+        av_wb_(g, 0x71);
+        av_wtee_(g, g->t32);
+        av_wsp_(g, 1);
+        av_wget_(g, g->t32);
+        av_wdst_(g, in->dst);
+    } break;
+    case O_SPSAVE:
+        if (in->sub == 0) av_wsp_(g, 0);
+        else if (in->sub == 1 && in->imm == 0) av_wget_(g, g->fb >= 0 ? g->fb : g->t32);
+        else av_wi32_(g, 0);
+        av_wdst_(g, in->dst);
+        break;
+    case O_SPRESTORE:
+        av_wval_(g, in->a, WT_I32);
+        av_wsp_(g, 1);
+        break;
+    case O_CALL: av_wcall_(g, in); break;
+    case O_VASTART:
+        av_wval_(g, in->a, WT_I32);
+        av_wget_(g, g->vaptr);
+        av_wb_(g, 0x36);
+        av_wmemarg_(g, 0);
+        break;
+    case O_VAARG: {
+        av_type t = f->vals[in->dst].type;
+        i32 p = av_wpass_(m, t);
+        i64 size = p == 1 ? 4 : p == WT_I64 || p == WT_F64 ? 8 : p ? 4 : 0;
+        // t32 = *ap, aligned
+        av_wval_(g, in->a, WT_I32);
+        av_wload_(g, AV_I32);
+        if (size == 8) { av_wi32_(g, 7); av_wb_(g, 0x6a); av_wi32_(g, -8); av_wb_(g, 0x71); }
+        av_wset_(g, g->t32);
+        // *ap = t32 + size
+        av_wval_(g, in->a, WT_I32);
+        av_wget_(g, g->t32); av_wi32_(g, size); av_wb_(g, 0x6a);
+        av_wb_(g, 0x36); av_wmemarg_(g, 0);
+        if (av_isagg_(t)) {
+            av_wval_(g, in->dst, WT_I32);
+            av_wget_(g, g->t32);
+            if (p == 1) av_wload_(g, AV_I32);   // its address
+            av_wmemcpy_(g, m->types[t].size);
+        } else {
+            av_wget_(g, g->t32);
+            av_wb_(g, av_wldop_(t == AV_I8 || t == AV_U8 || t == AV_I16 || t == AV_U16 ? AV_I32 : t));
+            av_wmemarg_(g, 0);
+            av_wnorm_(g, t);
+            av_wdst_(g, in->dst);
+        }
+    } break;
+    case O_ATOMIC: {   // one thread: plain memory operations
+        av_type t = in->type ? in->type : in->dst ? f->vals[in->dst].type : AV_I32;
+        u8 w = av_wt_(t);
+        b32 l = w == WT_I64;
+        if (in->sub == 9) break;   // fence
+        if (in->sub == 8) {   // store
+            av_wval_(g, in->a, WT_I32);
+            av_wval_(g, in->b, w);
+            av_wb_(g, av_wstop_(t));
+            av_wmemarg_(g, 0);
+            break;
+        }
+        i32 old = l ? g->t64 : g->t32;
+        av_wval_(g, in->a, WT_I32);
+        av_wload_(g, t);
+        av_wset_(g, old);
+        if (in->sub == 7) {   // cmpxchg: b expected, imm desired
+            av_wget_(g, old);
+            av_wval_(g, in->b, w);
+            av_wb_(g, l ? 0x51 : 0x46);
+            av_wb_(g, 0x04); av_wb_(g, 0x40);
+            av_wval_(g, in->a, WT_I32);
+            av_wval_(g, (i32)in->imm, w);
+            av_wb_(g, av_wstop_(t));
+            av_wmemarg_(g, 0);
+            av_wb_(g, 0x0b);
+        } else {
+            av_wval_(g, in->a, WT_I32);
+            if (in->sub != AV_AXCHG) {
+                av_wget_(g, old);
+                av_wval_(g, in->b, w);
+                static const u8 ao[] = {0, 0x6a, 0x6b, 0x71, 0x72, 0x73, 0x71};
+                av_wb_(g, ao[in->sub] + (l ? 0x12 : 0));
+                if (in->sub == AV_ANAND) {
+                    if (l) av_wi64_(g, -1); else av_wi32_(g, -1);
+                    av_wb_(g, l ? 0x85 : 0x73);
+                }
+            } else {
+                av_wval_(g, in->b, w);
+            }
+            av_wb_(g, av_wstop_(t));
+            av_wmemarg_(g, 0);
+        }
+        if (in->dst) { av_wget_(g, old); av_wnorm_(g, f->vals[in->dst].type); av_wdst_(g, in->dst); }
+    } break;
+    case O_ASM: av_werr_(g, "inline assembly"); break;
+    case O_VOP: av_werr_(g, "a vector operation"); break;
+    default: av_werr_(g, "this instruction"); break;
+    }
+}
+
+// ---- structured control flow
+
+// Add the block at label lbl to block k's successors (from succ[ns]),
+// once; the new count.
+static i32 av_wsucc_(av_wcg *g, i32 k, i32 ns, i32 lbl)
+{
+    i32 b = g->bat[g->f->lbl[lbl]];
+    for (i32 j = g->succat[k]; j < ns; j++) if (g->succ[j] == b) return ns;
+    g->succ[ns] = b;
+    return ns + 1;
+}
+
+static b32 av_wbuild_(av_wcg *g)
+{
+    av_module *m = g->m;
+    av_fn *f = g->f;
+    i32 n = f->nins;
+    g->bat = NEW(m, n + 1, i32);
+    g->bstart = NEW(m, n + 2, i32);
+    g->bend = NEW(m, n + 2, i32);
+    for (i32 i = 0; i <= n; i++) g->bat[i] = -1;
+    i32 nb = 0;
+    for (i32 i = 0; i < n; i++) {
+        if (i == 0 || f->ins[i].op == O_LABEL) {
+            if (i > 0 || nb == 0) {
+                g->bstart[nb] = i;
+                g->bat[i] = nb++;
+            }
+        }
+    }
+    if (!nb) { g->bstart[0] = 0; g->bat[0] = 0; nb = 1; }
+    g->nb = nb;
+    // ends: the first terminator, else the next block's start
+    for (i32 k = 0; k < nb; k++) {
+        i32 e = k + 1 < nb ? g->bstart[k + 1] : n;
+        g->bend[k] = e;
+        for (i32 i = g->bstart[k]; i < e; i++) {
+            u8 op = f->ins[i].op;
+            if (op == O_JMP || op == O_BR || op == O_SWITCH || op == O_RET || op == O_UNREACH) {
+                g->bend[k] = i;
+                break;
+            }
+        }
+    }
+    // successors
+    g->nsucc = NEW(m, nb + 1, i32);
+    g->succat = NEW(m, nb + 1, i32);
+    i32 cap = nb * 2 + 16, ns = 0;
+    for (i32 k = 0; k < nb; k++) {
+        i32 e = g->bend[k];
+        if (e < n && f->ins[e].op == O_SWITCH) cap += (i32)f->pool[f->ins[e].imm] + 1;
+    }
+    g->succ = NEW(m, cap, i32);
+    for (i32 k = 0; k < nb; k++) {
+        g->succat[k] = ns;
+        i32 e = g->bend[k];
+        av_ins *t = e < n ? &f->ins[e] : 0;
+        i32 tg[2], nt = 0;
+        if (!t || (t->op != O_JMP && t->op != O_BR && t->op != O_SWITCH && t->op != O_RET && t->op != O_UNREACH)) {
+            if (k + 1 < nb) g->succ[ns++] = k + 1;
+        } else if (t->op == O_JMP) {
+            ns = av_wsucc_(g, k, ns, (i32)t->imm);
+        } else if (t->op == O_BR) {
+            tg[nt++] = t->b;
+            tg[nt++] = (i32)t->imm;
+            ns = av_wsucc_(g, k, ns, tg[0]);
+            ns = av_wsucc_(g, k, ns, tg[1]);
+        } else if (t->op == O_SWITCH) {
+            i64 nc = f->pool[t->imm];
+            for (i64 c = 0; c < nc; c++) ns = av_wsucc_(g, k, ns, (i32)f->pool[t->imm + 2 + 2*c]);
+            ns = av_wsucc_(g, k, ns, t->b);
+        }
+                g->nsucc[k] = ns - g->succat[k];
+    }
+    // reverse postorder, from block 0
+    g->rpo = NEW(m, nb + 1, i32);
+    g->order = NEW(m, nb + 1, i32);
+    for (i32 k = 0; k < nb; k++) g->rpo[k] = -2;   // unvisited
+    i32 *stk = NEW(m, nb + 1, i32), *it = NEW(m, nb + 1, i32), sp = 0;
+    i32 *post = NEW(m, nb + 1, i32), np = 0;
+    stk[sp] = 0; it[sp++] = 0; g->rpo[0] = -1;
+    while (sp) {
+        i32 k = stk[sp - 1];
+        if (it[sp - 1] < g->nsucc[k]) {
+            i32 s = g->succ[g->succat[k] + it[sp - 1]++];
+            if (g->rpo[s] == -2) { g->rpo[s] = -1; stk[sp] = s; it[sp++] = 0; }
+        } else {
+            post[np++] = k;
+            sp--;
+        }
+    }
+    for (i32 k = 0; k < nb; k++) if (g->rpo[k] == -2) g->rpo[k] = -1;
+    g->nrpo = np;
+    for (i32 i = 0; i < np; i++) {
+        g->order[i] = post[np - 1 - i];
+        g->rpo[post[np - 1 - i]] = i;
+    }
+    // dominators (Cooper, Harvey, Kennedy), by reverse postorder number
+    i32 *npred = NEW(m, nb + 1, i32), *predat = NEW(m, nb + 1, i32), *pred = NEW(m, ns + 1, i32);
+    for (i32 k = 0; k < nb; k++) {
+        if (g->rpo[k] < 0) continue;
+        for (i32 j = 0; j < g->nsucc[k]; j++) npred[g->succ[g->succat[k] + j]]++;
+    }
+    for (i32 k = 0, a = 0; k < nb; k++) { predat[k] = a; a += npred[k]; npred[k] = 0; }
+    for (i32 k = 0; k < nb; k++) {
+        if (g->rpo[k] < 0) continue;
+        for (i32 j = 0; j < g->nsucc[k]; j++) {
+            i32 s = g->succ[g->succat[k] + j];
+            pred[predat[s] + npred[s]++] = k;
+        }
+    }
+    g->idom = NEW(m, nb + 1, i32);
+    for (i32 k = 0; k < nb; k++) g->idom[k] = -1;
+    g->idom[0] = 0;
+    for (b32 changed = 1; changed; ) {
+        changed = 0;
+        for (i32 i = 1; i < np; i++) {
+            i32 k = g->order[i], d = -1;
+            for (i32 j = 0; j < npred[k]; j++) {
+                i32 p = pred[predat[k] + j];
+                if (g->idom[p] < 0) continue;
+                if (d < 0) { d = p; continue; }
+                i32 x = p, y = d;
+                while (x != y) {
+                    while (g->rpo[x] > g->rpo[y]) x = g->idom[x];
+                    while (g->rpo[y] > g->rpo[x]) y = g->idom[y];
+                }
+                d = x;
+            }
+            if (d >= 0 && g->idom[k] != d) { g->idom[k] = d; changed = 1; }
+        }
+    }
+    // loop headers (back edge targets: reducible if each dominates its
+    // source) and merge nodes (two forward edges in)
+    g->merge = NEW(m, nb + 1, u8);
+    g->loophead = NEW(m, nb + 1, u8);
+    for (i32 k = 0; k < nb; k++) {
+        if (g->rpo[k] < 0) continue;
+        i32 fwd = 0;
+        for (i32 j = 0; j < npred[k]; j++) {
+            i32 p = pred[predat[k] + j];
+            if (g->rpo[p] < g->rpo[k]) { fwd++; continue; }
+            g->loophead[k] = 1;
+            i32 x = p;
+            while (x != k && x != 0) x = g->idom[x];
+            if (x != k) g->irreducible = 1;
+        }
+        g->merge[k] = fwd >= 2;
+    }
+    // dominator tree children, in reverse postorder
+    g->nkids = NEW(m, nb + 1, i32);
+    g->kidat = NEW(m, nb + 1, i32);
+    g->kids = NEW(m, nb + 1, i32);
+    for (i32 i = 1; i < np; i++) g->nkids[g->idom[g->order[i]]]++;
+    for (i32 k = 0, a = 0; k < nb; k++) { g->kidat[k] = a; a += g->nkids[k]; g->nkids[k] = 0; }
+    for (i32 i = 1; i < np; i++) {
+        i32 k = g->order[i], d = g->idom[k];
+        g->kids[g->kidat[d] + g->nkids[d]++] = k;
+    }
+    return 1;
+}
+
+static void av_wpush_(av_wcg *g, u8 kind, i32 blk)
+{
+    av_wctx *c = PUSH(g->m, g->ctx, g->nctx, g->cctx);
+    c->kind = kind;
+    c->blk = blk;
+}
+
+// The br depth of the innermost context entry of this kind and block.
+static i32 av_wdepth_(av_wcg *g, u8 kind, i32 blk)
+{
+    for (i32 i = g->nctx - 1; i >= 0; i--) {
+        if (g->ctx[i].kind == kind && (kind == WK_DISPATCH || g->ctx[i].blk == blk)) return g->nctx - 1 - i;
+    }
+    av_merr_(g->m, "%S: wasm32: no branch target (internal error)", g->m->syms[g->f->sym].name);
+    return 0;
+}
+
+static void av_wtree_(av_wcg *g, i32 x);
+
+static void av_wbranch_(av_wcg *g, i32 from, i32 to)
+{
+    if (g->irreducible) {
+        av_wi32_(g, g->rpo[to]);
+        av_wset_(g, g->disp);
+        av_wb_(g, 0x0c);
+        av_wuleb_(g, (u64)av_wdepth_(g, WK_DISPATCH, 0));
+        return;
+    }
+    if (g->rpo[to] <= g->rpo[from]) {
+        av_wb_(g, 0x0c);
+        av_wuleb_(g, (u64)av_wdepth_(g, WK_LOOP, to));
+    } else if (g->merge[to]) {
+        av_wb_(g, 0x0c);
+        av_wuleb_(g, (u64)av_wdepth_(g, WK_FOLLOW, to));
+    } else {
+        av_wtree_(g, to);
+    }
+}
+
+// Which of a switch's distinct targets tg label lbl is.
+static i32 av_warm_(av_wcg *g, i32 const *tg, i32 lbl)
+{
+    i32 b = g->bat[g->f->lbl[lbl]], j = 0;
+    while (tg[j] != b) j++;
+    return j;
+}
+
+// Block x's instructions, then its terminator.
+static void av_wcodefrom_(av_wcg *g, i32 x, i32 from);
+static void av_wcode_(av_wcg *g, i32 x) { av_wcodefrom_(g, x, g->bstart[x]); }
+
+static void av_wcodefrom_(av_wcg *g, i32 x, i32 from)
+{
+    av_fn *f = g->f;
+    for (i32 i = from; i < g->bend[x]; i++) av_wins_(g, &f->ins[i]);
+    i32 e = g->bend[x];
+    av_ins *t = e < f->nins ? &f->ins[e] : 0;
+    if (t && t->op != O_JMP && t->op != O_BR && t->op != O_SWITCH && t->op != O_RET && t->op != O_UNREACH) t = 0;
+    if (!t) {
+        if (x + 1 < g->nb) av_wbranch_(g, x, x + 1);
+        else av_wret_(g, 0);
+        return;
+    }
+    switch (t->op) {
+    case O_JMP: av_wbranch_(g, x, g->bat[f->lbl[t->imm]]); break;
+    case O_BR: {
+        i32 a = g->bat[f->lbl[t->b]], b = g->bat[f->lbl[t->imm]];
+        if (a == b) { av_wbranch_(g, x, a); break; }
+        av_wcond_(g, t->a);
+        av_wb_(g, 0x04); av_wb_(g, 0x40);
+        av_wpush_(g, WK_IF, -1);
+        av_wbranch_(g, x, a);
+        av_wb_(g, 0x05);
+        av_wbranch_(g, x, b);
+        av_wb_(g, 0x0b);
+        g->nctx--;
+    } break;
+    case O_SWITCH: {
+        i64 nc = f->pool[t->imm];
+        i32 k = g->nsucc[x];
+        i32 *tg = &g->succ[g->succat[x]];
+        // a block for each distinct target, the first innermost
+        for (i32 j = k - 1; j >= 0; j--) { av_wb_(g, 0x02); av_wb_(g, 0x40); av_wpush_(g, WK_OTHER, -1); }
+        i32 dflt = 0;
+        for (i32 j = 0; j < k; j++) if (tg[j] == g->bat[f->lbl[t->b]]) dflt = j;
+        av_type st = av_vtype_(f, t->a);
+        b32 l = av_wt_(st) == WT_I64;
+        i64 lo = 0, hi = 0;
+        for (i64 c = 0; c < nc; c++) {
+            i64 v = f->pool[t->imm + 1 + 2*c];
+            if (!c || v < lo) lo = v;
+            if (!c || v > hi) hi = v;
+        }
+        u64 span = nc ? (u64)hi - (u64)lo : 0;
+        if (nc && span < 4 * (u64)nc + 16 && span < 65536) {   // a table
+            i32 n = (i32)span + 1;
+            i32 *map = NEW(g->m, n, i32);
+            for (i32 j = 0; j < n; j++) map[j] = dflt;
+            for (i64 c = 0; c < nc; c++) map[f->pool[t->imm + 1 + 2*c] - lo] = av_warm_(g, tg, (i32)f->pool[t->imm + 2 + 2*c]);
+            if (l) {
+                av_wval_(g, t->a, WT_I64); av_wi64_(g, lo); av_wb_(g, 0x7d); av_wset_(g, g->t64);
+                av_wget_(g, g->t64); av_wi64_(g, n); av_wb_(g, 0x5a);   // ge_u: the default
+                av_wb_(g, 0x0d); av_wuleb_(g, (u64)dflt);
+                av_wget_(g, g->t64); av_wb_(g, 0xa7);
+            } else {
+                av_wval_(g, t->a, WT_I32);
+                if (lo) { av_wi32_(g, lo); av_wb_(g, 0x6b); }
+            }
+            av_wb_(g, 0x0e);
+            av_wuleb_(g, (u64)n);
+            for (i32 j = 0; j < n; j++) av_wuleb_(g, (u64)map[j]);
+            av_wuleb_(g, (u64)dflt);
+        } else {   // compares
+            for (i64 c = 0; c < nc; c++) {
+                av_wval_(g, t->a, l ? WT_I64 : WT_I32);
+                if (l) av_wi64_(g, f->pool[t->imm + 1 + 2*c]); else av_wi32_(g, f->pool[t->imm + 1 + 2*c]);
+                av_wb_(g, l ? 0x51 : 0x46);
+                av_wb_(g, 0x0d);
+                av_wuleb_(g, (u64)av_warm_(g, tg, (i32)f->pool[t->imm + 2 + 2*c]));
+            }
+            av_wb_(g, 0x0c);
+            av_wuleb_(g, (u64)dflt);
+        }
+                for (i32 j = 0; j < k; j++) {
+            av_wb_(g, 0x0b);
+            g->nctx--;
+            av_wbranch_(g, x, tg[j]);
+        }
+    } break;
+    case O_RET: av_wret_(g, t->a); break;
+    default: av_wb_(g, 0x00); break;   // unreachable
+    }
+}
+
+// x and the merge nodes it dominates, each after a block it ends
+static void av_wwithin_(av_wcg *g, i32 x, i32 *ys, i32 n)
+{
+    if (!n) {
+        av_wcode_(g, x);
+        return;
+    }
+    i32 y = ys[0];
+    av_wb_(g, 0x02); av_wb_(g, 0x40);
+    av_wpush_(g, WK_FOLLOW, y);
+    av_wwithin_(g, x, ys + 1, n - 1);
+    av_wb_(g, 0x0b);
+    g->nctx--;
+    av_wtree_(g, y);
+}
+
+static void av_wtree_(av_wcg *g, i32 x)
+{
+    i32 n = 0;
+    i32 *ys = NEW(g->m, g->nkids[x] + 1, i32);
+    for (i32 j = g->nkids[x] - 1; j >= 0; j--) {   // the last in reverse postorder outermost
+        i32 k = g->kids[g->kidat[x] + j];
+        if (g->merge[k]) ys[n++] = k;
+    }
+    if (g->loophead[x]) {
+        av_wb_(g, 0x03); av_wb_(g, 0x40);
+        av_wpush_(g, WK_LOOP, x);
+        av_wwithin_(g, x, ys, n);
+        av_wb_(g, 0x0b);
+        g->nctx--;
+    } else {
+        av_wwithin_(g, x, ys, n);
+    }
+}
+
+// An irreducible function: a loop over a br_table on the label variable.
+// An irreducible function (or one calling setjmp): a loop over a
+// br_table on the label variable. With setjmp, each call site's
+// continuation is a target too, and the loop's body is in a try_table
+// catching longjmp's __c_longjmp: __wasm_setjmp_test says which site of
+// this invocation the jmp_buf names (none: throw it on).
+static void av_wdispatch_(av_wcg *g)
+{
+    i32 n = g->nrpo, ne = n + g->nsj;
+    av_wi32_(g, 0);
+    av_wset_(g, g->disp);
+    av_wb_(g, 0x03); av_wb_(g, 0x40);
+    av_wpush_(g, WK_DISPATCH, 0);
+    if (g->nsj) {
+        if (g->W->tagsym < 0) {
+            u8 tt[3] = {1, WT_I32, 0};   // one i32, the address of {env, value}
+            i32 ty = av_wtype_(g->W, tt, 3);
+            g->W->tagsym = av_waddsym_(g->W, WSK_TAG, S("__c_longjmp"), -1);
+            g->W->syms[g->W->tagsym].undef = 1;
+            g->W->syms[g->W->tagsym].type = ty;
+        }
+        av_wb_(g, 0x02); av_wb_(g, WT_I32);   // block (result i32): the caught payload
+        av_wpush_(g, WK_OTHER, -1);
+        av_wb_(g, 0x1f); av_wb_(g, 0x40);   // try_table, catch __c_longjmp to that block
+        av_wuleb_(g, 1);
+        av_wb_(g, 0x00);
+        av_wreloc_(g, RW_TAG_LEB, g->W->tagsym, 0);
+        av_wuleb_(g, 0);
+        av_wpush_(g, WK_OTHER, -1);
+    }
+    for (i32 j = ne - 1; j >= 0; j--) { av_wb_(g, 0x02); av_wb_(g, 0x40); av_wpush_(g, WK_OTHER, -1); }
+    av_wget_(g, g->disp);
+    av_wb_(g, 0x0e);
+    av_wuleb_(g, (u64)ne);
+    for (i32 j = 0; j < ne; j++) av_wuleb_(g, (u64)j);
+    av_wuleb_(g, 0);
+    for (i32 j = 0; j < ne; j++) {
+        av_wb_(g, 0x0b);
+        g->nctx--;
+        if (j < n) {
+            av_wcode_(g, g->order[j]);
+            continue;
+        }
+        // after setjmp site j - n: its result is longjmp's value
+        i32 k = g->sjins[j - n];
+        av_ins *in = &g->f->ins[k];
+        if (in->dst) { av_wget_(g, g->sjval); av_wnorm_(g, g->f->vals[in->dst].type); av_wdst_(g, in->dst); }
+        i32 b = 0;
+        while (b + 1 < g->nb && g->bstart[b + 1] <= k) b++;
+        av_wcodefrom_(g, b, k + 1);
+    }
+    if (g->nsj) {
+        av_wb_(g, 0x0b);   // try_table
+        g->nctx--;
+        av_wb_(g, 0x00);
+        av_wb_(g, 0x0b);   // the block: the payload, a struct arg {env, val}
+        g->nctx--;
+        av_wset_(g, g->sjarg);
+        av_wget_(g, g->sjarg); av_wload_(g, AV_I32);
+        av_wget_(g, g->fb); av_wi32_(g, g->sjid); av_wb_(g, 0x6a);
+        av_wb_(g, 0x10);
+        av_wreloc_(g, RW_FUNC_LEB, av_wsymof_(g, g->W->sjtest), 0);
+        av_wtee_(g, g->t32);
+        av_wb_(g, 0x45);
+        av_wb_(g, 0x04); av_wb_(g, 0x40);   // not this invocation's: on up
+        av_wget_(g, g->sjarg);
+        av_wb_(g, 0x08);
+        av_wreloc_(g, RW_TAG_LEB, g->W->tagsym, 0);
+        av_wb_(g, 0x0b);
+        av_wget_(g, g->sjarg); av_wb_(g, 0x28); av_wmemarg_(g, 4);
+        av_wset_(g, g->sjval);
+        av_wget_(g, g->t32); av_wi32_(g, n - 1); av_wb_(g, 0x6a);
+        av_wset_(g, g->disp);
+        av_wb_(g, 0x0c); av_wuleb_(g, 0);
+    }
+    av_wb_(g, 0x0b);
+    g->nctx--;
+}
+
+static void av_wgenfn_(av_wout *W, av_fn *f)
+{
+    av_module *m = W->m;
+    av_wcg G = {0}, *g = &G;
+    g->W = W;
+    g->m = m;
+    g->f = f;
+    b32 bad = f->ret == AV_F80;
+    for (i32 v = 0; v < f->nvals && !bad; v++) bad = f->vals[v].type == AV_F80;
+    if (bad) { av_werr_(g, "long double (AV_F80)"); return; }
+    if (f->hasasm) { av_werr_(g, "inline assembly"); return; }
+    // parameters
+    av_type rt = f->ret;
+    i32 rp = rt == AV_VOID ? 0 : av_wpass_(m, rt);
+    g->loc = NEW(m, f->nvals + 1, i32);
+    for (i32 v = 0; v < f->nvals; v++) g->loc[v] = -1;
+    g->fb = g->sp0 = g->vaptr = g->sret = g->disp = -1;
+    i32 np = 0;
+    if (rp == 1) g->sret = np++;
+    i32 *ploc = NEW(m, f->nparams + 1, i32);
+    for (i32 i = 0; i < f->nparams; i++) {
+        i32 v = f->params[i];
+        i32 p = av_wpass_(m, f->vals[v].type);
+        ploc[i] = p ? np++ : -1;
+        if (p && !av_isagg_(f->vals[v].type)) g->loc[v] = ploc[i];
+    }
+    if (f->variadic) g->vaptr = np++;
+    g->nparam = np;
+    // a local for every other value assigned
+    for (i32 i = 0; i < f->nins; i++) {
+        i32 d = f->ins[i].dst;
+        if (!d || g->loc[d] >= 0 || f->vals[d].kind != V_REG || av_isagg_(f->vals[d].type)) continue;
+        g->loc[d] = av_wlocal_(g, av_wt_(f->vals[d].type));
+    }
+    g->t32 = av_wlocal_(g, WT_I32);
+    g->t64 = av_wlocal_(g, WT_I64);
+    g->t64b = av_wlocal_(g, WT_I64);
+    g->tf32 = av_wlocal_(g, WT_F32);
+    av_wlocal_(g, WT_F32);
+    g->tf64 = av_wlocal_(g, WT_F64);
+    av_wlocal_(g, WT_F64);
+    // the frame: slots, then what calls need
+    g->slotoff = NEW(m, f->nslots + 1, i64);
+    g->sjins = NEW(m, f->nins + 1, i32);
+    for (i32 i = 0; i < f->nins && W->sjset >= 0; i++) {   // setjmp's call sites
+        av_ins *in = &f->ins[i];
+        if (in->op != O_CALL) continue;
+        av_value *c = &f->vals[in->a];
+        if (c->kind == V_SYM && !c->imm && c->ref == W->sjset) g->sjins[g->nsj++] = i;
+    }
+    i64 off = 0;
+    i64 callmem = 0;
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if (in->op == O_ALLOCA || in->op == O_SPRESTORE) g->dynsp = 1;
+        if (in->op != O_CALL) continue;
+        av_value *c = &f->vals[in->a];
+        i32 sym = c->kind == V_SYM && !c->imm ? c->ref : -1;
+        av_wsigs s = av_wcallsig_(g, in, sym);
+        i64 need = av_wcallmem_(g, in, s.variadic ? s.nfixed : (i32)in->imm);
+        if (in->type != AV_VOID && av_wpass_(m, in->type) == 1 && !in->dst) {
+            i64 sz = (m->types[in->type].size + 15) & -16;
+            if (sz > need) need = sz;
+        }
+        if (need > callmem) callmem = need;
+        if (s.variadic) g->needfb = 1;   // the variadic area's address, even if empty
+    }
+    g->callarea = 0;
+    off = (callmem + 15) & -16;
+    for (i32 i = 0; i < f->nslots; i++) {
+        av_slot *s = &f->slots[i];
+        if (s->gone) continue;
+        i64 al = s->align > 0 ? s->align : 1;
+        off = (off + al - 1) & -al;
+        g->slotoff[i] = off;
+        off += s->size;
+    }
+    if (g->nsj) {   // the invocation's id: an address in its frame
+        off = (off + 7) & -8;
+        g->sjid = off;
+        off += 8;
+    }
+    g->frame = (off + 15) & -16;
+    if (g->frame || g->dynsp || g->needfb) {
+        g->fb = av_wlocal_(g, WT_I32);
+        if (g->dynsp) g->sp0 = av_wlocal_(g, WT_I32);
+    }
+    // prologue
+    if (g->fb >= 0 && !g->frame && !g->dynsp) {   // no frame: the stack pointer as it is
+        av_wsp_(g, 0);
+        av_wset_(g, g->fb);
+    } else if (g->fb >= 0) {
+        av_wsp_(g, 0);
+        if (g->sp0 >= 0) av_wtee_(g, g->sp0);
+        if (g->frame) { av_wi32_(g, g->frame); av_wb_(g, 0x6b); }
+        av_wtee_(g, g->fb);
+        av_wsp_(g, 1);
+        if (g->sp0 < 0) {   // restored on return
+            g->sp0 = av_wlocal_(g, WT_I32);
+            av_wget_(g, g->fb);
+            if (g->frame) { av_wi32_(g, g->frame); av_wb_(g, 0x6a); }
+            av_wset_(g, g->sp0);
+        }
+    }
+    for (i32 i = 0; i < f->nparams; i++) {   // aggregates into their slots
+        i32 v = f->params[i];
+        av_type t = f->vals[v].type;
+        if (!av_isagg_(t) || ploc[i] < 0) continue;
+        av_wval_(g, v, WT_I32);
+        av_wget_(g, ploc[i]);
+        if (av_wpass_(m, t) == 1) av_wmemcpy_(g, m->types[t].size);
+        else { av_wb_(g, av_wstop_(av_wsingle_(m, t))); av_wmemarg_(g, 0); }
+    }
+    av_wbuild_(g);
+    if (g->nsj) {
+        g->irreducible = 1;
+        g->sjval = av_wlocal_(g, WT_I32);
+        g->sjarg = av_wlocal_(g, WT_I32);
+    }
+    if (g->irreducible) {
+        g->disp = av_wlocal_(g, WT_I32);
+        av_wdispatch_(g);
+    } else {
+        av_wtree_(g, 0);
+    }
+    av_wb_(g, 0x00);   // unreachable: every path has returned
+    av_wb_(g, 0x0b);
+    if (m->errors) return;
+    // the body: locals, then the code
+    av_buf hd = {0};
+    i32 nrun = 0;
+    for (i32 i = 0; i < g->nlt; i++) if (!i || g->lt[i] != g->lt[i - 1]) nrun++;
+    av_putuleb_(m, &hd, (u64)nrun);
+    for (i32 i = 0; i < g->nlt; ) {
+        i32 j = i;
+        while (j < g->nlt && g->lt[j] == g->lt[i]) j++;
+        av_putuleb_(m, &hd, (u64)(j - i));
+        av_put1_(m, &hd, g->lt[i]);
+        i = j;
+    }
+    av_putuleb_(m, &W->code, (u64)(hd.len + g->b.len));
+    av_put_(m, &W->code, hd.data, hd.len);
+    iz base = W->code.len;
+    av_put_(m, &W->code, g->b.data, g->b.len);
+    for (i32 i = 0; i < g->nrel; i++) {
+        av_wrel *r = PUSH(m, W->crel, W->ncrel, W->ccrel);
+        *r = g->rel[i];
+        r->off += (u32)base;
+    }
+}
+
+// ---- symbols, data and the module
+
+// Wasm symbols for the module's: functions (imports first), data, and
+// what is undefined: a function if called, declared (av_extern) or
+// imported (av_wasmimport), else data.
+static void av_wsyms_(av_wout *W)
+{
+    av_module *m = W->m;
+    W->wsym = NEW(m, m->nsyms + 1, i32);
+    u8 *called = NEW(m, m->nsyms + 1, u8);
+    for (i32 i = 0; i < m->nsyms; i++) W->wsym[i] = -1;
+    for (i32 i = 0; i < m->nwsigs; i++) called[m->wsigs[i].sym] = 1;
+    for (i32 i = 0; i < m->nwimps; i++) called[m->wimps[i].sym] = 1;
+    for (av_fn *f = m->fns; f; f = f->next) {
+        for (i32 i = 0; i < f->nins; i++) {
+            av_ins *in = &f->ins[i];
+            if (in->op != O_CALL) continue;
+            av_value *c = &f->vals[in->a];
+            if (c->kind == V_SYM && !c->imm) called[c->ref] = 1;
+        }
+    }
+    W->spsym = W->tblsym = W->tagsym = -1;
+    // imported functions
+    for (i32 i = 0; i < m->nsyms; i++) {
+        av_symbol *s = &m->syms[i];
+        if (s->kind != SK_UNDEF || !s->used || !called[i]) continue;
+        i32 w = av_waddsym_(W, WSK_FUNC, s->name, i);
+        W->wsym[i] = w;
+        av_wsym *x = &W->syms[w];
+        x->undef = 1;
+        x->weak = (s->flags & AV_WEAK) != 0;
+        x->index = W->nimp++;
+        x->module = S("env");
+        x->field = s->name;
+        for (i32 k = 0; k < m->nwimps; k++) {
+            if (m->wimps[k].sym != i) continue;
+            x->module = m->wimps[k].module;
+            x->field = m->wimps[k].field;
+        }
+        x->type = -1;   // from its declaration or first call
+        for (i32 k = 0; k < m->nwsigs; k++) {
+            struct av_wsig *d = &m->wsigs[k];
+            if (d->sym == i) x->type = av_wfntype_(W, d->ret, d->params, d->nparams, d->variadic);
+        }
+    }
+    W->nfn = W->nimp;
+    for (av_fn *f = m->fns; f; f = f->next) {
+        av_symbol *s = &m->syms[f->sym];
+        i32 w = av_waddsym_(W, WSK_FUNC, s->name, f->sym);
+        W->wsym[f->sym] = w;
+        av_wsym *x = &W->syms[w];
+        x->local = (s->flags & AV_STATIC) != 0;
+        x->weak = (s->flags & AV_WEAK) != 0;
+        x->index = W->nfn++;
+        av_type *ps = NEW(m, f->nparams + 1, av_type);
+        for (i32 i = 0; i < f->nparams; i++) ps[i] = f->vals[f->params[i]].type;
+        x->type = av_wfntype_(W, f->ret, ps, f->nparams, f->variadic);
+        if (x->type < 0) av_merr_(m, "%S: long double or __int128 parameters are not supported on wasm32", s->name);
+    }
+    // data: a segment each (.init_array entries are constructors)
+    for (av_data *d = m->datas; d; d = d->next) {
+        av_symbol *s = &m->syms[d->sym];
+        if (s->section.len >= 11 && !av_wcmpmem_(s->section.data, ".init_array", 11)) continue;
+        i32 w = av_waddsym_(W, WSK_DATA, s->name, d->sym);
+        W->wsym[d->sym] = w;
+        av_wsym *x = &W->syms[w];
+        x->local = (s->flags & AV_STATIC) != 0;
+        x->weak = (s->flags & AV_WEAK) != 0;
+        av_wseg *g = PUSH(m, W->segs, W->nsegs, W->csegs);
+        av_zero_(g, (iz)sizeof(*g));
+        char const *pre = s->section.len ? 0 : s->flags & AV_RDONLY ? ".rodata." : d->nonzero ? ".data." : ".bss.";
+        av_buf nb = {0};
+        if (pre) av_putstr_(m, &nb, av_cstr_(pre));
+        av_putstr_(m, &nb, s->section.len ? s->section : s->name);
+        g->name = av_bufstr_(m, &nb);
+        g->align = d->align;
+        av_put_(m, &g->b, d->bytes.data, d->bytes.len);
+        x->seg = W->nsegs - 1;
+        x->size = d->bytes.len;
+    }
+    // aliases and what remains undefined
+    for (i32 i = 0; i < m->nsyms; i++) {
+        av_symbol *s = &m->syms[i];
+        if (W->wsym[i] >= 0) continue;
+        if (s->kind == SK_ALIAS) {
+            i32 t = W->wsym[s->alias];
+            if (t < 0) { av_merr_(m, "alias %S: %S is not defined in this module", s->name, m->syms[s->alias].name); continue; }
+            i32 w = av_waddsym_(W, W->syms[t].kind, s->name, i);
+            av_wsym tmp = W->syms[t];
+            W->syms[w] = tmp;
+            W->syms[w].name = s->name;
+            W->syms[w].msym = i;
+            W->syms[w].local = (s->flags & AV_STATIC) != 0;
+            W->syms[w].weak = (s->flags & AV_WEAK) != 0;
+            W->wsym[i] = w;
+            continue;
+        }
+        if (s->kind != SK_UNDEF || !s->used) continue;
+        i32 w = av_waddsym_(W, WSK_DATA, s->name, i);
+        W->syms[w].undef = 1;
+        W->syms[w].weak = (s->flags & AV_WEAK) != 0;
+        W->wsym[i] = w;
+    }
+    // relocations in data, constructors
+    i32 seg = 0;
+    for (av_data *d = m->datas; d; d = d->next) {
+        av_symbol *s = &m->syms[d->sym];
+        b32 init = s->section.len >= 11 && !av_wcmpmem_(s->section.data, ".init_array", 11);
+        if (init) {
+            i32 prio = 65535;
+            if (s->section.len > 12) {
+                prio = 0;
+                for (iz k = 12; k < s->section.len; k++) prio = prio * 10 + (s->section.data[k] - '0');
+            }
+            for (i32 r = 0; r < d->nrels; r++) {
+                i32 w = W->wsym[d->rels[r].sym];
+                if (w < 0 || W->syms[w].kind != WSK_FUNC) {
+                    av_merr_(m, "%S: a constructor is not a function", s->name);
+                    continue;
+                }
+                *PUSH(m, W->ctors, W->nctors, W->cctors) = prio;
+                *PUSH(m, W->ctors, W->nctors, W->cctors) = w;
+            }
+            continue;
+        }
+        av_wseg *g = &W->segs[seg++];
+        for (i32 r = 0; r < d->nrels; r++) {
+            i32 w = W->wsym[d->rels[r].sym];
+            av_wrel *x = PUSH(m, g->rel, g->nrel, g->crel);
+            x->off = (u32)d->rels[r].off;
+            x->sym = w;
+            x->add = d->rels[r].add;
+            x->type = W->syms[w].kind == WSK_FUNC ? RW_TABLE_I32 : RW_MEM_I32;
+        }
+    }
+}
+
+// Destructors (.fini_array): WebAssembly has no such list, so each entry
+// becomes a constructor of the same priority registering it with atexit
+// (which runs them in reverse, as .fini_array runs).
+static void av_wfini_(av_module *m)
+{
+    i32 k = 0;
+    for (av_data *d = m->datas; d; d = d->next) {
+        av_symbol *s = &m->syms[d->sym];
+        if (s->section.len < 11 || av_wcmpmem_(s->section.data, ".fini_array", 11) || !d->nrels) continue;
+        av_type pt = AV_PTR;
+        av_extern(m, S("atexit"), AV_I32, 1, &pt, 0);
+        av_buf nb = {0};
+        av_fmt_(m, &nb, "__anvil_fini.%d", k++);
+        av_str name = av_bufstr_(m, &nb);
+        av_fn *f = av_func(m, name, AV_VOID);
+        av_symflags(m, name, AV_STATIC);
+        for (i32 r = 0; r < d->nrels; r++) {
+            av_val a = av_sym(f, m->syms[d->rels[r].sym].name);
+            av_call(f, av_sym(f, S("atexit")), AV_I32, AV_ARGS(a));
+        }
+        av_ret(f, AV_NONE);
+        av_buf sec = {0};
+        av_putstr_(m, &sec, S(".init_array"));
+        av_put_(m, &sec, s->section.data + 11, s->section.len - 11);
+        s->section = av_bufstr_(m, &sec);
+        d->nrels = 1;
+        d->rels[0].off = 0;
+        d->rels[0].add = 0;
+        d->rels[0].sym = av_intern_(m, name);
+        m->syms[d->rels[0].sym].used = 1;
+        d->bytes.len = m->types[AV_PTR].size;
+    }
+}
+
+// setjmp and longjmp as clang has them on WebAssembly (with wasi-libc's
+// libsetjmp): calls to setjmp become __wasm_setjmp(env, site, id), which
+// records the site and this invocation's id in the jmp_buf; longjmp is
+// __wasm_longjmp, which throws __c_longjmp with {env, value}. A function
+// calling setjmp catches it around its body (av_wdispatch_), asks
+// __wasm_setjmp_test which of its sites the jmp_buf names, and resumes
+// after that one with the value. Locals are WebAssembly locals: they keep
+// their last values, as volatile ones do in C.
+static void av_wsjlj_(av_wout *W, av_module *m)
+{
+    W->sjset = W->sjtest = -1;
+    i32 sj = -1, lj = -1;
+    for (av_fn *f = m->fns; f; f = f->next) {
+        for (i32 i = 0; i < f->nins; i++) {
+            av_ins *in = &f->ins[i];
+            if (in->op != O_CALL) continue;
+            av_value *c = &f->vals[in->a];
+            if (c->kind != V_SYM || c->imm) continue;
+            av_str n = m->syms[c->ref].name;
+            #define IS(lit) (n.len == (iz)sizeof(lit) - 1 && !av_wcmpmem_(n.data, lit, sizeof(lit) - 1))
+            b32 set = IS("setjmp") || IS("_setjmp") || IS("sigsetjmp") || IS("__sigsetjmp");
+            b32 lng = IS("longjmp") || IS("_longjmp") || IS("siglongjmp");
+            #undef IS
+            if ((!set && !lng) || m->syms[c->ref].kind != SK_UNDEF || in->imm < 1) continue;
+            i32 old = c->ref;
+            if (set) {
+                if (sj < 0) {
+                    av_type ps[3] = {AV_PTR, AV_I32, AV_PTR}, pt[2] = {AV_PTR, AV_PTR};
+                    av_extern(m, S("__wasm_setjmp"), AV_VOID, 3, ps, 0);
+                    av_extern(m, S("__wasm_setjmp_test"), AV_I32, 2, pt, 0);
+                    sj = av_intern_(m, S("__wasm_setjmp"));
+                    W->sjtest = av_intern_(m, S("__wasm_setjmp_test"));
+                    m->syms[sj].used = m->syms[W->sjtest].used = 1;
+                    W->sjset = sj;
+                }
+                c->ref = sj;
+            } else {
+                if (lj < 0) {
+                    av_type ps[2] = {AV_PTR, AV_I32};
+                    av_extern(m, S("__wasm_longjmp"), AV_VOID, 2, ps, 0);
+                    lj = av_intern_(m, S("__wasm_longjmp"));
+                    m->syms[lj].used = 1;
+                }
+                c->ref = lj;
+                in->imm = 2;   // env, value
+                in->sub = 0;
+            }
+            // the old name, if nothing else uses it, is no import
+            b32 any = 0;
+            for (av_fn *g = m->fns; g && !any; g = g->next) {
+                for (i32 v = 1; v < g->nvals && !any; v++) any = g->vals[v].kind == V_SYM && g->vals[v].ref == old;
+            }
+            for (av_data *d = m->datas; d && !any; d = d->next) {
+                for (i32 r = 0; r < d->nrels && !any; r++) any = d->rels[r].sym == old;
+            }
+            if (!any) m->syms[old].used = 0;
+        }
+    }
+}
+
+// Lowering, symbols and code: false on error.
+static b32 av_wcompile_(av_wout *W, av_module *m)
+{
+    W->m = m;
+    // changes to the module itself (destructors, lowering, optimizing,
+    // setjmp): in its home arena, as av_compile_ makes them
+    av_arena *outa = m->arena;
+    m->arena = m->home;
+    m->inplace = 1;
+    av_wfini_(m);
+    for (av_fn *f = m->errors ? 0 : m->fns; f; f = f->next) {
+        if (f->nctl) {
+            av_merr_(m, "%S: a structured construct is never closed with av_end", m->syms[f->sym].name);
+        }
+        b32 vec = f->hasvec || av_isvec_(f->ret);
+        for (i32 v = 1; v < f->nvals && !vec; v++) vec = av_isvec_(f->vals[v].type);
+        if (vec) av_merr_(m, "%S: vector values and av_x86 are only for x86-64 Linux", m->syms[f->sym].name);
+        if (f->hascpuops) av_lowercpu_(f);
+        if (f->has128) {
+            f->has128 = 0;
+            av_lower128_(f);
+        }
+    }
+    if (m->opt && !m->errors) av_optall_(m);
+    if (!m->errors) av_wsjlj_(W, m);
+    m->inplace = 0;
+    m->arena = outa;
+    if (m->errors) return 0;
+    av_wsyms_(W);
+    if (m->errors) return 0;
+    for (av_fn *f = m->fns; f; f = f->next) av_wgenfn_(W, f);
+    if (m->errors) return 0;
+    // the types of imports still unknown: from their first call
+    for (i32 w = 0; w < W->nsyms; w++) {
+        av_wsym *x = &W->syms[w];
+        if (x->kind != WSK_FUNC || !x->undef || x->type >= 0) continue;
+        for (av_fn *f = m->fns; f && x->type < 0; f = f->next) {
+            for (i32 i = 0; i < f->nins && x->type < 0; i++) {
+                av_ins *in = &f->ins[i];
+                if (in->op != O_CALL) continue;
+                av_value *c = &f->vals[in->a];
+                if (c->kind != V_SYM || c->imm || c->ref != x->msym) continue;
+                av_wcg G = {0};
+                G.W = W; G.m = m; G.f = f;
+                av_wsigs s = av_wcallsig_(&G, in, x->msym);
+                x->type = av_wfntype_(W, s.ret, s.ps, s.n, s.variadic);
+            }
+        }
+        if (x->type < 0) x->type = av_wfntype_(W, AV_VOID, 0, 0, 0);
+    }
+    return !m->errors;
+}
+
+static void av_wsec_(av_module *m, av_buf *out, u8 id, av_buf *b)
+{
+    av_put1_(m, out, id);
+    av_putuleb_(m, out, (u64)b->len);
+    av_put_(m, out, b->data, b->len);
+}
+
+static void av_wname_(av_module *m, av_buf *b, av_str s)
+{
+    av_putuleb_(m, b, (u64)s.len);
+    av_put_(m, b, s.data, s.len);
+}
+
+static void av_wpad_(u8 *p, u64 v)   // a 5-byte unsigned LEB
+{
+    for (i32 i = 0; i < 4; i++) p[i] = (u8)((v >> 7*i) & 0x7f) | 0x80;
+    p[4] = (u8)((v >> 28) & 0x7f);
+}
+static void av_wspad_(u8 *p, i64 v)  // a 5-byte signed LEB
+{
+    for (i32 i = 0; i < 4; i++) p[i] = (u8)(((u64)v >> 7*i) & 0x7f) | 0x80;
+    p[4] = (u8)(((u64)v >> 28) & 0x7f);
+}
+
+static void av_wtypesec_(av_wout *W, av_buf *out)
+{
+    av_module *m = W->m;
+    av_buf b = {0};
+    av_putuleb_(m, &b, (u64)W->ntypes);
+    for (i32 i = 0; i < W->ntypes; i++) {
+        av_put1_(m, &b, 0x60);
+        av_put_(m, &b, W->types[i].data, W->types[i].len);
+    }
+    av_wsec_(m, out, 1, &b);
+}
+
+static void av_wfuncsec_(av_wout *W, av_buf *out)
+{
+    av_module *m = W->m;
+    av_buf b = {0};
+    av_putuleb_(m, &b, (u64)(W->nfn - W->nimp));
+    for (i32 w = 0; w < W->nsyms; w++) {
+        av_wsym *x = &W->syms[w];
+        if (x->kind == WSK_FUNC && !x->undef && m->syms[x->msym].kind == SK_FUNC) av_putuleb_(m, &b, (u64)x->type);
+    }
+    av_wsec_(m, out, 3, &b);
+}
+
+// The code section; its relocations' offsets from its start (after the
+// count) in *codebase.
+static void av_wcodesec_(av_wout *W, av_buf *out, iz *payload)
+{
+    av_module *m = W->m;
+    av_buf b = {0};
+    av_putuleb_(m, &b, (u64)(W->nfn - W->nimp));
+    iz cnt = b.len;
+    av_put_(m, &b, W->code.data, W->code.len);
+    for (i32 i = 0; i < W->ncrel; i++) W->crel[i].off += (u32)cnt;
+    av_put1_(m, out, 10);
+    av_putuleb_(m, out, (u64)b.len);
+    *payload = out->len;
+    av_put_(m, out, b.data, b.len);
+}
+
+// ---- relocatable object
+
+static void av_wrelsec_(av_wout *W, av_buf *out, char const *name, i32 sec, av_wrel *r, i32 n)
+{
+    av_module *m = W->m;
+    av_buf b = {0};
+    av_wname_(m, &b, av_cstr_(name));
+    av_putuleb_(m, &b, (u64)sec);
+    av_putuleb_(m, &b, (u64)n);
+    for (i32 i = 0; i < n; i++) {
+        av_put1_(m, &b, r[i].type);
+        av_putuleb_(m, &b, r[i].off);
+        av_putuleb_(m, &b, (u64)r[i].sym);
+        if (r[i].type == RW_MEM_SLEB || r[i].type == RW_MEM_I32) av_putsleb_(m, &b, r[i].add);
+    }
+    av_wsec_(m, out, 0, &b);
+}
+
+static av_str av_wasmobj_(av_module *m)
+{
+    av_wout W = {0};
+    if (!av_wcompile_(&W, m)) return (av_str){0, 0};
+    av_buf out = {0};
+    av_putle_(m, &out, 0x6d736100, 4);
+    av_putle_(m, &out, 1, 4);
+    i32 secs = 0;
+    av_wtypesec_(&W, &out); secs++;
+    // imports: memory, the table, __stack_pointer, functions
+    av_buf b = {0};
+    i64 dsize = 0;
+    for (i32 i = 0; i < W.nsegs; i++) dsize += W.segs[i].b.len;
+    i32 nimp = 1 + (W.tblsym >= 0) + (W.spsym >= 0) + (W.tagsym >= 0) + W.nimp;
+    av_putuleb_(m, &b, (u64)nimp);
+    av_wname_(m, &b, S("env")); av_wname_(m, &b, S("__linear_memory"));
+    av_put1_(m, &b, 2); av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)((dsize + 65535) >> 16));
+    if (W.tblsym >= 0) {
+        av_wname_(m, &b, S("env")); av_wname_(m, &b, S("__indirect_function_table"));
+        av_put1_(m, &b, 1); av_put1_(m, &b, 0x70); av_put1_(m, &b, 0); av_put1_(m, &b, 0);
+        W.syms[W.tblsym].index = 0;
+    }
+    if (W.spsym >= 0) {
+        av_wname_(m, &b, S("env")); av_wname_(m, &b, S("__stack_pointer"));
+        av_put1_(m, &b, 3); av_put1_(m, &b, WT_I32); av_put1_(m, &b, 1);
+        W.syms[W.spsym].index = 0;
+    }
+    if (W.tagsym >= 0) {   // longjmp's
+        av_wname_(m, &b, S("env")); av_wname_(m, &b, S("__c_longjmp"));
+        av_put1_(m, &b, 4); av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)W.syms[W.tagsym].type);
+        W.syms[W.tagsym].index = 0;
+    }
+    for (i32 w = 0; w < W.nsyms; w++) {
+        av_wsym *x = &W.syms[w];
+        if (x->kind != WSK_FUNC || !x->undef) continue;
+        av_wname_(m, &b, x->module);
+        av_wname_(m, &b, x->field);
+        av_put1_(m, &b, 0);
+        av_putuleb_(m, &b, (u64)x->type);
+    }
+    av_wsec_(m, &out, 2, &b); secs++;
+    av_wfuncsec_(&W, &out); secs++;
+    iz cbase;
+    i32 codesec = secs;
+    av_wcodesec_(&W, &out, &cbase); secs++;
+    // data: a segment each; relocations from the section's start
+    av_buf d = {0};
+    av_putuleb_(m, &d, (u64)W.nsegs);
+    av_wrel *drel = 0;
+    i32 ndrel = 0, cdrel = 0;
+    i32 datasec = -1;
+    if (W.nsegs) {
+        for (i32 i = 0; i < W.nsegs; i++) {
+            av_wseg *g = &W.segs[i];
+            av_put1_(m, &d, 0);
+            av_put1_(m, &d, 0x41); av_putsleb_(m, &d, 0); av_put1_(m, &d, 0x0b);
+            av_putuleb_(m, &d, (u64)g->b.len);
+            for (i32 r = 0; r < g->nrel; r++) {
+                av_wrel *x = PUSH(m, drel, ndrel, cdrel);
+                *x = g->rel[r];
+                x->off += (u32)d.len;
+            }
+            av_put_(m, &d, g->b.data, g->b.len);
+        }
+        datasec = secs;
+        av_wsec_(m, &out, 11, &d); secs++;
+    }
+    // av_wasmexport: exported symbols (0x20), another name an alias
+    u8 *expd = NEW(m, W.nsyms + m->nwexps + 1, u8);
+    for (i32 k = 0; k < m->nwexps; k++) {
+        i32 w = 0;
+        while (w < W.nsyms && !(W.syms[w].msym == m->wexps[k].sym && W.syms[w].kind == WSK_FUNC && !W.syms[w].undef)) w++;
+        if (w == W.nsyms || W.syms[w].local) {
+            av_merr_(m, "av_wasmexport: %S is no global function defined here", m->syms[m->wexps[k].sym].name);
+            continue;
+        }
+        av_str as = m->wexps[k].as;
+        if (as.len == W.syms[w].name.len && !av_wcmpmem_(as.data, W.syms[w].name.data, (size_t)as.len)) { expd[w] = 1; continue; }
+        av_wsym x = W.syms[w];
+        i32 a = av_waddsym_(&W, WSK_FUNC, as, -1);
+        i32 msym = W.syms[a].msym;
+        W.syms[a] = x;
+        W.syms[a].name = as;
+        W.syms[a].msym = msym;
+        W.syms[a].weak = 0;
+        expd[a] = 1;
+    }
+    if (m->errors) return (av_str){0, 0};
+    // linking: symbols (first: the rest refer to them), segments, constructors
+    av_buf L = {0};
+    av_wname_(m, &L, S("linking"));
+    av_putuleb_(m, &L, 2);
+    av_buf s = {0};
+    av_putuleb_(m, &s, (u64)W.nsyms);
+    for (i32 w = 0; w < W.nsyms; w++) {
+        av_wsym *x = &W.syms[w];
+        u32 fl = (x->weak ? 1 : 0) | (x->local ? 2 : 0) | (x->undef ? 0x10 : 0);
+        if (x->kind == WSK_TABLE) fl |= 0x80;   // no strip
+        if (expd[w]) fl |= 0x20;   // exported
+        if (x->kind == WSK_DATA && !x->undef && x->msym >= 0 && W.m->syms[x->msym].section.len) fl |= 0x80;   // __start_X keeps it
+        b32 named = !x->undef || x->kind == WSK_DATA;
+        if (x->undef && x->kind == WSK_FUNC && (x->field.len != x->name.len || av_wcmpmem_(x->field.data, x->name.data, (size_t)x->name.len))) {
+            fl |= 0x40;   // explicit name: the field differs
+            named = 1;
+        }
+        if (x->undef && (x->kind == WSK_GLOBAL || x->kind == WSK_TABLE || x->kind == WSK_TAG)) named = 0;
+        av_put1_(m, &s, x->kind);
+        av_putuleb_(m, &s, fl);
+        if (x->kind == WSK_DATA) {
+            av_wname_(m, &s, x->name);
+            if (!x->undef) {
+                av_putuleb_(m, &s, (u64)x->seg);
+                av_putuleb_(m, &s, (u64)x->off);
+                av_putuleb_(m, &s, (u64)x->size);
+            }
+        } else {
+            av_putuleb_(m, &s, (u64)x->index);
+            if (named) av_wname_(m, &s, x->name);
+        }
+    }
+    av_put1_(m, &L, 8);
+    av_putuleb_(m, &L, (u64)s.len);
+    av_put_(m, &L, s.data, s.len);
+    if (W.nsegs) {
+        av_buf s = {0};
+        av_putuleb_(m, &s, (u64)W.nsegs);
+        for (i32 i = 0; i < W.nsegs; i++) {
+            av_wname_(m, &s, W.segs[i].name);
+            i32 al = 0;
+            while ((1 << al) < W.segs[i].align) al++;
+            av_putuleb_(m, &s, (u64)al);
+            av_putuleb_(m, &s, W.segs[i].name.data[0] != '.' ? 4 : 0);   // a named section: retained
+        }
+        av_put1_(m, &L, 5);
+        av_putuleb_(m, &L, (u64)s.len);
+        av_put_(m, &L, s.data, s.len);
+    }
+    if (W.nctors) {
+        av_buf s = {0};
+        av_putuleb_(m, &s, (u64)(W.nctors / 2));
+        for (i32 i = 0; i < W.nctors; i += 2) {
+            av_putuleb_(m, &s, (u64)W.ctors[i]);
+            av_putuleb_(m, &s, (u64)W.ctors[i + 1]);
+        }
+        av_put1_(m, &L, 6);
+        av_putuleb_(m, &L, (u64)s.len);
+        av_put_(m, &L, s.data, s.len);
+    }
+    av_wsec_(m, &out, 0, &L);
+    if (W.ncrel) av_wrelsec_(&W, &out, "reloc.CODE", codesec, W.crel, W.ncrel);
+    if (ndrel) av_wrelsec_(&W, &out, "reloc.DATA", datasec, drel, ndrel);
+    (void)cbase;
+    if (m->errors) return (av_str){0, 0};
+    return av_bufstr_(m, &out);
+}
+
+// ---- a whole module (av_link)
+
+// The built-in entry: constructors, main (with argc and argv from WASI
+// when it takes them), then proc_exit with its result.
+static void av_wstart_(av_module *m)
+{
+    av_type pi = AV_I32;
+    av_extern(m, S("__wasi_proc_exit"), AV_VOID, 1, &pi, 0);
+    av_wasmimport(m, S("__wasi_proc_exit"), S("wasi_snapshot_preview1"), S("proc_exit"));
+    av_type pp[2] = {AV_PTR, AV_PTR};
+    av_extern(m, S("__wasi_args_sizes_get"), AV_I32, 2, pp, 0);
+    av_wasmimport(m, S("__wasi_args_sizes_get"), S("wasi_snapshot_preview1"), S("args_sizes_get"));
+    av_extern(m, S("__wasi_args_get"), AV_I32, 2, pp, 0);
+    av_wasmimport(m, S("__wasi_args_get"), S("wasi_snapshot_preview1"), S("args_get"));
+    i32 ms = av_intern_(m, S("main"));
+    av_fn *mf = m->syms[ms].kind == SK_FUNC ? m->syms[ms].fn : 0;
+    av_fn *f = av_func(m, S("_start"), AV_VOID);
+    for (av_data *d = m->datas; d; d = d->next) {   // constructors, by priority (then order)
+        av_symbol *s = &m->syms[d->sym];
+        (void)s;
+    }
+    for (i32 prio = -1; prio < 65536; ) {   // each priority in turn, lowest first
+        i32 next = 65536;
+        for (av_data *d = m->datas; d; d = d->next) {
+            av_symbol *s = &m->syms[d->sym];
+            if (s->section.len < 11 || av_wcmpmem_(s->section.data, ".init_array", 11)) continue;
+            i32 p = 65535;
+            if (s->section.len > 12) {
+                p = 0;
+                for (iz k = 12; k < s->section.len; k++) p = p * 10 + (s->section.data[k] - '0');
+            }
+            if (p == prio) {
+                for (i32 r = 0; r < d->nrels; r++) {
+                    av_val c = av_sym(f, m->syms[d->rels[r].sym].name);
+                    av_call(f, c, AV_VOID, 0, 0);
+                }
+            } else if (p > prio && p < next) {
+                next = p;
+            }
+        }
+        prio = next;
+    }
+    av_val r;
+    if (mf && mf->nparams >= 2) {
+        av_val argc = av_local(f, AV_I32), size = av_local(f, AV_I32);
+        av_call(f, av_sym(f, S("__wasi_args_sizes_get")), AV_I32, AV_ARGS(argc, size));
+        av_val n = av_load(f, AV_I32, argc);
+        av_val vsz = av_mul(f, av_add(f, n, av_int(f, AV_I32, 1)), av_int(f, AV_I32, 4));
+        av_val argv = av_alloca(f, av_cast(f, AV_I64, vsz), 16);
+        av_val buf = av_alloca(f, av_cast(f, AV_I64, av_load(f, AV_I32, size)), 16);
+        av_call(f, av_sym(f, S("__wasi_args_get")), AV_I32, AV_ARGS(argv, buf));
+        av_store(f, av_index(f, argv, AV_PTR, n), av_int(f, AV_PTR, 0));
+        av_val args[3] = {n, argv, av_int(f, AV_PTR, 0)};
+        r = av_call(f, av_sym(f, S("main")), mf->ret, mf->nparams > 3 ? 3 : mf->nparams, args);
+    } else {
+        r = av_call(f, av_sym(f, S("main")), mf ? mf->ret : AV_I32, 0, 0);
+    }
+    av_val code = mf && mf->ret == AV_I32 ? r : av_int(f, AV_I32, 0);
+    av_call(f, av_sym(f, S("__wasi_proc_exit")), AV_VOID, AV_ARGS(code));
+    av_unreachable(f);
+}
+
+// The table slot of function symbol w (from 1), given one on first use.
+static i32 av_wtslot_(av_wout *W, i32 *tab, i32 *ntab, i32 w)
+{
+    for (i32 j = 0; j < *ntab; j++) if (W->syms[tab[j]].index == W->syms[w].index) return j + 1;
+    tab[(*ntab)++] = w;
+    return *ntab;
+}
+
+static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
+{
+    av_str none = {0, 0};
+    av_linkopts dflt = {0};
+    if (!opt) opt = &dflt;
+    if (opt->nobjs) {
+        av_merr_(m, "av_link: wasm32 links the module alone (link objects with wasm-ld)");
+        return none;
+    }
+    av_str entry = opt->entry;
+    if (!entry.len && !opt->shared) {
+        i32 st = av_intern_(m, S("_start"));
+        if (m->syms[st].kind == SK_UNDEF) av_wstart_(m);
+        entry = S("_start");
+    }
+    if (m->errors) return none;
+    av_wout W = {0};
+    if (!av_wcompile_(&W, m)) return none;
+    if (W.tagsym >= 0) {
+        av_merr_(m, "av_link: setjmp on wasm32 needs wasi-libc's libsetjmp (link the object with wasm-ld)");
+        return none;
+    }
+    for (i32 w = 0; w < W.nsyms; w++) {
+        av_wsym *x = &W.syms[w];
+        if (x->undef && x->kind == WSK_DATA && !x->weak) av_merr_(m, "av_link: undefined symbol %S", x->name);
+    }
+    if (m->errors) return none;
+    // memory: data from 1024, then the stack (1 MiB), then the heap
+    i64 at = 1024;
+    i64 *segaddr = NEW(m, W.nsegs + 1, i64);
+    for (i32 i = 0; i < W.nsegs; i++) {
+        i64 al = W.segs[i].align > 0 ? W.segs[i].align : 1;
+        at = (at + al - 1) & -al;
+        segaddr[i] = at;
+        at += W.segs[i].b.len;
+    }
+    at = (at + 15) & -16;
+    i64 stacktop = at + (1 << 20);
+    i64 end = stacktop;
+    // the table: functions whose address is taken, from slot 1
+    i32 ntab = 0;
+    for (i32 w = 0; w < W.nsyms; w++) W.syms[w].addr = 0;
+    i32 *tab = NEW(m, W.nsyms + 1, i32);
+    for (i32 w = 0; w < W.nsyms; w++) {
+        av_wsym *x = &W.syms[w];
+        if (x->kind == WSK_DATA && !x->undef) x->addr = segaddr[x->seg] + x->off;
+    }
+    // resolve the code
+    for (i32 i = 0; i < W.ncrel; i++) {
+        av_wrel *r = &W.crel[i];
+        u8 *p = W.code.data + r->off;
+        av_wsym *x = r->type == RW_TYPE_LEB ? 0 : &W.syms[r->sym];
+        switch (r->type) {
+        case RW_FUNC_LEB: av_wpad_(p, (u64)x->index); break;
+        case RW_TYPE_LEB: av_wpad_(p, (u64)r->sym); break;
+        case RW_GLOBAL_LEB: av_wpad_(p, 0); break;
+        case RW_TABLENUM_LEB: av_wpad_(p, 0); break;
+        case RW_MEM_SLEB: av_wspad_(p, (i32)(x->addr + r->add)); break;
+        case RW_TABLE_SLEB: av_wspad_(p, av_wtslot_(&W, tab, &ntab, r->sym)); break;
+        }
+    }
+    for (i32 i = 0; i < W.nsegs; i++) {
+        av_wseg *g = &W.segs[i];
+        for (i32 k = 0; k < g->nrel; k++) {
+            av_wrel *r = &g->rel[k];
+            i64 v = r->type == RW_TABLE_I32 ? av_wtslot_(&W, tab, &ntab, r->sym) : W.syms[r->sym].addr + r->add;
+            av_wsym *x = &W.syms[r->sym];
+            if (x->undef && x->kind == WSK_DATA) v = 0;
+            for (i32 j = 0; j < 4; j++) g->b.data[r->off + (u32)j] = (u8)((u64)v >> 8*j);
+        }
+    }
+    // undefined weak functions stay imports (wasm has no null function)
+    av_buf out = {0};
+    av_putle_(m, &out, 0x6d736100, 4);
+    av_putle_(m, &out, 1, 4);
+    av_wtypesec_(&W, &out);
+    av_buf b = {0};
+    av_putuleb_(m, &b, (u64)W.nimp);
+    for (i32 w = 0; w < W.nsyms; w++) {
+        av_wsym *x = &W.syms[w];
+        if (x->kind != WSK_FUNC || !x->undef) continue;
+        av_wname_(m, &b, x->module);
+        av_wname_(m, &b, x->field);
+        av_put1_(m, &b, 0);
+        av_putuleb_(m, &b, (u64)x->type);
+    }
+    if (W.nimp) av_wsec_(m, &out, 2, &b);
+    av_wfuncsec_(&W, &out);
+    b.len = 0;   // table
+    av_putuleb_(m, &b, 1);
+    av_put1_(m, &b, 0x70); av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)(ntab + 1));
+    av_wsec_(m, &out, 4, &b);
+    b.len = 0;   // memory
+    av_putuleb_(m, &b, 1);
+    av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)((end + 65535) >> 16));
+    av_wsec_(m, &out, 5, &b);
+    b.len = 0;   // __stack_pointer
+    av_putuleb_(m, &b, 1);
+    av_put1_(m, &b, WT_I32); av_put1_(m, &b, 1);
+    av_put1_(m, &b, 0x41); av_putsleb_(m, &b, (i32)stacktop); av_put1_(m, &b, 0x0b);
+    av_wsec_(m, &out, 6, &b);
+    // exports: memory, the entry, the requested ones (shared: every global function)
+    b.len = 0;
+    i32 nexp = 1;
+    av_buf e = {0};
+    av_wname_(m, &e, S("memory")); av_put1_(m, &e, 2); av_put1_(m, &e, 0);
+    for (i32 w = 0; w < W.nsyms; w++) {
+        av_wsym *x = &W.syms[w];
+        if (x->kind != WSK_FUNC || x->undef) continue;
+        b32 exp = entry.len && x->name.len == entry.len && !av_wcmpmem_(x->name.data, entry.data, (size_t)entry.len);
+        if (opt->shared && !x->local) exp = 1;
+        for (i32 k = 0; k < m->nwexps; k++) {   // av_wasmexport: under its name
+            if (x->msym < 0 || m->wexps[k].sym != x->msym) continue;
+            if (x->local) av_merr_(m, "av_wasmexport: %S is static", x->name);
+            av_str as = m->wexps[k].as;
+            if (as.len == x->name.len && !av_wcmpmem_(as.data, x->name.data, (size_t)as.len)) exp = 1;
+            else if (!(exp && opt->shared)) { av_wname_(m, &e, as); av_put1_(m, &e, 0); av_putuleb_(m, &e, (u64)x->index); nexp++; }
+        }
+        if (!exp) continue;
+        av_wname_(m, &e, x->name); av_put1_(m, &e, 0); av_putuleb_(m, &e, (u64)x->index);
+        nexp++;
+    }
+    for (i32 k = 0; k < m->nwexps; k++) {
+        i32 es = m->wexps[k].sym;
+        if (es >= m->nsyms || m->syms[es].kind != SK_FUNC) av_merr_(m, "av_wasmexport: %S is not a function defined here", m->syms[es].name);
+    }
+    if (entry.len) {
+        i32 es = av_intern_(m, entry);
+        if (es >= m->nsyms || m->syms[es].kind != SK_FUNC) av_merr_(m, "av_link: entry %S is not a function", entry);
+    }
+    av_putuleb_(m, &b, (u64)nexp);
+    av_put_(m, &b, e.data, e.len);
+    av_wsec_(m, &out, 7, &b);
+    b.len = 0;   // the table's elements
+    if (ntab) {
+        av_putuleb_(m, &b, 1);
+        av_put1_(m, &b, 0);
+        av_put1_(m, &b, 0x41); av_putsleb_(m, &b, 1); av_put1_(m, &b, 0x0b);
+        av_putuleb_(m, &b, (u64)ntab);
+        for (i32 j = 0; j < ntab; j++) av_putuleb_(m, &b, (u64)W.syms[tab[j]].index);
+        av_wsec_(m, &out, 9, &b);
+    }
+    iz cbase;
+    av_wcodesec_(&W, &out, &cbase);
+    b.len = 0;   // data, at its addresses (zeros left out)
+    i32 nd = 0;
+    av_buf d = {0};
+    for (i32 i = 0; i < W.nsegs; i++) {
+        av_wseg *g = &W.segs[i];
+        b32 any = 0;
+        for (iz k = 0; k < g->b.len && !any; k++) any = g->b.data[k] != 0;
+        if (!any) continue;
+        av_put1_(m, &d, 0);
+        av_put1_(m, &d, 0x41); av_putsleb_(m, &d, (i32)segaddr[i]); av_put1_(m, &d, 0x0b);
+        av_putuleb_(m, &d, (u64)g->b.len);
+        av_put_(m, &d, g->b.data, g->b.len);
+        nd++;
+    }
+    if (nd) {
+        av_putuleb_(m, &b, (u64)nd);
+        av_put_(m, &b, d.data, d.len);
+        av_wsec_(m, &out, 11, &b);
+    }
+    // names, for stack traces
+    b.len = 0;
+    av_wname_(m, &b, S("name"));
+    av_buf n = {0};
+    av_putuleb_(m, &n, (u64)W.nfn);
+    for (i32 k = 0; k < W.nfn; k++) {
+        for (i32 w = 0; w < W.nsyms; w++) {
+            av_wsym *x = &W.syms[w];
+            if (x->kind != WSK_FUNC || x->index != k || (m->syms[x->msym].kind == SK_ALIAS)) continue;
+            av_putuleb_(m, &n, (u64)k);
+            av_wname_(m, &n, x->name);
+            break;
+        }
+    }
+    av_put1_(m, &b, 1);
+    av_putuleb_(m, &b, (u64)n.len);
+    av_put_(m, &b, n.data, n.len);
+    av_wsec_(m, &out, 0, &b);
+    (void)cbase;
+    if (m->errors) return none;
+    return av_bufstr_(m, &out);
 }
 
 // ----------------------------------------------------------------------
