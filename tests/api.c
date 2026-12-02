@@ -259,12 +259,12 @@ static void overflow(void)
             for (int ti = 4; ti < 6; ti++) {
                 snprintf(name, sizeof name, "k%d_%d", op, ti);
                 long (*fn)(void) = (long (*)(void))av_jit_fn(j, (av_str){name, (ptrdiff_t)strlen(name)});
-                long acc = 0;
+                unsigned long acc = 0;   // wraps, as the generated code's does
                 long long r;
                 for (int i = 0; i < NV; i++)
                     for (int k = 0; k < NV; k += 3)
-                        acc = acc + acc + want_ovf(op, ovftypes[ti], wrap(ovftypes[ti], vals[i]), wrap(ovftypes[ti], vals[k]), &r);
-                CHECK(fn() == acc, "-O%d constants op %d type %d", level, op, ti);
+                        acc = acc + acc + (unsigned long)want_ovf(op, ovftypes[ti], wrap(ovftypes[ti], vals[i]), wrap(ovftypes[ti], vals[k]), &r);
+                CHECK((unsigned long)fn() == acc, "-O%d constants op %d type %d", level, op, ti);
             }
         }
         av_jit_free(j);

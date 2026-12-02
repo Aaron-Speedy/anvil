@@ -5824,12 +5824,12 @@ static void funcdef(cp_node *d)
     // then the blocks and the nested functions met in the body
     int nb = nblocks;
     Block *bq = xalloc(sizeof(*bq) * (size_t)(nb + 1));
-    memcpy(bq, blocksq, sizeof(*bq) * (size_t)nb);
+    if (nb) memcpy(bq, blocksq, sizeof(*bq) * (size_t)nb);
     for (int i = 0; i < nb; i++) blockfn(&bq[i]);
     free(bq);
     int nq = nnest;
     cp_node **q = xalloc(sizeof(*q) * (size_t)(nq + 1));
-    memcpy(q, nestq, sizeof(*q) * (size_t)nq);
+    if (nq) memcpy(q, nestq, sizeof(*q) * (size_t)nq);
     for (int i = 0; i < nq; i++) funcdef(q[i]);
     free(q);
 }

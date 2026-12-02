@@ -95,6 +95,8 @@ if [ -f ../cparse/cparse.h ]; then
     cc -std=c99 -O2 -w ${CPARSE_H:+"-DAVCC_CPARSE=\"$CPARSE_H\""} -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
     # avcc and the random programs' generator under ASan and UBSan
     if cc -std=c99 -O1 -g $SAN -w ${CPARSE_H:+"-DAVCC_CPARSE=\"$CPARSE_H\""} -o $T/avccs cc/avcc.c -lm 2>/dev/null; then
+        # avcc frees nothing at exit by design: no leak check, every other error fatal
+        export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
         cc/tests/lang.sh $T/avccs > $T/langs 2>&1; r=$(last $T/langs); case "$r" in *" 0 failed") note "avcc (ASan): language tests" "ok: ${r#language tests: }";; *) note "avcc (ASan): language tests" "$r"; grep -v '^language' $T/langs | head;; esac
         PROGCFLAGS="-g $SAN" tests/prog.sh 1 $((P / 5)) > $T/progs 2>&1; r=$(last $T/progs); case "$r" in *" 0 failed") note "random programs (ASan, $((P / 5)))" ok;; *) note "random programs (ASan)" "$r";; esac
     else
