@@ -13143,6 +13143,22 @@ static b32 av_orange_(av_opt *o, av_ob *b, i32 pos, i32 *def, i32 *nuse, i32 nv)
     return 1;
 }
 
+// The comparison opposite to the one defining x (whose operands are
+// single definitions), as its sub, with the comparison in *cp; or -1. On
+// floats only eq/ne and ord/uno have opposites (NaN).
+static i32 av_oinvcmp_(av_opt *o, i32 *def, i32 nv, i32 x, av_ins **cp)
+{
+    static const u8 inv[] = {AV_NE, AV_EQ, AV_GE, AV_GT, AV_LE, AV_LT, AV_UGE, AV_UGT, AV_ULE, AV_ULT, AV_UNO, AV_ORD};
+    av_fn *f = o->f;
+    if (x >= nv || def[x] < 0 || av_omulti_(o, x)) return -1;
+    av_ins *c = &f->ins[def[x]];
+    if (c->op != O_CMP || c->sub > AV_UNO || c->dst != x) return -1;
+    if ((f->vals[c->a].kind == V_REG && av_omulti_(o, c->a)) || (f->vals[c->b].kind == V_REG && av_omulti_(o, c->b))) return -1;
+    if (av_isfp_(f->vals[c->a].type) && c->sub != AV_EQ && c->sub != AV_NE && c->sub < AV_ORD) return -1;
+    *cp = c;
+    return inv[c->sub];
+}
+
 static void av_opeep_(av_opt *o)
 {
     av_fn *f = o->f;
@@ -13157,7 +13173,38 @@ static void av_opeep_(av_opt *o)
                 j++;   // past the new subtraction
                 continue;
             }
+            // !c, c ^ 1, c != 1, c ? 0 : 1 of a comparison c: the opposite comparison
+            if (in->type == AV_I32 && in->dst && !av_omulti_(o, in->dst)
+                    && ((in->op == O_BIN && in->sub == B_XOR) || (in->op == O_CMP && (in->sub == AV_EQ || in->sub == AV_NE))
+                        || in->op == O_SELECT)) {
+                av_value *x = &f->vals[in->a], *y = &f->vals[in->b];
+                av_ins *c = 0;
+                i32 inv = -1;
+                if (in->op == O_SELECT) {
+                    if (x->kind == V_INT && !x->imm && y->kind == V_INT && y->imm == 1) inv = av_oinvcmp_(o, def, nv, in->idx, &c);
+                } else if (y->kind == V_INT && y->imm == (in->op == O_CMP && in->sub == AV_EQ ? 0 : 1)
+                           && (in->op == O_BIN || f->vals[in->a].type == AV_I32)) {
+                    inv = av_oinvcmp_(o, def, nv, in->a, &c);
+                }
+                if (inv >= 0) {
+                    in->op = O_CMP;
+                    in->sub = (u8)inv;
+                    in->type = c->type;
+                    in->a = c->a;
+                    in->b = c->b;
+                    in->idx = 0;
+                    in->imm = 0;
+                    continue;
+                }
+            }
             if (in->op == O_BIN && av_isint_(in->type) && in->type != AV_I128 && !av_omulti_(o, in->dst)) {
+                // a constant first operand of a commutative operation goes second
+                if ((in->sub == B_ADD || in->sub == B_MUL || in->sub == B_AND || in->sub == B_OR || in->sub == B_XOR)
+                        && f->vals[in->a].kind == V_INT && f->vals[in->b].kind != V_INT) {
+                    i32 t = in->a;
+                    in->a = in->b;
+                    in->b = t;
+                }
                 av_value *vb = &f->vals[in->b];
                 if (vb->kind != V_INT) continue;
                 i64 c = vb->imm;
@@ -13206,6 +13253,12 @@ static void av_opeep_(av_opt *o)
                         in->b = 0;
                         in->sub = 0;
                     }
+                } else if ((((op == B_AND || op == B_MUL) && c == 0)
+                            || (op == B_OR && ((u64)c & ones) == ones && !small)) && f->vals[in->b].type == in->type) {
+                    in->op = O_COPY;   // x & 0, x * 0, x | ~0: the constant
+                    in->a = in->b;
+                    in->b = 0;
+                    in->sub = 0;
                 } else if (op == B_MUL && sh > 0 && !small) {
                     in->sub = B_SHL;
                     in->b = av_intval_(f, w64 ? AV_I64 : AV_I32, sh);
@@ -13414,10 +13467,18 @@ static void av_obits_(av_opt *o)
                        && f->vals[in->b].kind == V_INT && f->vals[in->a].type == t) {
                 u64 mask = wa >= 64 ? ~(u64)0 : ((u64)1 << wa) - 1;
                 tocopy = ((u64)f->vals[in->b].imm & mask) == mask;
+            } else if (in->op == O_BIN && in->sub == B_OR && av_isint_(t) && t != AV_I128 && t != AV_PTR
+                       && f->vals[in->b].kind == V_INT && f->vals[in->b].type == t && wa < 64) {
+                u64 mask = ((u64)1 << wa) - 1;   // c | k, k covering every bit c may have: k
+                if (((u64)f->vals[in->b].imm & mask) == mask) {
+                    in->a = in->b;
+                    tocopy = 1;
+                }
             } else if (in->op == O_CMP && av_isint_(f->vals[in->a].type) && f->vals[in->a].type != AV_I128
                        && f->vals[in->b].kind == V_INT && wa <= 1) {
                 i64 c = f->vals[in->b].imm;
-                tocopy = (in->sub == AV_EQ && c == 1) || (in->sub == AV_NE && c == 0);
+                tocopy = ((in->sub == AV_EQ || in->sub == AV_GE || in->sub == AV_UGE) && c == 1)
+                      || ((in->sub == AV_NE || in->sub == AV_GT || in->sub == AV_UGT) && c == 0);
             } else if (in->op == O_SELECT) {   // c ? 1 : 0 on a c of 0 or 1; c ? x : x
                 av_value *x = &f->vals[in->a], *y = &f->vals[in->b];
                 if (x->kind == V_INT && x->imm == 1 && y->kind == V_INT && !y->imm
@@ -14392,7 +14453,12 @@ static void av_osimplify_(av_opt *o)
         else if (t->op == O_BR) {
             t->b = FINAL(t->b);
             t->imm = FINAL((i32)t->imm);
-            if (t->b == t->imm) { t->op = O_JMP; t->imm = t->b; t->a = t->b = 0; }
+            if (f->vals[t->a].kind == V_INT) t->b = (i32)(f->vals[t->a].imm ? t->b : t->imm);   // a constant made late
+            else if (t->b == t->imm) t->imm = t->b;
+            else continue;
+            t->op = O_JMP;
+            t->imm = t->b;
+            t->a = t->b = 0;
         } else if (t->op == O_SWITCH) {
             t->b = FINAL(t->b);
             i64 nc = f->pool[t->imm];
@@ -14506,6 +14572,13 @@ static void av_ofold_(av_module *m, av_fn *f)
         for (i32 q = 0; q < u.np; q++) nuse[u.pp[q]]++;
         i32 d = av_odef_(f, in);
         if (d) { ndef[d]++; defat[d] = i; }
+        // a constant made first by the last copy propagation goes second
+        if (in->op == O_BIN && av_isint_(in->type) && f->vals[in->a].kind == V_INT && f->vals[in->b].kind != V_INT
+                && (in->sub == B_ADD || in->sub == B_MUL || in->sub == B_AND || in->sub == B_OR || in->sub == B_XOR)) {
+            i32 t = in->a;
+            in->a = in->b;
+            in->b = t;
+        }
     }
     // whether v is used or defined in ins (lo, hi)
     #define TOUCHED(VV, lo, hi, res) do { \
