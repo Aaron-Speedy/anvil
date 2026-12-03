@@ -16,6 +16,9 @@ Added:
   `libc.a` links). `main` may be an object's; an object's `_start`
   (`crt1-command.o`) replaces the built-in one. Libraries (`shared`)
   always export `_initialize`. Before, `objs` was an error.
+- wasm32 `av_link` leaves out unused functions, data and imports, as
+  wasm-ld's `--gc-sections` does (roots: the entry, exports,
+  constructors, no-strip symbols, retained and named sections).
 
 ## Unreleased (toward 1.0)
 

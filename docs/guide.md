@@ -500,7 +500,10 @@ exported), no entry, and `_initialize` to run the constructors (call it
 first). `av_wasmexport`'s names are exported either way. Undefined
 functions are imports, from `env` unless an object names another
 module; undefined weak ones are null, and calling them traps, as with
-wasm-ld.
+wasm-ld. Like wasm-ld's `--gc-sections`, `av_link` leaves out what is
+unused: it keeps the entry, the exports, the constructors, no-strip
+symbols, retained and named sections, and what they refer to, so a
+library on wasi-libc that never calls WASI imports nothing.
 
 For an allocator of its own, a front end needs no import:
 `av_wmemsize(f)` and `av_wmemgrow(f, pages)` are memory.size and

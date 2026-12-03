@@ -71,8 +71,10 @@ else note "API: $(head -c 200 $T/err)"; fi
 # av_link with objects (tests/wasmld.c, a wasm-ld for avcc built on it): a
 # library of API-built functions, clang's object and avcc's (at -O0 and
 # -O2), with data and function addresses across them, constructors by
-# priority, weak definitions, a static; programs whose main is an
-# object's; the errors for symbols defined twice and left undefined
+# priority, weak definitions, a static, unused code left out (with what
+# it alone needs); a library on wasi-libc needing no imports; programs
+# whose main is an object's; the errors for symbols defined twice and
+# left undefined
 cc -std=c99 -O1 -w -I. -o $T/wasmld tests/wasmld.c || note "wasmld: build failed"
 cat > $T/la.c <<'C'
 extern int counter;
@@ -86,7 +88,33 @@ __attribute__((weak)) int wk(void) { return 1; }
 __attribute__((weak)) int wk2(void) { return 3; }
 int csum(void) { return tbl[0] + tbl[1] + tbl[2] + *pc + fp() + big[99999]; }
 int add(int a, int b) { return a + b; }
+int deadref(void) { extern int nothere(void); extern int nodata; return nothere() + nodata; }   /* unused: left out */
 C
+cat > $T/lc.c <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static char buf[64];
+char *fmt(int x)
+{
+    int v[4] = {x, 3, 1, 2};
+    qsort(v, 4, sizeof *v, cmp);
+    char *p = malloc(8);
+    strcpy(p, "ok");
+    snprintf(buf, sizeof buf, "%s %d %d %d %d %.2f", p, v[0], v[1], v[2], v[3], x / 4.0);
+    free(p);
+    return buf;
+}
+C
+cat > $T/lc.mjs <<'JS'
+// a library on wasi-libc instantiated with no imports at all
+import { readFileSync } from 'node:fs';
+const { exports: e } = await WebAssembly.instantiate(new WebAssembly.Module(readFileSync(process.argv[2])), {});
+e._initialize();
+const m = new Uint8Array(e.memory.buffer), p = e.fmt(9);
+console.log(new TextDecoder().decode(m.subarray(p, m.indexOf(0, p))));
+JS
 cat > $T/lb.c <<'C'
 int counter = 5;
 int bump(void) { return ++counter; }
@@ -118,8 +146,10 @@ for o in 0 2; do
         printf '%s\n' '__indirect_function_table _initialize both bump fnaddr memory namelen twice viaptr wk | 0' '42 22148 4 3 2102 1103' | cmp -s - $T/got || { r="$r lib-O$o"; continue; }
     for k in 1 2; do $T/wasmld -o $T/m.wasm $T/lm$k.o && run $T/m.wasm x; [ $? = 43 ] || r="$r main$k-O$o"; done
 done
+$AVCC -target wasm32-wasi -c -O2 -o $T/lc.o $T/lc.c && $T/wasmld --no-entry --export-dynamic -o $T/c.wasm $T/lc.o -L$S/lib/wasm32-wasip1 -lc $RT &&
+    (cd $T && node --no-warnings lc.mjs c.wasm) 2>&1 | grep -q '^ok 1 2 3 9 2.25$' || r="$r libc-no-imports"
 [ -n "$r" ] || { $T/wasmld -o $T/m.wasm $T/lm1.o $T/lm2.o 2>&1 | grep -q 'main_argc_argv is defined in' &&
-    $T/wasmld --no-entry --export-dynamic -o $T/m.wasm $T/la.o 2>&1 | grep -q "undefined symbol counter"; } || r="$r errors"
+    $T/wasmld -api --no-entry --export-dynamic -o $T/m.wasm $T/la.o 2>&1 | grep -q "undefined symbol bump"; } || r="$r errors"
 if [ -n "$r" ]; then note "av_link objects:$r"; else pass=$((pass+1)); fi
 # language tests, less those about x86, threads, long double and 64-bit
 # long (switch, overflow), and glibc's (vaargpack)
