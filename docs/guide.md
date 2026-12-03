@@ -478,16 +478,28 @@ linker), with exported functions marked so wasm-ld keeps and exports
 them. Linked with wasi-libc's `crt1-command.o`, C's `main` must be named
 as clang names it: `__main_argc_argv` (taking `argc` and `argv`) or
 `__main_void`. `av_link` writes a whole module: data from address 1024, a 1 MiB
-stack (`wasmstack` in `av_linkopts` sizes it), then the heap. It exports
+stack (`wasmstack` in `av_linkopts` sizes it), then the heap. It links
+the module with the relocatable objects in `objs` (from `av_object`,
+avcc `-c` or clang `-c`) and archives of them, as wasm-ld does: symbols
+resolved across them all, data and the function table merged, archive
+members (wasi-libc's `libc.a`, say) pulled in as they define what is
+still undefined. Objects using exceptions or setjmp, thread-local data
+or position-independent code need wasm-ld. It exports
 the memory (`wasmmaxpages` caps its growth), the function table as
 `__indirect_function_table` (a function's address is its index there,
 so the host calls it with `table.get(p)(...)`), the entry, and has a
-`name` section. Its own `_start` runs the constructors, gets the
-arguments through WASI and calls `main`, then `proc_exit`; destructors
-are registered with `atexit`. `shared` makes a library: every global
-function exported, no entry, and `_initialize` to run the constructors
-if there are any (call it first). `av_wasmexport`'s names are exported
-either way.
+`name` section. Its own `_start` calls `__wasm_call_ctors` (which the
+linker makes to run every object's constructors, by priority), gets the
+arguments through WASI and calls `main` (the module's, or an object's
+`main` or `__main_argc_argv`), then `proc_exit`; destructors are
+registered with `atexit`. An object defining `_start` (wasi-libc's
+`crt1-command.o`) replaces it. `shared` makes a library: the global
+functions of the module and `objs` exported (clang hides its symbols
+unless `-fvisibility=default`; archive members' only if marked
+exported), no entry, and `_initialize` to run the constructors (call it
+first). `av_wasmexport`'s names are exported either way. Undefined
+functions are imports, from `env` unless an object names another
+module.
 
 For an allocator of its own, a front end needs no import:
 `av_wmemsize(f)` and `av_wmemgrow(f, pages)` are memory.size and

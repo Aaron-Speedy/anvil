@@ -9,7 +9,7 @@ source locations and gdb can step through the result. It also makes
 AArch64 code (AAPCS64), as objects and static executables, and Windows
 x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
-modules.
+modules, linked with wasm objects and archives.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -295,7 +295,10 @@ and leaves out the frame pointer where nothing needs it. See
   the random ABI tests against clang in all four pairings, the random
   programs against clang's C halves, and anvil itself built as
   WebAssembly by avcc making x86-64 and wasm32 objects that run as the
-  native build's do.
+  native build's do; `av_link` linking objects from avcc and clang with
+  the module, and (through `tests/wasmld.c`, a wasm-ld on it) the
+  language tests, ABI tests, random programs and anvil itself with
+  wasi-libc in place of wasm-ld.
 
 ## A C compiler
 

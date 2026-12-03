@@ -864,13 +864,22 @@ av_str av_listing(av_arena *, av_module *, av_str obj);
 // The image is relocatable (base relocations), at 0x140000000 (DLLs
 // 0x180000000), a console program.
 //
-// wasm32: the module alone (no objs: link objects with wasm-ld), a whole
-// WebAssembly module exporting memory. A program gets the built-in WASI
-// _start (constructors, main with args_get's argc and argv, proc_exit);
-// shared makes a library (a WASI reactor) exporting its global functions
-// and, if it has constructors, _initialize to run them, called first.
-// av_wasmimport and av_wasmexport name imports and exports; undefined
-// functions are imports from "env". The function table is exported as
+// wasm32: a whole WebAssembly module exporting memory, of the module and
+// any relocatable wasm objects and ar archives of them given (from avcc
+// -c or clang, linked as wasm-ld links them; archive members are pulled
+// in as they define what is still undefined). Not linkable: objects using
+// exceptions or setjmp (tags), thread-local data, or position-independent
+// code (wasm-ld links those). A program gets the built-in WASI _start
+// (__wasm_call_ctors, which the linker makes to run every object's
+// constructors by priority; main, the module's or an object's, with
+// args_get's argc and argv; proc_exit) unless an object defines _start
+// (wasi-libc's crt1-command.o, say) or entry is given. shared makes a
+// library (a WASI reactor) exporting the global functions of the module
+// and objs (clang's are hidden unless -fvisibility=default or marked
+// exported; archive members' only if marked) and _initialize, which runs
+// the constructors: call it first. av_wasmimport and av_wasmexport name
+// imports and exports; undefined functions are imports from "env" (or
+// the module an object names). The function table is exported as
 // __indirect_function_table: a function's address (av_sym) is its index
 // there, so the host calls it with table.get(address)(...).
 // wasmstack and wasmmaxpages below size the stack and cap memory.

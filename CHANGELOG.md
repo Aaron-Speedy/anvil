@@ -4,6 +4,19 @@ Versions before 1.0 promise no compatibility. From 1.0 on, the promise in
 `anvil.h` (next to `ANVIL_VERSION`) holds: within a major version names
 and values keep their meaning and minor versions only add.
 
+## Unreleased (1.1)
+
+Added:
+
+- wasm32 `av_link` links relocatable wasm objects and ar archives of them
+  (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
+  does: symbols resolved across them, data, the function table, globals
+  and imports merged, constructors run by a linker-made
+  `__wasm_call_ctors`, archive members pulled in as needed (wasi-libc's
+  `libc.a` links). `main` may be an object's; an object's `_start`
+  (`crt1-command.o`) replaces the built-in one. Libraries (`shared`)
+  always export `_initialize`. Before, `objs` was an error.
+
 ## Unreleased (toward 1.0)
 
 Added:
