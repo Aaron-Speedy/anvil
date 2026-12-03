@@ -42,8 +42,9 @@ const names = b => WebAssembly.Module.exports(new WebAssembly.Module(b)).map(e =
 for (const o of [0, 2]) {
     const { instance } = await WebAssembly.instantiate(readFileSync(`lib${o}.wasm`), {});
     const e = instance.exports;
+    e._initialize();
     console.log(e.fact(20n), [1, 2, 3, 100, 7, -5].map(e.classify).join(' '), e.sumarr(10), e.narrow(100), e.narrow(-200),
-        e.fmix(1.5, 2.5), e.indirect(3), e.bump(), e.bump(), e.irr(3), e.irr(8), e.ucast8(-3).toString(16));
+        e.fmix(1.5, 2.5), e.indirect(3), e.bump(), e.bump(), e.irr(3), e.irr(8), e.ucast8(-3).toString(16), e.chained(5), e.heap(), e.initd());
     console.log(names(readFileSync(`prog${o}.wasm`)), '|', names(readFileSync(`link${o}.wasm`)));
 }
 JS
@@ -51,9 +52,9 @@ if cc -std=c99 -w -I. -o $T/api tests/wasmapi.c -lm && (cd $T && ./api) > $T/err
     for o in 0 2; do wasm-ld --no-entry --allow-undefined -o $T/link$o.wasm $T/obj$o.o 2>> $T/err; done
     (cd $T && node --no-warnings api.mjs && for o in 0 2; do node --no-warnings run.mjs prog$o.wasm; echo "exit $?"; done) > $T/got 2>&1
     cat > $T/want <<'OUT'
-2432902008176640000n 10 20 20 30 0 -1 409114n -56 -100 4.75 20 42 43 201 404 fffffffd
+2432902008176640000n 10 20 20 30 0 -1 409114n -56 -100 4.75 20 42 43 201 404 fffffffd 26 2111 7
 _start main memory speak | main memory speak
-2432902008176640000n 10 20 20 30 0 -1 409114n -56 -100 4.75 20 42 43 201 404 fffffffd
+2432902008176640000n 10 20 20 30 0 -1 409114n -56 -100 4.75 20 42 43 201 404 fffffffd 26 2111 7
 _start main memory speak | main memory speak
 hello from anvil
 exit 41
