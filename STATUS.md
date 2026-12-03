@@ -131,6 +131,10 @@ Brayer; their bug reports come here. Installed avcc:
 new file in build/, mv over; the previous one stays as build/avcc.prev).
 
 Installed builds:
+- 2026-12-03 10:28: 6eb59f5 (avcc 1.1): the 1.0 merges (gaps-perf,
+  gaps-rel, gaps-wasm). run.sh (m10, core-customs) passed its x86-64
+  Linux parts with the sanitizer and libFuzzer stages; on vigor win.sh
+  40/0, a64.sh 40/0, avcc driver 27/0; on panel-shop-3 wasm.sh 280/0.
 - 2026-12-02 16:16: 9200175 (avcc 1.1): Core3's fixes (atomic orders,
   -rdynamic, max_align_t in C99, av_hostlibs) and two UBSan findings;
   run.sh (m8, core-customs) passed its x86-64 Linux parts (no cross tools
