@@ -7,7 +7,9 @@
 # CSMITH (bin/csmith, include/) $NCSMITH random programs (default 20)
 # against clang's; abigen's calling-convention tests ($NABIGEN, default 40)
 # and progen's random programs ($NPROGEN, default 20) against clang's C
-# halves. Every module must pass
+# halves. av_link links objects as well (tests/wasmld.c, a wasm-ld on it):
+# its own tests, each language test once more (L), abigen at -O2, progen
+# at -O1 and anvil as wasm. Every module must pass
 # WebAssembly.validate (run.mjs checks). Needs node, wasm-ld, clang and a
 # wasi-libc sysroot (AVCC_WASI_SYSROOT, with libclang_rt.builtins.a in
 # lib/wasm32-wasip1); skips when one is missing.
@@ -66,6 +68,59 @@ exit 41
 OUT
     cmp -s $T/want $T/got && pass=$((pass+1)) || { note "API: differs"; diff $T/want $T/got | head; head -3 $T/err; }
 else note "API: $(head -c 200 $T/err)"; fi
+# av_link with objects (tests/wasmld.c, a wasm-ld for avcc built on it): a
+# library of API-built functions, clang's object and avcc's (at -O0 and
+# -O2), with data and function addresses across them, constructors by
+# priority, weak definitions, a static; programs whose main is an
+# object's; the errors for symbols defined twice and left undefined
+cc -std=c99 -O1 -w -I. -o $T/wasmld tests/wasmld.c || note "wasmld: build failed"
+cat > $T/la.c <<'C'
+extern int counter;
+int bump(void);
+static int tbl[3] = {1, 2, 3};
+int *pc = &counter;
+int (*fp)(void) = bump;
+char big[100000];
+__attribute__((constructor)) static void init(void) { counter += 100; big[99999] = 7; }
+__attribute__((weak)) int wk(void) { return 1; }
+__attribute__((weak)) int wk2(void) { return 3; }
+int csum(void) { return tbl[0] + tbl[1] + tbl[2] + *pc + fp() + big[99999]; }
+int add(int a, int b) { return a + b; }
+C
+cat > $T/lb.c <<'C'
+int counter = 5;
+int bump(void) { return ++counter; }
+int wk(void) { return 2; }
+int csum(void), wk2(void);
+static int hidden(int x) { return x * 3; }
+int both(void) { return csum() * 10 + wk() + wk2() + hidden(1); }
+char const *const names[] = {"zero", "one"};
+int namelen(int i) { int n = 0; while (names[i][n]) n++; return n; }
+__attribute__((constructor(101))) static void first(void) { counter = 1000; }
+C
+cat > $T/lm.c <<'C'
+int main(int argc, char **argv) { return argc + 40 + (argv[1] != 0); }
+C
+cat > $T/lib.mjs <<'JS'
+import { readFileSync } from 'node:fs';
+const m = new WebAssembly.Module(readFileSync(process.argv[2]));
+console.log(WebAssembly.Module.exports(m).map(e => e.name).sort().join(' '), '|', WebAssembly.Module.imports(m).length);
+const { exports: e } = new WebAssembly.Instance(m, {});
+e._initialize();
+console.log(e.twice(21), e.both(), e.namelen(0), e.namelen(1), e.viaptr(1000), e.__indirect_function_table.get(e.fnaddr())());
+JS
+r=""
+$CL -O2 -c -o $T/la.o $T/la.c && $CL -O2 -c -o $T/lm1.o $T/lm.c || r=" clang"
+for o in 0 2; do
+    [ -n "$r" ] && break
+    $AVCC -target wasm32-wasi -ffreestanding -nostdlib -c -O$o -o $T/lb.o $T/lb.c && $AVCC -target wasm32-wasi -c -O$o -o $T/lm2.o $T/lm.c &&
+        $T/wasmld -api --no-entry --export-dynamic -o $T/l.wasm $T/la.o $T/lb.o && (cd $T && node --no-warnings lib.mjs l.wasm) > $T/got 2>&1 &&
+        printf '%s\n' '__indirect_function_table _initialize both bump fnaddr memory namelen twice viaptr wk | 0' '42 22148 4 3 2102 1103' | cmp -s - $T/got || { r="$r lib-O$o"; continue; }
+    for k in 1 2; do $T/wasmld -o $T/m.wasm $T/lm$k.o && run $T/m.wasm x; [ $? = 43 ] || r="$r main$k-O$o"; done
+done
+[ -n "$r" ] || { $T/wasmld -o $T/m.wasm $T/lm1.o $T/lm2.o 2>&1 | grep -q 'main_argc_argv is defined in' &&
+    $T/wasmld -api --no-entry --export-dynamic -o $T/m.wasm $T/lb.o 2>&1 | grep -q 'undefined symbol bump'; } || r="$r errors"
+if [ -n "$r" ]; then note "av_link objects:$r"; else pass=$((pass+1)); fi
 # language tests, less those about x86, threads, long double and 64-bit
 # long (switch, overflow), and glibc's (vaargpack)
 for f in cc/tests/lang/*.c; do
@@ -76,13 +131,15 @@ for f in cc/tests/lang/*.c; do
     elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj
     else $CL -o $T/c.wasm $f -lc -lm $RT 2> /dev/null && run $T/c.wasm > $T/want 2>&1 || { note "$n: clang failed"; continue; }; fi
     r=""
-    for o in 0 2; do
-        $AVCC -target wasm32-wasi -O$o -o $T/a.wasm $f -lm > $T/err 2>&1 && run $T/a.wasm > $T/got 2>&1 &&
-            cmp -s $T/want $T/got || { r="$r O$o"; head -3 $T/err; }
+    for v in 0 2 L; do   # L: -O2 linked by av_link (wasmld), not wasm-ld
+        o=$v ld=wasm-ld
+        [ $v = L ] && o=2 ld=$T/wasmld
+        AVCC_WASMLD=$ld $AVCC -target wasm32-wasi -O$o -o $T/a.wasm $f -lm > $T/err 2>&1 && run $T/a.wasm > $T/got 2>&1 &&
+            cmp -s $T/want $T/got || { r="$r O$v"; head -3 $T/err; }
     done
     if [ -n "$r" ]; then note "$n:$r"; else pass=$((pass+1)); fi
 done
-lang=$((pass - 1))   # less the API
+lang=$((pass - 2))   # less the API and av_link's
 # c-testsuite at -O2: clang's output (its expected output assumes LP64),
 # or the expected output where clang fails
 if [ -n "$CTS" ]; then
@@ -93,7 +150,7 @@ if [ -n "$CTS" ]; then
             cmp -s $T/out $T/want; then pass=$((pass+1)); else note "c-testsuite $n: $(head -c 120 $T/err | tr '\n' ' ')"; fi
     done
 fi
-cts=$((pass - lang - 1))
+cts=$((pass - lang - 2))
 # csmith: the checksums clang's program prints (skipped when it takes over 10 s)
 if [ -n "$CSMITH" ]; then
     i=1 skip=0
@@ -119,6 +176,8 @@ if cc -std=c99 -O1 -w -o $T/self tests/wasmself.c && (cd $T && ./self x86 n.o) &
         run $T/self.wasm x86 x.o && cc -o $T/x $T/x.o && $T/x > $T/got && cmp -s $T/want $T/got || r="$r x86-64"
         run $T/self.wasm wasm w.o && wasm-ld -o $T/w.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/w.o -L$S/lib/wasm32-wasip1 -lc $RT &&
             run $T/w.wasm > $T/got && cmp -s $T/want $T/got || r="$r wasm32"
+        [ $o = 2 ] && { $T/wasmld -o $T/w.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/w.o -L$S/lib/wasm32-wasip1 -lc $RT &&
+            run $T/w.wasm > $T/got && cmp -s $T/want $T/got || r="$r av_link"; }
         if [ -n "$r" ]; then note "anvil as wasm -O$o:$r"; else pass=$((pass+1)); fi
     done
 else note "anvil as wasm: the native build failed"; fi
@@ -132,7 +191,7 @@ while [ -x $T/abigen ] && [ $i -le ${NABIGEN:-40} ]; do
     for o in 0 2; do
         [ -n "$r" ] && break
         ANVIL_TARGET=wasm32 ANVIL_OPT=$o $T/abigen $i o $T/a.o > $T/err 2>&1 &&
-            wasm-ld -o $T/z.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/b.o $T/a.o -L$S/lib/wasm32-wasip1 -lc $RT >> $T/err 2>&1 &&
+            $([ $o = 2 ] && echo $T/wasmld || echo wasm-ld) -o $T/z.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/b.o $T/a.o -L$S/lib/wasm32-wasip1 -lc $RT >> $T/err 2>&1 &&
             run $T/z.wasm > $T/out 2>&1 || { r="$r run-O$o"; break; }
         : > $T/p1; : > $T/p2; : > $T/p3; : > $T/p4
         awk -v d=$T 'BEGIN {n = 1} /^--$/ {n++; next} {print > (d "/p" n)}' $T/out
@@ -152,7 +211,7 @@ while [ -x $T/progen ] && [ $i -le ${NPROGEN:-20} ]; do
     for o in 0 1 2; do
         [ -n "$r" ] && break
         ANVIL_TARGET=wasm32 ANVIL_OPT=$o $T/progen $i o $T/a.o > $T/err 2>&1 &&
-            wasm-ld -o $T/z.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/c0.o $T/a.o -L$S/lib/wasm32-wasip1 -lc $RT >> $T/err 2>&1 &&
+            $([ $o = 1 ] && echo $T/wasmld || echo wasm-ld) -o $T/z.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/c0.o $T/a.o -L$S/lib/wasm32-wasip1 -lc $RT >> $T/err 2>&1 &&
             run $T/z.wasm > $T/out 2>&1 && tail -n 1 $T/out | grep -q same || r="$r O$o"
     done
     if [ -n "$r" ]; then note "progen seed $i:$r"; else pass=$((pass+1)); fi

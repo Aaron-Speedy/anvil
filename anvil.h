@@ -25885,9 +25885,7 @@ typedef struct {
     i32    seg;       // data: its segment (-1: undefined)
     i64    off, size; // data: in the segment
     av_str module, field;   // imported function
-    i64    addr;      // av_link: data address, function table slot
     i32    msym;      // the module's symbol, -1 if none
-    b32    linkdef;   // av_link: undefined data the linker defines (__heap_base)
 } av_wsym;
 
 // The memory instructions as clang names them: calls to an undefined
@@ -28136,38 +28134,531 @@ static av_str av_wasmobj_(av_module *m)
 
 // ---- a whole module (av_link)
 
-// Calls to the constructors (.init_array entries), by priority, then in
-// order (f 0: none made); whether there are any.
-static b32 av_wctorcalls_(av_module *m, av_fn *f)
+// The module and the objects given, linked as wasm-ld links relocatable
+// objects (tool-conventions, Linking.md): the module's own object first
+// (av_wasmobj_), then objs, then the archive members that define what is
+// still undefined. Each object's code and data are copied whole and its
+// relocations applied there; functions are numbered imports first, then
+// each object's in order; data is laid out from 1024 in object order,
+// then the stack, then the heap.
+
+typedef struct { u8 const *p; iz n, k; b32 bad; } av_wrd;   // a reader
+
+static u64 av_wrdu_(av_wrd *r)
 {
-    b32 any = 0;
-    for (i32 prio = -1; prio < 65536; ) {   // each priority in turn, lowest first
-        i32 next = 65536;
-        for (av_data *d = m->datas; d; d = d->next) {
-            av_symbol *s = &m->syms[d->sym];
-            if (s->section.len < 11 || av_wcmpmem_(s->section.data, ".init_array", 11)) continue;
-            i32 p = 65535;
-            if (s->section.len > 12) {
-                p = 0;
-                for (iz k = 12; k < s->section.len; k++) p = p * 10 + (s->section.data[k] - '0');
-            }
-            if (p == prio) {
-                for (i32 r = 0; r < d->nrels; r++) {
-                    any = 1;
-                    if (f) av_call(f, av_sym(f, m->syms[d->rels[r].sym].name), AV_VOID, 0, 0);
-                }
-            } else if (p > prio && p < next) {
-                next = p;
-            }
-        }
-        prio = next;
+    u64 v = 0;
+    for (i32 sh = 0; ; sh += 7) {
+        if (r->k >= r->n || sh > 63) { r->bad = 1; return 0; }
+        u8 c = r->p[r->k++];
+        v |= (u64)(c & 0x7f) << sh;
+        if (!(c & 0x80)) return v;
     }
-    return any;
+}
+
+static i64 av_wrds_(av_wrd *r)
+{
+    u64 v = 0;
+    i32 sh = 0;
+    u8 c;
+    do {
+        if (r->k >= r->n || sh > 63) { r->bad = 1; return 0; }
+        c = r->p[r->k++];
+        v |= (u64)(c & 0x7f) << sh;
+        sh += 7;
+    } while (c & 0x80);
+    if (sh < 64 && (c & 0x40)) v |= ~(u64)0 << sh;
+    return (i64)v;
+}
+
+static u8 av_wrd1_(av_wrd *r)
+{
+    if (r->k >= r->n) { r->bad = 1; return 0; }
+    return r->p[r->k++];
+}
+
+static av_str av_wrdname_(av_wrd *r)
+{
+    u64 n = av_wrdu_(r);
+    av_str s = {0, 0};
+    if (r->bad || n > (u64)(r->n - r->k)) { r->bad = 1; return s; }
+    s.data = (char *)r->p + r->k;
+    s.len = (iz)n;
+    r->k += (iz)n;
+    return s;
+}
+
+// A constant expression, through its end.
+static void av_wrdexpr_(av_wrd *r)
+{
+    while (!r->bad) {
+        u8 op = av_wrd1_(r);
+        if (op == 0x0b) return;
+        if (op == 0x41 || op == 0x42) av_wrds_(r);
+        else if (op == 0x43) r->k += 4;
+        else if (op == 0x44) r->k += 8;
+        else if (op == 0x23 || op == 0xd2) av_wrdu_(r);
+        else if (op == 0xd0) av_wrd1_(r);
+        else if (!(op >= 0x6a && op <= 0x6c) && !(op >= 0x7c && op <= 0x7e)) r->bad = 1;   // extended: add, sub, mul
+    }
+}
+
+static void av_wrdlimits_(av_wrd *r)
+{
+    u8 fl = av_wrd1_(r);
+    av_wrdu_(r);
+    if (fl & 1) av_wrdu_(r);
+}
+
+enum { WSF_WEAK = 1, WSF_LOCAL = 2, WSF_HIDDEN = 4, WSF_UNDEF = 0x10, WSF_EXPORTED = 0x20, WSF_EXPLICIT = 0x40 };
+
+typedef struct {
+    u8     kind;      // WSK_*, 3 a section
+    u32    flags;     // WSF_*
+    av_str name;
+    i32    index;     // function, global, table or tag index; data: its segment
+    u32    off, size; // data, in its segment
+    i32    g;         // its global symbol, -1 if local
+} av_wlsym;
+
+typedef struct {
+    av_str    name;
+    b32       live, lib;           // linked; from an archive
+    char const *unsup;             // what it uses that av_link cannot link, 0
+    i32       ntypes;
+    av_str   *types;               // as av_wout's
+    i32      *tmap;                // its types in the output
+    i32       nfimp, ngimp, nfn;   // imported functions and globals; all functions
+    av_str   *fmod, *ffld;         // functions: imports' module and field
+    i32      *ftype;               // functions' types, imports first
+    av_str   *gfld;                // imported globals' fields
+    i32       ngdef;
+    av_str   *gdef;                // defined globals: type, mutability, initializer
+    av_str    code;                // the code section's payload
+    iz        codecnt;             // the length of its count
+    i32       nseg;
+    av_str   *seg;                 // segments' bytes
+    u32      *segpos;              // where they are in the data section's payload
+    u32      *segal, *segfl;       // alignment (log2), flags (from the linking section)
+    i32       nsyms;
+    av_wlsym *syms;
+    i32       nctors;
+    i32      *ctors;               // priority, symbol pairs
+    i32       codesec, datasec;    // their section numbers
+    av_wrel  *crel, *drel;
+    i32       ncrel, ndrel, ccrel, cdrel;
+    u8       *called;              // function symbols called (FUNCTION_INDEX_LEB)
+    i32       fbase, gbase;        // the output indexes of its first defined function, global
+    i64      *segaddr;
+    iz        cbase;               // where its code goes in the output's
+} av_wlobj;
+
+typedef struct {
+    av_str name;
+    i32    obj, sym;   // its definition (obj -1: none, -2: __wasm_call_ctors)
+    i32    lazy;       // an archive member defining it, -1
+    i32    imp;        // undefined function: its import, -1
+    b32    ref;        // referred to (not only weakly)
+} av_wlg;
+
+typedef struct {
+    av_module *m;
+    av_wlobj  *objs;  i32 nobjs, cobjs;
+    av_wlg    *gs;    i32 ngs, cgs;
+    i32       *ht;    i32 cap;      // name -> global symbol + 1
+    av_str    *types; i32 ntypes, ctypes;
+    i32        nimp, nfn, ctorfn, nglob;
+    i32       *slot;                // function -> its table slot (0: none)
+    i32       *tab;   i32 ntab;     // the table, from slot 1
+    i64        heapbase, heapend, dataend;
+} av_wld;
+
+static i32 av_wlg_(av_wld *L, av_str name)   // name's global symbol, made if new
+{
+    av_module *m = L->m;
+    if (2 * (L->ngs + 1) > L->cap) {
+        i32 cap = L->cap ? 2 * L->cap : 1024;
+        i32 *ht = NEW(m, cap, i32);
+        for (i32 g = 0; g < L->ngs; g++) {
+            u64 h = av_hash_(L->gs[g].name) & (u64)(cap - 1);
+            while (ht[h]) h = (h + 1) & (u64)(cap - 1);
+            ht[h] = g + 1;
+        }
+        L->ht = ht;
+        L->cap = cap;
+    }
+    u64 h = av_hash_(name) & (u64)(L->cap - 1);
+    for (; L->ht[h]; h = (h + 1) & (u64)(L->cap - 1)) if (av_eq_(L->gs[L->ht[h] - 1].name, name)) return L->ht[h] - 1;
+    av_wlg *g = PUSH(m, L->gs, L->ngs, L->cgs);
+    g->name = name;
+    g->obj = -1;
+    g->lazy = -1;
+    g->imp = -1;
+    L->ht[h] = L->ngs;
+    return L->ngs - 1;
+}
+
+static i32 av_wltype_(av_wld *L, av_str t)   // a type's output index
+{
+    for (i32 i = 0; i < L->ntypes; i++) if (av_eq_(L->types[i], t)) return i;
+    *PUSH(L->m, L->types, L->ntypes, L->ctypes) = t;
+    return L->ntypes - 1;
+}
+
+static b32 av_wlrelocs_(av_wld *L, av_wlobj *o, av_wrd *r)   // a reloc.* section
+{
+    i32 sec = (i32)av_wrdu_(r);
+    u64 n = av_wrdu_(r);
+    b32 code = sec == o->codesec, data = sec == o->datasec;
+    if (!code && !data) return 1;   // debugging information: not kept
+    for (u64 i = 0; i < n && !r->bad; i++) {
+        av_wrel x = {0};
+        x.type = av_wrd1_(r);
+        x.off = (u32)av_wrdu_(r);
+        x.sym = (i32)av_wrdu_(r);
+        switch (x.type) {
+        case 3: case 4: case 5: case 8: case 9: case 11: case 14: case 15: case 16: case 17:
+        case 21: case 22: case 23: case 25:
+            x.add = av_wrds_(r);
+        }
+        if (code) *PUSH(L->m, o->crel, o->ncrel, o->ccrel) = x;
+        else *PUSH(L->m, o->drel, o->ndrel, o->cdrel) = x;
+    }
+    return !r->bad;
+}
+
+static b32 av_wllinking_(av_wld *L, av_wlobj *o, av_wrd *r)   // the linking section
+{
+    av_module *m = L->m;
+    if (av_wrdu_(r) != 2) {
+        av_merr_(m, "av_link: %S: linking metadata version is not 2", o->name);
+        return 0;
+    }
+    while (r->k < r->n && !r->bad) {
+        u8 id = av_wrd1_(r);
+        u64 len = av_wrdu_(r);
+        if (r->bad || len > (u64)(r->n - r->k)) return 0;
+        av_wrd s = {r->p + r->k, (iz)len, 0, 0};
+        r->k += (iz)len;
+        if (id == 8) {   // symbols
+            o->nsyms = (i32)av_wrdu_(&s);
+            if (s.bad || o->nsyms < 0 || o->nsyms > s.n) return 0;
+            o->syms = NEW(m, o->nsyms, av_wlsym);
+            for (i32 i = 0; i < o->nsyms && !s.bad; i++) {
+                av_wlsym *y = &o->syms[i];
+                y->g = -1;
+                y->kind = av_wrd1_(&s);
+                y->flags = (u32)av_wrdu_(&s);
+                b32 undef = (y->flags & WSF_UNDEF) != 0;
+                if (y->kind == WSK_DATA) {
+                    y->name = av_wrdname_(&s);
+                    if (!undef) {
+                        y->index = (i32)av_wrdu_(&s);
+                        y->off = (u32)av_wrdu_(&s);
+                        y->size = (u32)av_wrdu_(&s);
+                        if (y->index < 0 || y->index >= o->nseg) return 0;
+                    }
+                } else if (y->kind == 3) {   // a section
+                    y->index = (i32)av_wrdu_(&s);
+                } else {
+                    y->index = (i32)av_wrdu_(&s);
+                    if (!undef || (y->flags & WSF_EXPLICIT)) y->name = av_wrdname_(&s);
+                    else if (y->kind == WSK_FUNC && y->index < o->nfimp) y->name = o->ffld[y->index];
+                    else if (y->kind == WSK_GLOBAL && y->index < o->ngimp) y->name = o->gfld[y->index];
+                    else if (y->kind == WSK_TABLE) y->name = S("__indirect_function_table");
+                    if (y->kind == WSK_FUNC && (y->index < 0 || y->index >= o->nfn)) return 0;
+                    if (y->kind == WSK_GLOBAL && (y->index < 0 || y->index >= o->ngimp + o->ngdef)) return 0;
+                    if (y->kind == WSK_FUNC && undef != (y->index < o->nfimp)) return 0;
+                }
+                if (y->kind == WSK_TAG) o->unsup = "exceptions and setjmp need wasm-ld (they use tags)";
+            }
+        } else if (id == 5) {   // segments
+            u64 n = av_wrdu_(&s);
+            for (u64 i = 0; i < n && !s.bad; i++) {
+                av_wrdname_(&s);
+                u32 al = (u32)av_wrdu_(&s), fl = (u32)av_wrdu_(&s);
+                if (i < (u64)o->nseg) o->segal[i] = al > 16 ? 16 : al, o->segfl[i] = fl;
+            }
+        } else if (id == 6) {   // constructors
+            o->nctors = (i32)av_wrdu_(&s);
+            if (o->nctors < 0 || o->nctors > s.n) return 0;
+            o->ctors = NEW(m, 2 * o->nctors, i32);
+            for (i32 i = 0; i < 2 * o->nctors; i++) o->ctors[i] = (i32)av_wrdu_(&s);
+        }   // 7, COMDAT groups: C has none (a repeated definition is an error)
+        if (s.bad) return 0;
+    }
+    return !r->bad;
+}
+
+// An object's sections, its symbols and relocations; 0 if it is not one.
+static b32 av_wlread_(av_wld *L, av_wlobj *o, av_str bytes)
+{
+    av_module *m = L->m;
+    av_wrd r = {(u8 const *)bytes.data, bytes.len, 8, 0};
+    if (bytes.len < 8 || av_wcmpmem_(bytes.data, "\0asm\1\0\0\0", 8)) {
+        av_merr_(m, "av_link: %S is not a WebAssembly object", o->name);
+        return 0;
+    }
+    o->codesec = o->datasec = -1;
+    b32 linking = 0;
+    for (i32 sec = 0; r.k < r.n && !r.bad; sec++) {
+        u8 id = av_wrd1_(&r);
+        u64 len = av_wrdu_(&r);
+        if (r.bad || len > (u64)(r.n - r.k)) break;
+        av_wrd s = {r.p + r.k, (iz)len, 0, 0};
+        r.k += (iz)len;
+        if (id == 1) {   // types
+            o->ntypes = (i32)av_wrdu_(&s);
+            if (o->ntypes < 0 || o->ntypes > s.n) { s.bad = 1; break; }
+            o->types = NEW(m, o->ntypes, av_str);
+            for (i32 i = 0; i < o->ntypes && !s.bad; i++) {
+                if (av_wrd1_(&s) != 0x60) s.bad = 1;
+                iz at = s.k;
+                for (i32 k = 0; k < 2; k++) {
+                    u64 n = av_wrdu_(&s);
+                    for (u64 j = 0; j < n && !s.bad; j++) {
+                        u8 t = av_wrd1_(&s);
+                        if (t != WT_I32 && t != WT_I64 && t != WT_F32 && t != WT_F64 && t != 0x7b && t != 0x70 && t != 0x6f) s.bad = 1;
+                    }
+                }
+                o->types[i] = (av_str){(char *)s.p + at, s.k - at};
+            }
+        } else if (id == 2) {   // imports
+            u64 n = av_wrdu_(&s);
+            if (n > (u64)s.n) { s.bad = 1; break; }
+            o->fmod = NEW(m, (iz)n, av_str);
+            o->ffld = NEW(m, (iz)n, av_str);
+            o->ftype = NEW(m, (iz)n, i32);
+            o->gfld = NEW(m, (iz)n, av_str);
+            for (u64 i = 0; i < n && !s.bad; i++) {
+                av_str mod = av_wrdname_(&s), fld = av_wrdname_(&s);
+                u8 kind = av_wrd1_(&s);
+                if (kind == 0) {
+                    o->fmod[o->nfimp] = mod;
+                    o->ffld[o->nfimp] = fld;
+                    o->ftype[o->nfimp++] = (i32)av_wrdu_(&s);
+                } else if (kind == 1) {
+                    av_wrd1_(&s);
+                    av_wrdlimits_(&s);
+                } else if (kind == 2) {
+                    av_wrdlimits_(&s);
+                } else if (kind == 3) {
+                    av_wrd1_(&s);
+                    av_wrd1_(&s);
+                    o->gfld[o->ngimp++] = fld;
+                } else if (kind == 4) {
+                    av_wrd1_(&s);
+                    av_wrdu_(&s);
+                    o->unsup = "exceptions and setjmp need wasm-ld (they use tags)";
+                } else {
+                    s.bad = 1;
+                }
+            }
+            o->nfn = o->nfimp;
+        } else if (id == 3) {   // functions
+            u64 n = av_wrdu_(&s);
+            if (n > (u64)s.n) { s.bad = 1; break; }
+            i32 *t = NEW(m, o->nfimp + (iz)n, i32);
+            for (i32 i = 0; i < o->nfimp; i++) t[i] = o->ftype[i];
+            for (u64 i = 0; i < n; i++) t[o->nfimp + (i32)i] = (i32)av_wrdu_(&s);
+            o->ftype = t;
+            o->nfn = o->nfimp + (i32)n;
+        } else if (id == 6) {   // globals
+            o->ngdef = (i32)av_wrdu_(&s);
+            if (o->ngdef < 0 || o->ngdef > s.n) { s.bad = 1; break; }
+            o->gdef = NEW(m, o->ngdef, av_str);
+            for (i32 i = 0; i < o->ngdef && !s.bad; i++) {
+                iz at = s.k;
+                av_wrd1_(&s);
+                av_wrd1_(&s);
+                av_wrdexpr_(&s);
+                o->gdef[i] = (av_str){(char *)s.p + at, s.k - at};
+            }
+        } else if (id == 10) {   // code
+            o->codesec = sec;
+            o->code = (av_str){(char *)s.p, s.n};
+            u64 n = av_wrdu_(&s);
+            o->codecnt = s.k;
+            if (n != (u64)(o->nfn - o->nfimp)) s.bad = 1;
+        } else if (id == 11) {   // data
+            o->datasec = sec;
+            o->nseg = (i32)av_wrdu_(&s);
+            if (o->nseg < 0 || o->nseg > s.n) { s.bad = 1; break; }
+            o->seg = NEW(m, o->nseg, av_str);
+            o->segpos = NEW(m, o->nseg, u32);
+            o->segal = NEW(m, o->nseg, u32);
+            o->segfl = NEW(m, o->nseg, u32);
+            for (i32 i = 0; i < o->nseg && !s.bad; i++) {
+                u64 fl = av_wrdu_(&s);
+                if (fl == 2) av_wrdu_(&s);
+                if (fl == 1 || fl > 2) {
+                    o->unsup = "passive data segments need wasm-ld";
+                    break;
+                }
+                av_wrdexpr_(&s);
+                u64 sz = av_wrdu_(&s);
+                if (s.bad || sz > (u64)(s.n - s.k)) { s.bad = 1; break; }
+                o->segpos[i] = (u32)s.k;
+                o->seg[i] = (av_str){(char *)s.p + s.k, (iz)sz};
+                s.k += (iz)sz;
+            }
+        } else if (id == 0) {
+            av_str nm = av_wrdname_(&s);
+            if (av_eq_(nm, S("linking"))) {
+                linking = 1;
+                if (!av_wllinking_(L, o, &s)) s.bad = 1;
+            } else if (nm.len > 6 && !av_wcmpmem_(nm.data, "reloc.", 6)) {
+                if (!av_wlrelocs_(L, o, &s)) s.bad = 1;
+            }
+        } else if (id == 8) {
+            av_merr_(m, "av_link: %S is a linked module, not an object", o->name);
+            return 0;
+        } else if (id == 13) {
+            o->unsup = "exceptions and setjmp need wasm-ld (they use tags)";
+        }   // 4, 5, 7, 9, 12: tables, memory, exports, elements (functions whose
+            // address is taken, which the relocations give too), the data count
+        if (s.bad) { r.bad = 1; break; }
+    }
+    if (r.bad || r.k != r.n) {
+        if (!m->errors) av_merr_(m, "av_link: %S: a malformed object", o->name);
+        return 0;
+    }
+    if (!linking) {
+        av_merr_(m, "av_link: %S is not a relocatable object (no linking section)", o->name);
+        return 0;
+    }
+    for (i32 i = 0; i < o->nfn; i++) if (o->ftype[i] < 0 || o->ftype[i] >= o->ntypes) return av_merr_(m, "av_link: %S: a malformed object", o->name), 0;
+    for (i32 i = 0; i < o->nseg; i++) if (o->segfl[i] & 2) o->unsup = "thread-local data needs wasm-ld";
+    o->called = NEW(m, o->nsyms + 1, u8);
+    for (i32 i = 0; i < o->ncrel + o->ndrel; i++) {
+        av_wrel *x = i < o->ncrel ? &o->crel[i] : &o->drel[i - o->ncrel];
+        if (x->type == RW_TYPE_LEB ? x->sym >= o->ntypes : x->sym >= o->nsyms) return av_merr_(m, "av_link: %S: a malformed object", o->name), 0;
+        if (x->type == RW_FUNC_LEB) o->called[x->sym] = 1;
+    }
+    return 1;
+}
+
+// Link object oi in: its global symbols defined, referred to.
+static void av_wladd_(av_wld *L, i32 oi)
+{
+    av_module *m = L->m;
+    L->objs[oi].live = 1;
+    if (L->objs[oi].unsup) av_merr_(m, "av_link: %S: %s", L->objs[oi].name, L->objs[oi].unsup);
+    for (i32 i = 0; i < L->objs[oi].nsyms; i++) {
+        av_wlobj *o = &L->objs[oi];
+        av_wlsym *y = &o->syms[i];
+        if ((y->flags & WSF_LOCAL) || y->kind == 3 || y->kind == WSK_TABLE) continue;
+        i32 g = av_wlg_(L, y->name);
+        y->g = g;
+        av_wlg *d = &L->gs[g];
+        if (y->flags & WSF_UNDEF) {
+            if (!(y->flags & WSF_WEAK)) d->ref = 1;
+            continue;
+        }
+        if (d->obj >= 0) {
+            av_wlsym *e = &L->objs[d->obj].syms[d->sym];
+            if (e->kind != y->kind) av_merr_(m, "av_link: %S is a function in one object, data in another", y->name);
+            else if (!(e->flags & WSF_WEAK) && !(y->flags & WSF_WEAK)) av_merr_(m, "av_link: %S is defined in %S and %S", y->name, L->objs[d->obj].name, o->name);
+            if (!(e->flags & WSF_WEAK) || (y->flags & WSF_WEAK)) continue;
+        }
+        d->obj = oi;
+        d->sym = i;
+    }
+}
+
+// The definition of object oi's symbol si: *oi, *si; 0 if none.
+static b32 av_wldef_(av_wld *L, i32 *oi, i32 *si)
+{
+    av_wlsym *y = &L->objs[*oi].syms[*si];
+    if (y->g >= 0) {
+        av_wlg *d = &L->gs[y->g];
+        if (d->obj < 0) return 0;
+        *oi = d->obj;
+        *si = d->sym;
+        return 1;
+    }
+    return !(y->flags & WSF_UNDEF);
+}
+
+// The output index of a function symbol.
+static i32 av_wlfn_(av_wld *L, i32 oi, i32 si)
+{
+    av_wlsym *y = &L->objs[oi].syms[si];
+    if (y->g >= 0 && L->gs[y->g].obj == -2) return L->ctorfn;
+    if (!av_wldef_(L, &oi, &si)) return y->g >= 0 ? L->gs[y->g].imp : 0;
+    av_wlobj *o = &L->objs[oi];
+    return o->fbase + o->syms[si].index - o->nfimp;
+}
+
+static i32 av_wlslot_(av_wld *L, i32 fn)   // a function's table slot, given on first use
+{
+    if (!L->slot[fn]) {
+        L->tab[L->ntab++] = fn;
+        L->slot[fn] = L->ntab;
+    }
+    return L->slot[fn];
+}
+
+// A data symbol's address (a function's: its table slot); 0 if undefined.
+static i64 av_wladdr_(av_wld *L, i32 oi, i32 si)
+{
+    av_wlsym *y = &L->objs[oi].syms[si];
+    if (y->g >= 0 && L->gs[y->g].obj == -2) return av_wlslot_(L, L->ctorfn);
+    if (!av_wldef_(L, &oi, &si)) {
+        av_str n = y->name;
+        return av_eq_(n, S("__heap_base")) ? L->heapbase : av_eq_(n, S("__heap_end")) ? L->heapend
+             : av_eq_(n, S("__data_end")) ? L->dataend : av_eq_(n, S("__stack_low")) ? L->dataend
+             : av_eq_(n, S("__stack_high")) ? L->heapbase : 0;
+    }
+    av_wlobj *o = &L->objs[oi];
+    av_wlsym *d = &o->syms[si];
+    if (d->kind == WSK_FUNC) return av_wlslot_(L, av_wlfn_(L, oi, si));
+    return o->segaddr[d->index] + d->off;
+}
+
+// A global symbol's output index (0: __stack_pointer).
+static i32 av_wlglob_(av_wld *L, i32 oi, i32 si)
+{
+    av_wlsym *y = &L->objs[oi].syms[si];
+    if (av_wldef_(L, &oi, &si)) {
+        av_wlobj *o = &L->objs[oi];
+        if (o->syms[si].index >= o->ngimp) return o->gbase + o->syms[si].index - o->ngimp;
+    }
+    if (!av_eq_(y->name, S("__stack_pointer"))) av_merr_(L->m, "av_link: undefined global %S", y->name);
+    return 0;
+}
+
+static void av_wlput4_(u8 *p, u64 v)
+{
+    for (i32 j = 0; j < 4; j++) p[j] = (u8)(v >> 8*j);
+}
+
+// Apply relocation x of object oi at p (at address site, in data).
+static void av_wlapply_(av_wld *L, i32 oi, av_wrel *x, u8 *p, i64 site)
+{
+    av_wlobj *o = &L->objs[oi];
+    switch (x->type) {
+    case RW_FUNC_LEB: av_wpad_(p, (u64)av_wlfn_(L, oi, x->sym)); break;
+    case RW_TABLE_SLEB: av_wspad_(p, av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;
+    case RW_TABLE_I32: av_wlput4_(p, (u64)av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;
+    case 26: av_wlput4_(p, (u64)av_wlfn_(L, oi, x->sym)); break;   // FUNCTION_INDEX_I32
+    case 3: av_wpad_(p, (u32)(av_wladdr_(L, oi, x->sym) + x->add)); break;   // MEMORY_ADDR_LEB
+    case RW_MEM_SLEB: av_wspad_(p, (i32)(av_wladdr_(L, oi, x->sym) + x->add)); break;
+    case RW_MEM_I32: av_wlput4_(p, (u64)(av_wladdr_(L, oi, x->sym) + x->add)); break;
+    case 23: av_wlput4_(p, (u64)(av_wladdr_(L, oi, x->sym) + x->add - site)); break;   // MEMORY_ADDR_LOCREL_I32
+    case RW_TYPE_LEB: av_wpad_(p, (u64)o->tmap[x->sym]); break;
+    case RW_GLOBAL_LEB: av_wpad_(p, (u64)av_wlglob_(L, oi, x->sym)); break;
+    case 13: av_wlput4_(p, (u64)av_wlglob_(L, oi, x->sym)); break;   // GLOBAL_INDEX_I32
+    case RW_TABLENUM_LEB: av_wpad_(p, 0); break;
+    default:
+        av_merr_(L->m, "av_link: %S: relocation type %d is not supported (position-independent code needs wasm-ld)", o->name, x->type);
+    }
 }
 
 // The built-in entry: constructors, main (with argc and argv from WASI
-// when it takes them), then proc_exit with its result.
-static void av_wstart_(av_module *m)
+// when it takes them), then proc_exit with its result. main is the
+// module's or an object's (clang and avcc name main(argc, argv)
+// __main_argc_argv; nparams -1: none found).
+static void av_wstart_(av_module *m, av_str main, i32 nparams, av_type ret)
 {
     av_type pi = AV_I32;
     av_extern(m, S("__wasi_proc_exit"), AV_VOID, 1, &pi, 0);
@@ -28177,12 +28668,11 @@ static void av_wstart_(av_module *m)
     av_wasmimport(m, S("__wasi_args_sizes_get"), S("wasi_snapshot_preview1"), S("args_sizes_get"));
     av_extern(m, S("__wasi_args_get"), AV_I32, 2, pp, 0);
     av_wasmimport(m, S("__wasi_args_get"), S("wasi_snapshot_preview1"), S("args_get"));
-    i32 ms = av_intern_(m, S("main"));
-    av_fn *mf = m->syms[ms].kind == SK_FUNC ? m->syms[ms].fn : 0;
+    av_extern(m, S("__wasm_call_ctors"), AV_VOID, 0, 0, 0);
     av_fn *f = av_func(m, S("_start"), AV_VOID);
-    av_wctorcalls_(m, f);
+    av_call(f, av_sym(f, S("__wasm_call_ctors")), AV_VOID, 0, 0);
     av_val r;
-    if (mf && mf->nparams >= 2) {
+    if (nparams >= 2) {
         av_val argc = av_local(f, AV_I32), size = av_local(f, AV_I32);
         av_call(f, av_sym(f, S("__wasi_args_sizes_get")), AV_I32, AV_ARGS(argc, size));
         av_val n = av_load(f, AV_I32, argc);
@@ -28192,21 +28682,33 @@ static void av_wstart_(av_module *m)
         av_call(f, av_sym(f, S("__wasi_args_get")), AV_I32, AV_ARGS(argv, buf));
         av_store(f, av_index(f, argv, AV_PTR, n), av_int(f, AV_PTR, 0));
         av_val args[3] = {n, argv, av_int(f, AV_PTR, 0)};
-        r = av_call(f, av_sym(f, S("main")), mf->ret, mf->nparams > 3 ? 3 : mf->nparams, args);
+        r = av_call(f, av_sym(f, main), ret, nparams > 3 ? 3 : nparams, args);
     } else {
-        r = av_call(f, av_sym(f, S("main")), mf ? mf->ret : AV_I32, 0, 0);
+        r = av_call(f, av_sym(f, main), nparams < 0 ? AV_I32 : ret, 0, 0);
     }
-    av_val code = mf && mf->ret == AV_I32 ? r : av_int(f, AV_I32, 0);
+    av_val code = nparams >= 0 && ret == AV_I32 ? r : av_int(f, AV_I32, 0);
     av_call(f, av_sym(f, S("__wasi_proc_exit")), AV_VOID, AV_ARGS(code));
     av_unreachable(f);
 }
 
-// The table slot of function symbol w (from 1), given one on first use.
-static i32 av_wtslot_(av_wout *W, i32 *tab, i32 *ntab, i32 w)
+// Object oi's global function name, defined: its symbol, else -1.
+static i32 av_wlfind_(av_wld *L, i32 oi, av_str name)
 {
-    for (i32 j = 0; j < *ntab; j++) if (W->syms[tab[j]].index == W->syms[w].index) return j + 1;
-    tab[(*ntab)++] = w;
-    return *ntab;
+    av_wlobj *o = &L->objs[oi];
+    for (i32 i = 0; i < o->nsyms; i++) {
+        av_wlsym *y = &o->syms[i];
+        if (y->kind == WSK_FUNC && !(y->flags & (WSF_UNDEF | WSF_LOCAL)) && av_eq_(y->name, name)) return i;
+    }
+    return -1;
+}
+
+static void av_wlexp_(av_module *m, av_buf *e, i32 *nexp, av_str *names, av_str name, u8 kind, i32 index)
+{
+    for (i32 k = 0; k < *nexp; k++) if (av_eq_(names[k], name)) return;
+    names[(*nexp)++] = name;
+    av_wname_(m, e, name);
+    av_put1_(m, e, kind);
+    av_putuleb_(m, e, (u64)index);
 }
 
 static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
@@ -28214,130 +28716,298 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_str none = {0, 0};
     av_linkopts dflt = {0};
     if (!opt) opt = &dflt;
-    if (opt->nobjs) {
-        av_merr_(m, "av_link: wasm32 links the module alone (link objects with wasm-ld)");
+    if (opt->wasmstack < 0 || opt->wasmstack > ((i64)1 << 31) || opt->wasmmaxpages < 0 || opt->wasmmaxpages > 65536) {
+        av_merr_(m, "av_link: wasmstack %D or wasmmaxpages %d out of range", opt->wasmstack, opt->wasmmaxpages);
         return none;
     }
+    av_wld L = {0};
+    L.m = m;
+    PUSH(m, L.objs, L.nobjs, L.cobjs)->name = S("the module");   // 0: the module, read last
+    for (i32 k = 0; k < opt->nobjs; k++) {
+        av_str b = opt->objs[k];
+        if (b.len >= 8 && !av_wcmpmem_(b.data, "!<arch>\n", 8)) {   // an archive: its members
+            av_archive ar = {0};
+            ar.data = b;
+            u8 const *p = (u8 const *)b.data;
+            for (u64 off = 8; off + 60 <= (u64)b.len; ) {
+                u64 size = av_ardec_(p + off + 48, 10);
+                if (p[off + 1] == '/' && p[0 + off] == '/') ar.longnames = (av_str){(char *)p + off + 60, (iz)(size > (u64)b.len - off - 60 ? 0 : size)};
+                off += 60 + size + (size & 1);
+            }
+            for (u64 off = 8; off + 60 <= (u64)b.len; ) {
+                av_str mn, body;
+                if (!av_armember_(&ar, off, &mn, &body)) {
+                    av_merr_(m, "av_link: object %d: a bad archive", k);
+                    return none;
+                }
+                off += 60 + (u64)body.len + ((u64)body.len & 1);
+                if (body.len < 8 || av_wcmpmem_(body.data, "\0asm", 4)) continue;   // its index, names
+                av_wlobj *o = PUSH(m, L.objs, L.nobjs, L.cobjs);
+                o->name = mn;
+                o->lib = 1;
+                if (!av_wlread_(&L, o, body)) return none;
+            }
+            continue;
+        }
+        av_wlobj *o = PUSH(m, L.objs, L.nobjs, L.cobjs);
+        av_buf nb = {0};
+        av_putstr_(m, &nb, S("object "));
+        av_putdec_(m, &nb, k);
+        o->name = av_bufstr_(m, &nb);
+        if (!av_wlread_(&L, o, b)) return none;
+    }
+    // the module, with the built-in entry (a program without one) and
+    // _initialize (a library): main from the module or an object
     av_str entry = opt->entry;
+    i32 st = av_intern_(m, S("_start"));
     if (!entry.len && !opt->shared) {
-        i32 st = av_intern_(m, S("_start"));
-        if (m->syms[st].kind == SK_UNDEF) {   // built with the API: a change to the module
+        b32 has = m->syms[st].kind != SK_UNDEF;
+        for (i32 oi = 1; oi < L.nobjs && !has; oi++) has = !L.objs[oi].lib && av_wlfind_(&L, oi, S("_start")) >= 0;
+        if (!has) {   // built with the API: a change to the module
+            i32 ms = av_intern_(m, S("main"));
+            av_str main = S("main");
+            i32 np = -1;
+            av_type ret = AV_I32;
+            if (m->syms[ms].kind == SK_FUNC) {
+                np = m->syms[ms].fn->nparams;
+                ret = m->syms[ms].fn->ret;
+            }
+            static char const *const mains[3] = {"main", "__main_argc_argv", "__main_void"};
+            for (i32 lib = 0; lib < 2 && np < 0; lib++) {
+                for (i32 oi = 1; oi < L.nobjs && np < 0; oi++) {
+                    av_wlobj *o = &L.objs[oi];
+                    for (i32 k = 0; k < 3 && np < 0 && o->lib == lib; k++) {
+                        i32 si = av_wlfind_(&L, oi, av_cstr_(mains[k]));
+                        if (si < 0) continue;
+                        av_wrd t = {(u8 const *)o->types[o->ftype[o->syms[si].index]].data, o->types[o->ftype[o->syms[si].index]].len, 0, 0};
+                        np = (i32)av_wrdu_(&t);
+                        t.k += np;
+                        ret = av_wrdu_(&t) == 1 && av_wrd1_(&t) == WT_I32 ? AV_I32 : AV_VOID;
+                        main = av_cstr_(mains[k]);
+                    }
+                }
+            }
             av_arena *outa = m->arena;
             m->arena = m->home;
             m->inplace = 1;
             m->nest = AV_NESTALL;
-            av_wstart_(m);
+            av_wstart_(m, main, np, ret);
             m->nest = 0;
             m->inplace = 0;
             m->arena = outa;
         }
         entry = S("_start");
     }
-    i32 ini = av_intern_(m, S("_initialize"));
-    if (opt->shared && m->syms[ini].kind == SK_UNDEF && !m->errors && av_wctorcalls_(m, 0)) {
-        // a library (a WASI reactor): _initialize runs the constructors
-        av_arena *outa = m->arena;
-        m->arena = m->home;
-        m->inplace = 1;
-        m->nest = AV_NESTALL;
-        av_fn *f = av_func(m, S("_initialize"), AV_VOID);
-        av_wctorcalls_(m, f);
-        av_ret(f, AV_NONE);
-        m->nest = 0;
-        m->inplace = 0;
-        m->arena = outa;
-    }
     if (m->errors) return none;
-    av_wout W = {0};
-    if (!av_wcompile_(&W, m)) return none;
-    if (W.tagsym >= 0) {
-        av_merr_(m, "av_link: setjmp on wasm32 needs wasi-libc's libsetjmp (link the object with wasm-ld)");
-        return none;
-    }
-    for (i32 w = 0; w < W.nsyms; w++) {
-        av_wsym *x = &W.syms[w];
-        if (x->undef && x->kind == WSK_DATA) {   // the linker's own, as wasm-ld defines them
-            x->linkdef = (x->name.len == 11 && !av_wcmpmem_(x->name.data, "__heap_base", 11))
-                      || (x->name.len == 10 && !av_wcmpmem_(x->name.data, "__heap_end", 10))
-                      || (x->name.len == 10 && !av_wcmpmem_(x->name.data, "__data_end", 10));
+    av_str mo = av_wasmobj_(m);
+    if (!mo.len || !av_wlread_(&L, &L.objs[0], mo)) return none;
+    // symbols: the module's and objs', then the archive members they need
+    for (i32 oi = 0; oi < L.nobjs; oi++) if (!L.objs[oi].lib) av_wladd_(&L, oi);
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = 0; o->lib && i < o->nsyms; i++) {
+            av_wlsym *y = &o->syms[i];
+            if ((y->flags & (WSF_LOCAL | WSF_UNDEF)) || y->kind == 3 || y->kind == WSK_TABLE) continue;
+            i32 g = av_wlg_(&L, y->name);   // (it may move L.gs)
+            if (L.gs[g].lazy < 0) L.gs[g].lazy = oi;
         }
-        if (x->undef && x->kind == WSK_DATA && !x->weak && !x->linkdef) av_merr_(m, "av_link: undefined symbol %S", x->name);
+    }
+    for (b32 more = 1; more && !m->errors; ) {
+        more = 0;
+        for (i32 g = 0; g < L.ngs; g++) {
+            av_wlg *d = &L.gs[g];
+            if (d->obj >= 0 || !d->ref || d->lazy < 0 || L.objs[d->lazy].live) continue;
+            av_wladd_(&L, d->lazy);
+            more = 1;
+        }
     }
     if (m->errors) return none;
-    // memory: data from 1024, then the stack (1 MiB), then the heap
+    i32 cc = av_wlg_(&L, S("__wasm_call_ctors"));
+    if (L.gs[cc].obj == -1) L.gs[cc].obj = -2;
+    // types, then imports: functions still undefined
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        if (!o->live) continue;
+        o->tmap = NEW(m, o->ntypes + 1, i32);
+        for (i32 t = 0; t < o->ntypes; t++) o->tmap[t] = av_wltype_(&L, o->types[t]);
+    }
+    i32 voidt = av_wltype_(&L, (av_str){(char *)"\0\0", 2});
+    av_buf imps = {0};
+    av_str *names = 0;
+    i32 nnames = 0, cnames = 0;
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = 0; o->live && i < o->nsyms; i++) {
+            av_wlsym *y = &o->syms[i];
+            if (!(y->flags & WSF_UNDEF) || y->g < 0) continue;
+            av_wlg *d = &L.gs[y->g];
+            i32 doi = oi, dsi = i;
+            if (y->kind == WSK_FUNC) {
+                i32 t = o->tmap[o->ftype[y->index]];
+                if (d->obj == -2 || av_wldef_(&L, &doi, &dsi)) {
+                    av_wlobj *e = d->obj == -2 ? 0 : &L.objs[doi];
+                    if (e && e->syms[dsi].kind != WSK_FUNC) av_merr_(m, "av_link: %S is data, called as a function", y->name);
+                    else if (o->called[i] && t != (e ? e->tmap[e->ftype[e->syms[dsi].index]] : voidt))
+                        av_merr_(m, "av_link: %S is called with a type other than its definition's (in %S)", y->name, o->name);
+                } else if (d->imp < 0) {   // an import (undefined weak functions too: wasm has no null function)
+                    d->imp = L.nimp++;
+                    av_wname_(m, &imps, o->fmod[y->index]);
+                    av_wname_(m, &imps, o->ffld[y->index]);
+                    av_put1_(m, &imps, 0);
+                    av_putuleb_(m, &imps, (u64)t);
+                    *PUSH(m, names, nnames, cnames) = y->name;
+                }
+            } else if (y->kind == WSK_DATA && !(y->flags & WSF_WEAK) && d->obj == -1) {
+                av_str n = y->name;
+                if (!av_eq_(n, S("__heap_base")) && !av_eq_(n, S("__heap_end")) && !av_eq_(n, S("__data_end"))
+                    && !av_eq_(n, S("__stack_low")) && !av_eq_(n, S("__stack_high")) && d->imp != -2) {
+                    av_merr_(m, "av_link: undefined symbol %S", n);
+                    d->imp = -2;   // once
+                }
+            }
+        }
+    }
+    if (m->errors) return none;
+    // functions, globals and data, in object order
+    L.nfn = L.nimp;
+    L.nglob = 1;   // __stack_pointer
     i64 at = 1024;
-    i64 *segaddr = NEW(m, W.nsegs + 1, i64);
-    for (i32 i = 0; i < W.nsegs; i++) {
-        i64 al = W.segs[i].align > 0 ? W.segs[i].align : 1;
-        at = (at + al - 1) & -al;
-        segaddr[i] = at;
-        at += W.segs[i].b.len;
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        if (!o->live) continue;
+        o->fbase = L.nfn;
+        L.nfn += o->nfn - o->nfimp;
+        o->gbase = L.nglob;
+        L.nglob += o->ngdef;
+        o->segaddr = NEW(m, o->nseg + 1, i64);
+        for (i32 i = 0; i < o->nseg; i++) {
+            i64 al = (i64)1 << o->segal[i];
+            at = (at + al - 1) & -al;
+            o->segaddr[i] = at;
+            at += o->seg[i].len;
+        }
     }
+    L.ctorfn = L.nfn++;
     at = (at + 15) & -16;
-    i64 dataend = at;
-    if (opt->wasmstack < 0 || opt->wasmstack > ((i64)1 << 31) || opt->wasmmaxpages < 0 || opt->wasmmaxpages > 65536) {
-        av_merr_(m, "av_link: wasmstack %D or wasmmaxpages %d out of range", opt->wasmstack, opt->wasmmaxpages);
-        return none;
-    }
+    L.dataend = at;
     i64 stacktop = at + (opt->wasmstack ? (opt->wasmstack + 15) & -16 : 1 << 20);
     i64 end = stacktop;
-    // the table: functions whose address is taken, from slot 1
-    i32 ntab = 0;
-    for (i32 w = 0; w < W.nsyms; w++) W.syms[w].addr = 0;
-    i32 *tab = NEW(m, W.nsyms + 1, i32);
-    for (i32 w = 0; w < W.nsyms; w++) {
-        av_wsym *x = &W.syms[w];
-        if (x->kind == WSK_DATA && !x->undef) x->addr = segaddr[x->seg] + x->off;
-        // the heap: from the stack's top to the end of memory (memory.grow
-        // moves the end: __heap_end is the initial one)
-        if (x->linkdef) x->addr = x->name.len == 11 ? stacktop            // __heap_base
-                                : x->name.data[2] == 'h' ? (end + 65535) & -65536   // __heap_end
-                                : dataend;                                        // __data_end
+    L.heapbase = stacktop;
+    L.heapend = (end + 65535) & -65536;
+    if (end > ((i64)1 << 32)) {
+        av_merr_(m, "av_link: the data and stack take more than 4 GiB");
+        return none;
     }
-    // resolve the code
-    for (i32 i = 0; i < W.ncrel; i++) {
-        av_wrel *r = &W.crel[i];
-        u8 *p = W.code.data + r->off;
-        av_wsym *x = r->type == RW_TYPE_LEB ? 0 : &W.syms[r->sym];
-        switch (r->type) {
-        case RW_FUNC_LEB: av_wpad_(p, (u64)x->index); break;
-        case RW_TYPE_LEB: av_wpad_(p, (u64)r->sym); break;
-        case RW_GLOBAL_LEB: av_wpad_(p, 0); break;
-        case RW_TABLENUM_LEB: av_wpad_(p, 0); break;
-        case RW_MEM_SLEB: av_wspad_(p, (i32)(x->addr + r->add)); break;
-        case RW_TABLE_SLEB: av_wspad_(p, av_wtslot_(&W, tab, &ntab, r->sym)); break;
+    L.slot = NEW(m, L.nfn + 1, i32);
+    L.tab = NEW(m, L.nfn + 1, i32);
+    // the code, relocated; the constructors' caller last
+    av_buf code = {0};
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        if (!o->live) continue;
+        o->cbase = code.len;
+        if (o->code.len) av_put_(m, &code, o->code.data + o->codecnt, o->code.len - o->codecnt);
+    }
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = 0; o->live && i < o->ncrel; i++) {
+            av_wrel *x = &o->crel[i];
+            if (x->off < (u32)o->codecnt || (iz)x->off + 5 > o->code.len) {
+                av_merr_(m, "av_link: %S: a relocation outside its code", o->name);
+                return none;
+            }
+            av_wlapply_(&L, oi, x, code.data + o->cbase + (x->off - (u32)o->codecnt), 0);
         }
     }
-    for (i32 i = 0; i < W.nsegs; i++) {
-        av_wseg *g = &W.segs[i];
-        for (i32 k = 0; k < g->nrel; k++) {
-            av_wrel *r = &g->rel[k];
-            i64 v = r->type == RW_TABLE_I32 ? av_wtslot_(&W, tab, &ntab, r->sym) : W.syms[r->sym].addr + r->add;
-            av_wsym *x = &W.syms[r->sym];
-            if (x->undef && x->kind == WSK_DATA && !x->linkdef) v = 0;
-            for (i32 j = 0; j < 4; j++) g->b.data[r->off + (u32)j] = (u8)((u64)v >> 8*j);
+    av_buf cb = {0};
+    i32 nct = 0;
+    for (i32 oi = 0; oi < L.nobjs; oi++) if (L.objs[oi].live) nct += L.objs[oi].nctors;
+    i32 *ct = NEW(m, 2 * nct + 1, i32);
+    nct = 0;
+    for (i32 oi = 0; oi < L.nobjs; oi++) {   // by priority, in order within one
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = 0; o->live && i < o->nctors; i++) {
+            i32 si = o->ctors[2*i + 1];
+            if (si < 0 || si >= o->nsyms || o->syms[si].kind != WSK_FUNC) {
+                av_merr_(m, "av_link: %S: a constructor is not a function", o->name);
+                return none;
+            }
+            i32 fn = av_wlfn_(&L, oi, si), k = nct++;
+            for (; k > 0 && ct[2*(k - 1)] > o->ctors[2*i]; k--) ct[2*k] = ct[2*(k - 1)], ct[2*k + 1] = ct[2*k - 1];
+            ct[2*k] = o->ctors[2*i];
+            ct[2*k + 1] = fn;
         }
     }
-    // undefined weak functions stay imports (wasm has no null function)
-    av_buf out = {0};
+    av_put1_(m, &cb, 0);   // no locals
+    for (i32 k = 0; k < nct; k++) {
+        i32 fn = ct[2*k + 1];
+        av_str t = {0, 0};
+        for (i32 oi = 0; oi < L.nobjs && !t.data; oi++) {
+            av_wlobj *o = &L.objs[oi];
+            if (o->live && fn >= o->fbase && fn < o->fbase + o->nfn - o->nfimp) t = L.types[o->tmap[o->ftype[fn - o->fbase + o->nfimp]]];
+        }
+        if (!t.len || t.data[0]) {
+            av_merr_(m, "av_link: a constructor takes parameters");
+            return none;
+        }
+        av_put1_(m, &cb, 0x10);
+        av_putuleb_(m, &cb, (u64)fn);
+        for (iz j = 0; j < (u8)t.data[1]; j++) av_put1_(m, &cb, 0x1a);   // its results dropped
+    }
+    av_put1_(m, &cb, 0x0b);
+    if (L.gs[cc].obj == -2) {
+        av_putuleb_(m, &code, (u64)cb.len);
+        av_put_(m, &code, cb.data, cb.len);
+    } else {
+        L.nfn--;   // defined by an object
+        L.ctorfn = -1;
+    }
+    // data, relocated, as one image
+    u8 *img = NEW(m, L.dataend + 1, u8);
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        if (!o->live) continue;
+        for (i32 i = 0; i < o->nseg; i++) av_cpy_(img + o->segaddr[i], o->seg[i].data, o->seg[i].len);
+        for (i32 i = 0, s = 0; i < o->ndrel; i++) {
+            av_wrel *x = &o->drel[i];
+            if (s >= o->nseg || x->off < o->segpos[s]) s = 0;
+            while (s < o->nseg && x->off >= o->segpos[s] + (u32)o->seg[s].len) s++;
+            if (s >= o->nseg || x->off < o->segpos[s] || (iz)(x->off - o->segpos[s]) + 4 > o->seg[s].len) {
+                av_merr_(m, "av_link: %S: a relocation outside its data", o->name);
+                return none;
+            }
+            i64 site = o->segaddr[s] + (x->off - o->segpos[s]);
+            av_wlapply_(&L, oi, x, img + site, site);
+        }
+    }
+    if (m->errors) return none;
+    // the module's sections
+    av_buf out = {0}, b = {0};
     av_putle_(m, &out, 0x6d736100, 4);
     av_putle_(m, &out, 1, 4);
-    av_wtypesec_(&W, &out);
-    av_buf b = {0};
-    av_putuleb_(m, &b, (u64)W.nimp);
-    for (i32 w = 0; w < W.nsyms; w++) {
-        av_wsym *x = &W.syms[w];
-        if (x->kind != WSK_FUNC || !x->undef) continue;
-        av_wname_(m, &b, x->module);
-        av_wname_(m, &b, x->field);
-        av_put1_(m, &b, 0);
-        av_putuleb_(m, &b, (u64)x->type);
+    av_putuleb_(m, &b, (u64)L.ntypes);
+    for (i32 i = 0; i < L.ntypes; i++) {
+        av_put1_(m, &b, 0x60);
+        av_put_(m, &b, L.types[i].data, L.types[i].len);
     }
-    if (W.nimp) av_wsec_(m, &out, 2, &b);
-    av_wfuncsec_(&W, &out);
-    b.len = 0;   // table
+    av_wsec_(m, &out, 1, &b);
+    if (L.nimp) {
+        b.len = 0;
+        av_putuleb_(m, &b, (u64)L.nimp);
+        av_put_(m, &b, imps.data, imps.len);
+        av_wsec_(m, &out, 2, &b);
+    }
+    b.len = 0;
+    av_putuleb_(m, &b, (u64)(L.nfn - L.nimp));
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = o->nfimp; o->live && i < o->nfn; i++) av_putuleb_(m, &b, (u64)o->tmap[o->ftype[i]]);
+    }
+    if (L.ctorfn >= 0) av_putuleb_(m, &b, (u64)voidt);
+    av_wsec_(m, &out, 3, &b);
+    b.len = 0;   // the table
     av_putuleb_(m, &b, 1);
-    av_put1_(m, &b, 0x70); av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)(ntab + 1));
+    av_put1_(m, &b, 0x70); av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)(L.ntab + 1));
     av_wsec_(m, &out, 4, &b);
     b.len = 0;   // memory: its initial pages, at most wasmmaxpages
     i64 pages = (end + 65535) >> 16;
@@ -28349,67 +29019,73 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_put1_(m, &b, opt->wasmmaxpages ? 1 : 0); av_putuleb_(m, &b, (u64)pages);
     if (opt->wasmmaxpages) av_putuleb_(m, &b, (u64)opt->wasmmaxpages);
     av_wsec_(m, &out, 5, &b);
-    b.len = 0;   // __stack_pointer
-    av_putuleb_(m, &b, 1);
+    b.len = 0;   // __stack_pointer, then the objects' globals
+    av_putuleb_(m, &b, (u64)L.nglob);
     av_put1_(m, &b, WT_I32); av_put1_(m, &b, 1);
     av_put1_(m, &b, 0x41); av_putsleb_(m, &b, (i32)stacktop); av_put1_(m, &b, 0x0b);
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = 0; o->live && i < o->ngdef; i++) av_put_(m, &b, o->gdef[i].data, o->gdef[i].len);
+    }
     av_wsec_(m, &out, 6, &b);
-    // exports: memory, the entry, the requested ones (shared: every global function)
-    b.len = 0;
-    i32 nexp = 2;
+    // exports: memory, the table, the entry, those marked (av_wasmexport),
+    // and, shared, _initialize and the global functions of the module and
+    // objs (not archive members')
+    i32 nexp = 0;
+    av_str *en = NEW(m, L.nfn + 4, av_str);
     av_buf e = {0};
-    av_wname_(m, &e, S("memory")); av_put1_(m, &e, 2); av_put1_(m, &e, 0);
-    av_wname_(m, &e, S("__indirect_function_table")); av_put1_(m, &e, 1); av_put1_(m, &e, 0);
-    for (i32 w = 0; w < W.nsyms; w++) {
-        av_wsym *x = &W.syms[w];
-        if (x->kind != WSK_FUNC || x->undef) continue;
-        b32 exp = entry.len && x->name.len == entry.len && !av_wcmpmem_(x->name.data, entry.data, (size_t)entry.len);
-        if (opt->shared && !x->local) exp = 1;
-        for (i32 k = 0; k < m->nwexps; k++) {   // av_wasmexport: under its name
-            if (x->msym < 0 || m->wexps[k].sym != x->msym) continue;
-            if (x->local) av_merr_(m, "av_wasmexport: %S is static", x->name);
-            av_str as = m->wexps[k].as;
-            if (as.len == x->name.len && !av_wcmpmem_(as.data, x->name.data, (size_t)as.len)) exp = 1;
-            else if (!(exp && opt->shared)) { av_wname_(m, &e, as); av_put1_(m, &e, 0); av_putuleb_(m, &e, (u64)x->index); nexp++; }
-        }
-        if (!exp) continue;
-        av_wname_(m, &e, x->name); av_put1_(m, &e, 0); av_putuleb_(m, &e, (u64)x->index);
-        nexp++;
-    }
-    for (i32 k = 0; k < m->nwexps; k++) {
-        i32 es = m->wexps[k].sym;
-        if (es >= m->nsyms || m->syms[es].kind != SK_FUNC) av_merr_(m, "av_wasmexport: %S is not a function defined here", m->syms[es].name);
-    }
+    av_wlexp_(m, &e, &nexp, en, S("memory"), 2, 0);
+    av_wlexp_(m, &e, &nexp, en, S("__indirect_function_table"), 1, 0);
     if (entry.len) {
-        i32 es = av_intern_(m, entry);
-        if (es >= m->nsyms || m->syms[es].kind != SK_FUNC) av_merr_(m, "av_link: entry %S is not a function", entry);
+        i32 g = av_wlg_(&L, entry);
+        i32 doi = L.gs[g].obj, dsi = L.gs[g].sym;
+        if (doi < 0 || L.objs[doi].syms[dsi].kind != WSK_FUNC) av_merr_(m, "av_link: entry %S is not a function", entry);
+        else av_wlexp_(m, &e, &nexp, en, entry, 0, av_wlfn_(&L, doi, dsi));
     }
+    i32 ini = av_wlg_(&L, S("_initialize"));
+    if (opt->shared && L.gs[ini].obj < 0) av_wlexp_(m, &e, &nexp, en, S("_initialize"), 0, L.ctorfn >= 0 ? L.ctorfn : av_wlfn_(&L, L.gs[cc].obj, L.gs[cc].sym));
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = 0; o->live && i < o->nsyms; i++) {
+            av_wlsym *y = &o->syms[i];
+            if (y->kind != WSK_FUNC || (y->flags & WSF_UNDEF)) continue;
+            if (y->g >= 0 && (L.gs[y->g].obj != oi || L.gs[y->g].sym != i)) continue;   // overridden
+            b32 exp = (y->flags & WSF_EXPORTED) != 0;
+            if (opt->shared && !o->lib && !(y->flags & (WSF_LOCAL | WSF_HIDDEN))) exp = 1;
+            if (exp) av_wlexp_(m, &e, &nexp, en, y->name, 0, o->fbase + y->index - o->nfimp);
+        }
+    }
+    b.len = 0;
     av_putuleb_(m, &b, (u64)nexp);
     av_put_(m, &b, e.data, e.len);
     av_wsec_(m, &out, 7, &b);
-    b.len = 0;   // the table's elements
-    if (ntab) {
+    if (L.ntab) {   // the table's elements
+        b.len = 0;
         av_putuleb_(m, &b, 1);
         av_put1_(m, &b, 0);
         av_put1_(m, &b, 0x41); av_putsleb_(m, &b, 1); av_put1_(m, &b, 0x0b);
-        av_putuleb_(m, &b, (u64)ntab);
-        for (i32 j = 0; j < ntab; j++) av_putuleb_(m, &b, (u64)W.syms[tab[j]].index);
+        av_putuleb_(m, &b, (u64)L.ntab);
+        for (i32 j = 0; j < L.ntab; j++) av_putuleb_(m, &b, (u64)L.tab[j]);
         av_wsec_(m, &out, 9, &b);
     }
-    iz cbase;
-    av_wcodesec_(&W, &out, &cbase);
-    b.len = 0;   // data, at its addresses (zeros left out)
+    b.len = 0;
+    av_putuleb_(m, &b, (u64)(L.nfn - L.nimp));
+    av_put_(m, &b, code.data, code.len);
+    av_wsec_(m, &out, 10, &b);
+    // data: the image's runs, less zeros of 16 bytes or more
+    b.len = 0;
     i32 nd = 0;
     av_buf d = {0};
-    for (i32 i = 0; i < W.nsegs; i++) {
-        av_wseg *g = &W.segs[i];
-        b32 any = 0;
-        for (iz k = 0; k < g->b.len && !any; k++) any = g->b.data[k] != 0;
-        if (!any) continue;
+    for (i64 k = 1024; k < L.dataend; ) {
+        while (k < L.dataend && !img[k]) k++;
+        if (k == L.dataend) break;
+        i64 s = k, z = 0;
+        for (; k < L.dataend && z < 16; k++) z = img[k] ? 0 : z + 1;
+        i64 len = k - s - z;
         av_put1_(m, &d, 0);
-        av_put1_(m, &d, 0x41); av_putsleb_(m, &d, (i32)segaddr[i]); av_put1_(m, &d, 0x0b);
-        av_putuleb_(m, &d, (u64)g->b.len);
-        av_put_(m, &d, g->b.data, g->b.len);
+        av_put1_(m, &d, 0x41); av_putsleb_(m, &d, (i32)s); av_put1_(m, &d, 0x0b);
+        av_putuleb_(m, &d, (u64)len);
+        av_put_(m, &d, img + s, len);
         nd++;
     }
     if (nd) {
@@ -28418,24 +29094,32 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
         av_wsec_(m, &out, 11, &b);
     }
     // names, for stack traces
+    av_str *fnn = NEW(m, L.nfn + 1, av_str);
+    for (i32 k = 0; k < L.nimp; k++) fnn[k] = names[k];
+    if (L.ctorfn >= 0) fnn[L.ctorfn] = S("__wasm_call_ctors");
+    for (i32 oi = 0; oi < L.nobjs; oi++) {
+        av_wlobj *o = &L.objs[oi];
+        for (i32 i = 0; o->live && i < o->nsyms; i++) {
+            av_wlsym *y = &o->syms[i];
+            i32 fn = o->fbase + y->index - o->nfimp;
+            if (y->kind == WSK_FUNC && !(y->flags & WSF_UNDEF) && !fnn[fn].len) fnn[fn] = y->name;
+        }
+    }
     b.len = 0;
     av_wname_(m, &b, S("name"));
     av_buf n = {0};
-    av_putuleb_(m, &n, (u64)W.nfn);
-    for (i32 k = 0; k < W.nfn; k++) {
-        for (i32 w = 0; w < W.nsyms; w++) {
-            av_wsym *x = &W.syms[w];
-            if (x->kind != WSK_FUNC || x->index != k || (m->syms[x->msym].kind == SK_ALIAS)) continue;
-            av_putuleb_(m, &n, (u64)k);
-            av_wname_(m, &n, x->name);
-            break;
-        }
+    i32 nn = 0;
+    for (i32 k = 0; k < L.nfn; k++) nn += fnn[k].len > 0;
+    av_putuleb_(m, &n, (u64)nn);
+    for (i32 k = 0; k < L.nfn; k++) {
+        if (!fnn[k].len) continue;
+        av_putuleb_(m, &n, (u64)k);
+        av_wname_(m, &n, fnn[k]);
     }
     av_put1_(m, &b, 1);
     av_putuleb_(m, &b, (u64)n.len);
     av_put_(m, &b, n.data, n.len);
     av_wsec_(m, &out, 0, &b);
-    (void)cbase;
     if (m->errors) return none;
     return av_bufstr_(m, &out);
 }
