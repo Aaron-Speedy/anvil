@@ -1,7 +1,7 @@
 url=https://musl.libc.org/releases/musl-1.2.5.tar.gz
 # the x86_64 math files use inline asm with x87/SSE operands, which avcc
 # does not take: musl's generic C versions are used instead
-build() { rm -f src/math/x86_64/*.c; ./configure -q CC="$CC" CFLAGS="$CFLAGS" --target=x86_64-linux-musl --disable-shared > /dev/null && make -j4 AR=ar RANLIB=ranlib lib/libc.a lib/crt1.o > /dev/null && musltest; }
+build() { rm -f src/math/x86_64/*.c; ./configure -q CC="$CC" CFLAGS="$CFLAGS" --target=x86_64-linux-musl --disable-shared > /dev/null && make -j${J:-4} AR=ar RANLIB=ranlib lib/libc.a lib/crt1.o > /dev/null && musltest; }
 musltest() {
     cat > mt.c <<'C'
 #include <stdio.h>

@@ -1,5 +1,5 @@
 url=https://busybox.net/downloads/busybox-1.36.1.tar.bz2
-build() { make defconfig > /dev/null 2>&1 && sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config && make -j4 CC="$CC" HOSTCC=gcc EXTRA_CFLAGS="$CFLAGS" busybox > /dev/null 2>&1; }
+build() { make defconfig > /dev/null 2>&1 && sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config && make -j${J:-4} CC="$CC" HOSTCC=gcc EXTRA_CFLAGS="$CFLAGS" busybox > /dev/null 2>&1; }
 # its own testsuite (gcc's build fails the same 192 of 914 here: features
 # left out of defconfig, environment)
 check() { (cd testsuite && bindir=.. ./runtest) > t.out 2>&1; echo $(grep -c ^PASS t.out)/$(grep -c -E '^(PASS|FAIL)' t.out); }

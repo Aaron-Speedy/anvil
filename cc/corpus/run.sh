@@ -13,6 +13,7 @@
 # results/ here); mktable.sh makes the tables in cc/CORPUS.md. Needs AVCC,
 # and DL (downloads) and WORK (build trees, deleted after) directories.
 # One run at a time per WORK (a lock there), since runs share its trees.
+# J: make's parallel jobs in the project builds (default 4).
 HERE=$(cd "$(dirname "$0")" && pwd)
 : ${AVCC:?} ${DL:?} ${WORK:?} ${RESULTS:=$HERE/results}
 mkdir -p $WORK $RESULTS
