@@ -21,7 +21,8 @@ Stabilize
       change hashes recorded in this file and the benchmarks)
 - [x] merge gaps-corpus (19 commits: scalar-replacement fix 10e62ed and
       corpus harnesses) after its tests (84ddbdf)
-- [ ] one clean corpus run (redis, libxml2 again first), CORPUS.md tables
+- [x] one clean corpus run, CORPUS.md tables (2026-12-03: 30 of 31
+      projects build, pass and agree at -O0..2; mruby: no rake there)
 - [x] merge gaps-simd (11 commits: vectors, SSE/AVX intrinsics) after
       its tests (081261e; rodata race fixed); avcc advertises SSE2 on
       x86-64 Linux (stb_image's SSE2 path)
@@ -56,7 +57,7 @@ Release engineering
       skipped without the tools), sanitizers, the libFuzzer/AFL++ API
       fuzzer plus allocation-failure injection; clean -Wall -Wextra
       -Wconversion -pedantic C99 (gcc and clang)
-- [ ] corpus results recorded (CORPUS.md)
+- [x] corpus results recorded (cc/CORPUS.md)
 - [ ] the license line in anvil.h (Aaron's decision), then tag v1.0.0
 
 Helpers (2026-12-02): gaps-wasm (the WebAssembly target), gaps-docs
