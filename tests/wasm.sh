@@ -181,10 +181,10 @@ node -e "process.exit(WebAssembly.Module.imports(new WebAssembly.Module(require(
 $AVCC -target wasm32-wasi -c -o $T/rec.o $T/rec.c > $T/err 2>&1; grep -q 'error: incompatible types' $T/err && ! grep -q '^anvil:' $T/err || r="$r struct-from-int"
 if [ -n "$r" ]; then note "avcc builtins:$r"; else pass=$((pass+1)); fi
 # language tests, less those about x86, threads, long double and 64-bit
-# long (switch, overflow), and glibc's (vaargpack)
+# long (switch, overflow), and glibc's (vaargpack, sockets)
 for f in cc/tests/lang/*.c; do
     n=$(basename $f .c)
-    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow|vaargpack) continue;; esac
+    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow|vaargpack|sockets) continue;; esac
     [ $n = int128 ] && { grep -v ld $f > $T/int128.c; f=$T/int128.c; }   # less its long double
     if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
     elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj

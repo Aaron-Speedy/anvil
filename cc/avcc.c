@@ -1886,6 +1886,21 @@ static av_val update(cp_node *e, cp_node *lhs, int op, cp_node *rhs, int post)
     return post ? old : nv;
 }
 
+// A union parameter given a value of a member's type is GCC's
+// transparent_union (glibc's __SOCKADDR_ARG for connect, accept): the
+// value goes as the first member, as GCC passes it. cparse checks the
+// call but keeps no mark of the attribute on the type, so any union
+// whose first member is a scalar is taken as one; 0 if not.
+static cp_type *tumember(cp_type *u)
+{
+    cp_type *t = 0;
+    for (cp_node *d = ST(u)->members; d && !t; d = d->next) {
+        if (d->kind != CP_D_DECL || anonrec(d)) return 0;
+        for (cp_node *m = d->list; m && !t; m = m->next) if (m->kind == CP_D_DECLARATOR && m->ty) t = ST(m->ty);
+    }
+    return t && (isptr(t) || isint(t) || isflt(t)) ? t : 0;
+}
+
 // A struct or union from src, which cparse lets through as any type
 // (an undeclared function's int result, say): the value's address, or
 // after an error a zeroed one.
@@ -2065,7 +2080,9 @@ static av_val call(cp_node *e)
         } else if (proto && i < ft->nargs) {
             cp_type *pt = ST(ft->args[i]);
             if (isarr(pt)) pt = 0;   // adjusted to a pointer
-            if (pt && cp_typeis(pt, CP_IS_RECORD)) args[i] = av_load(F, rect(pt, a), recval(pt, a, a));
+            cp_type *tu = pt && cp_typeis(pt, CP_IS_UNION) && !cp_typeis(at, CP_IS_UNION) ? tumember(pt) : 0;
+            if (tu) args[i] = cvt(rval(a), at, tu, a);   // a transparent union: passed as its first member
+            else if (pt && cp_typeis(pt, CP_IS_RECORD)) args[i] = av_load(F, rect(pt, a), recval(pt, a, a));
             else args[i] = pt ? cvt(rval(a), at, pt, a) : rval(a);
         } else {
             args[i] = mcvt(rval(a), mt(at, a), defpromote(at, a));
@@ -3495,6 +3512,21 @@ static av_val builtin(cp_node *e, int *done)
             }
         }
         cp_sym *s = c->ref ? c->ref->sym : 0;
+        int wsize = wasm && cp_equals(name, cp_cstr("__builtin_wasm_memory_size"));
+        if (wasm && (wsize || cp_equals(name, cp_cstr("__builtin_wasm_memory_grow")))) {
+            // memory.size(0) and memory.grow(0, pages), in pages
+            int na = 0;
+            for (cp_node *a = e->list; a; a = a->next) na++;
+            *done = 1;
+            if (na != (wsize ? 1 : 2)) {
+                error(e, "%.*s takes %d arguments", (int)name.len, name.data, wsize ? 1 : 2);
+                return I32(0);
+            }
+            discard(e->list);   // the memory: 0
+            av_val r = wsize ? av_wmemsize(F)
+                     : av_wmemgrow(F, mcvt(rval(e->list->next), mt(e->list->next->ty, e), (MT){AV_I32, 1}));
+            return mcvt(r, (MT){AV_I32, 1}, mt(e->ty, e));
+        }
         if (!s || (s->flags & CP_YF_IMPLICIT)) {
             av_val r2 = mathbuiltin(e, name, done);
             if (*done) return r2;
@@ -4594,6 +4626,10 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
 static void initlocal(av_val base, cp_type *t, cp_node *init)
 {
     t = ST(t);
+    if (init->kind != CP_E_INITLIST && cp_typeis(t, CP_IS_RECORD) && !cp_typeis(ST(init->ty), CP_IS_RECORD)) {
+        recval(t, init, init);   // not brace elision: an error
+        return;
+    }
     InitCtx c = {dfn, base, 0, t->size, 0, 0, 0, 1, 0, 0, {0}, {{0}}, 0};
     if (init->kind == CP_E_INITLIST || (isagg(t) && !fits(init, t))
             || (isarr(t) && isstrlit(init))) {
@@ -5396,6 +5432,7 @@ static int32_t hasbuiltin(void *ctx, cp_str n, int32_t guess)
     cp_str b = {n.data + 10, n.len - 10};
     if (cp_equals(b, cp_cstr("cpu_init")) || cp_equals(b, cp_cstr("cpu_supports"))) return !a64 && !wasm;   // cpuid
     if ((a64 || wasm) && (cp_equals(b, cp_cstr("setjmp")) || cp_equals(b, cp_cstr("longjmp")))) return 0;   // x86-64 asm
+    if (cp_equals(b, cp_cstr("wasm_memory_size")) || cp_equals(b, cp_cstr("wasm_memory_grow"))) return wasm;
     for (int i = 0; yes[i]; i++) if (cp_equals(b, cp_cstr((char *)yes[i]))) return 1;
     for (int i = 0; libcbuiltins[i]; i++) if (cp_equals(b, cp_cstr((char *)libcbuiltins[i]))) return 1;
     int prec;
