@@ -12013,7 +12013,9 @@ static void av_lowervec_(av_fn *f)
 static void av_lowercpu_(av_fn *f)
 {
     av_module *m = f->m;
-    i32 cpu = m->target == AV_AARCH64 ? ~0 : m->cpu;   // AArch64 has them all
+    i32 cpu = m->target == AV_AARCH64 ? ~0   // AArch64 has them all
+            : m->target == AV_WASM32 ? ~AV_FMA   // wasm32 all but fma (f64.floor and the like)
+            : m->cpu;
     b32 any = 0;
     for (i32 i = 0; i < f->nins && !any; i++) {
         av_ins *in = &f->ins[i];

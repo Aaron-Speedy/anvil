@@ -79,6 +79,15 @@ fi
 # reports these as warnings; avcc rejects them, as gcc does)
 printf 'struct s;\nstatic int f(struct s *p) { return p->x; }\nstruct s { int x; };\nint main(void) { struct s v = {7}; return f(&v); }\n' > inc.c
 printf 'int main(void) { foo_t x; return 0; }\n' > unk.c
+# a struct assigned, initialized, returned or passed from an undeclared
+# function's int (Core3: av_copy crashed on it)
+printf 'typedef struct { char *beg, *end; void *ctx, *chain; } arena;\ntypedef struct { int x; arena ca; } state;\nstatic state *S;\nvoid init(void) { S->ca = mk(4096); }\n' > rec1.c
+printf 'typedef struct { char *b, *e; void *c, *d; } A;\nA g;\nvoid h(void) { A x = mk(1); g = x; }\nA k(void) { return mk2(3); }\nvoid z(A);\nvoid q(void) { z(mk3(1)); }\n' > rec2.c
+for f in rec1.c rec2.c; do
+    if $AVCC -c -o x.o $f > err 2>&1; then bad "$f compiled"
+    elif grep -q '^anvil:' err || ! grep -q 'error: incompatible types' err; then bad "$f: $(head -1 err)"
+    else pass=$((pass+1)); fi
+done
 for f in inc.c unk.c; do
     if $AVCC -c -o x.o $f > err 2>&1; then bad "$f compiled"
     elif grep -q 'warning:' err || ! grep -q 'error:' err; then bad "$f: $(head -1 err)"

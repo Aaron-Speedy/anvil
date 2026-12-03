@@ -910,7 +910,9 @@ static char const *linkname(cp_sym *s)
         cp_type *ft = ST(s->ty);
         return ft && ft->kind == CP_T_FUNC && ft->nargs ? "__main_argc_argv" : "__main_void";
     }
-    if (startswith(s->name, "__builtin_")) return xstrdup(s->name.data + 10, (size_t)s->name.len - 10);
+    // __builtin_X calls X, but anvil's own builtins (wasm32's memory.size
+    // and memory.grow) keep their names
+    if (startswith(s->name, "__builtin_") && !startswith(s->name, "__builtin_wasm_")) return xstrdup(s->name.data + 10, (size_t)s->name.len - 10);
     return xstrdup(s->name.data, (size_t)s->name.len);
 }
 
@@ -1884,12 +1886,26 @@ static av_val update(cp_node *e, cp_node *lhs, int op, cp_node *rhs, int post)
     return post ? old : nv;
 }
 
+// A struct or union from src, which cparse lets through as any type
+// (an undeclared function's int result, say): the value's address, or
+// after an error a zeroed one.
+static av_val recval(cp_type *to, cp_node *src, cp_node *where)
+{
+    cp_type *from = ST(src->ty);
+    if (!cp_typeis(ST(to), CP_IS_RECORD) || cp_typeis(from, CP_IS_RECORD)) return rval(src);
+    error(src, "incompatible types: %s where a struct or union is wanted%s",
+          isflt(from) ? "a floating value" : isptr(from) ? "a pointer" : "an integer",
+          src->kind == CP_E_CALL ? " (is the function declared?)" : "");
+    discard(src);
+    return av_local(F, rect(to, where));
+}
+
 static av_val assign(cp_node *e)
 {
     if (e->op != CP_ASSIGN) return update(e, e->a, e->op, e->b, 0);
     cp_type *lt = ST(e->a->ty);
     if (isrec(lt)) {
-        av_val src = rval(e->b);
+        av_val src = recval(lt, e->b, e);
         if (isboxed(lt)) src = cvt(src, e->b->ty, lt, e);
         av_val dst = addr(e->a);
         av_copy(F, rect(lt, e), dst, src);
@@ -2049,7 +2065,8 @@ static av_val call(cp_node *e)
         } else if (proto && i < ft->nargs) {
             cp_type *pt = ST(ft->args[i]);
             if (isarr(pt)) pt = 0;   // adjusted to a pointer
-            args[i] = pt ? cvt(rval(a), at, pt, a) : rval(a);
+            if (pt && cp_typeis(pt, CP_IS_RECORD)) args[i] = av_load(F, rect(pt, a), recval(pt, a, a));
+            else args[i] = pt ? cvt(rval(a), at, pt, a) : rval(a);
         } else {
             args[i] = mcvt(rval(a), mt(at, a), defpromote(at, a));
         }
@@ -4557,7 +4574,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
     av_val x = AV_NONE;
     for (int i = 0; c->inrange && i < c->nseen && !x.id; i++) if (c->seen[i] == v) x = c->seenv[i];
     if (!x.id) {
-        x = rval(v);
+        x = isrec(t) ? recval(t, v, v) : rval(v);
         if (c->inrange && c->nseen < 32) { c->seen[c->nseen] = v; c->seenv[c->nseen++] = x; }
     }
     if (isrec(t)) {
@@ -4738,7 +4755,7 @@ static void retstmt(cp_node *s)
         if (isrec(fnret)) av_ret(F, av_load(F, rect(fnret, s), av_local(F, rect(fnret, s))));
         else av_ret(F, zero(sty(fnret, s)));
     } else if (isrec(fnret)) {
-        av_val x = rval(s->a);
+        av_val x = recval(fnret, s->a, s);
         if (isboxed(fnret)) x = cvt(x, s->a->ty, fnret, s);
         av_val v = av_load(F, rect(fnret, s), x);
         runcleanups(0);

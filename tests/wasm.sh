@@ -153,6 +153,33 @@ $T/wasmld -api --no-gc-sections --no-entry --export-dynamic -o $T/m.wasm $T/la.o
 [ -n "$r" ] || { $T/wasmld -o $T/m.wasm $T/lm1.o $T/lm2.o 2>&1 | grep -q 'main_argc_argv is defined in' &&
     $T/wasmld -api --no-entry --export-dynamic -o $T/m.wasm $T/la.o 2>&1 | grep -q "undefined symbol bump"; } || r="$r errors"
 if [ -n "$r" ]; then note "av_link objects:$r"; else pass=$((pass+1)); fi
+# avcc's wasm32 builtins (Core3): __builtin_floor and the like are
+# instructions (a floor of one's own made of it does not call itself),
+# __builtin_wasm_memory_size and _grow are memory.size and memory.grow,
+# not imports; a struct from an undeclared function's int is an error
+cat > $T/bi.c <<'C'
+#include <stdio.h>
+double floor(double x) { return __builtin_floor(x); }
+float ceilf(float x) { return __builtin_ceilf(x); }
+double trunc(double x) { return __builtin_trunc(x); }
+double rint(double x) { return __builtin_rint(x); }
+int main(void)
+{
+    unsigned long n = __builtin_wasm_memory_size(0);
+    unsigned long g = __builtin_wasm_memory_grow(0, 1);
+    printf("%g %g %g %g %d %d\n", floor(-1.5), ceilf(1.25f), trunc(-2.75), rint(2.5), g == n, __builtin_wasm_memory_size(0) == n + 1);
+    return 0;
+}
+C
+printf 'typedef struct { char *beg, *end; void *ctx, *chain; } arena;\ntypedef struct { int x; arena ca; } state;\nstatic state *S;\nvoid init(void) { S->ca = mk(4096); }\n' > $T/rec.c
+r=""
+for o in 0 2; do
+    $AVCC -target wasm32-wasi -O$o -o $T/bi.wasm $T/bi.c > $T/err 2>&1 && run $T/bi.wasm > $T/got 2>&1 &&
+        echo '-2 2 -2 2 1 1' | cmp -s - $T/got || r="$r O$o"
+done
+node -e "process.exit(WebAssembly.Module.imports(new WebAssembly.Module(require('fs').readFileSync('$T/bi.wasm'))).some(i => i.module == 'env') ? 1 : 0)" || r="$r env-import"
+$AVCC -target wasm32-wasi -c -o $T/rec.o $T/rec.c > $T/err 2>&1; grep -q 'error: incompatible types' $T/err && ! grep -q '^anvil:' $T/err || r="$r struct-from-int"
+if [ -n "$r" ]; then note "avcc builtins:$r"; else pass=$((pass+1)); fi
 # language tests, less those about x86, threads, long double and 64-bit
 # long (switch, overflow), and glibc's (vaargpack)
 for f in cc/tests/lang/*.c; do
@@ -171,7 +198,7 @@ for f in cc/tests/lang/*.c; do
     done
     if [ -n "$r" ]; then note "$n:$r"; else pass=$((pass+1)); fi
 done
-lang=$((pass - 2))   # less the API and av_link's
+lang=$((pass - 3))   # less the API, av_link's and the builtins
 # c-testsuite at -O2: clang's output (its expected output assumes LP64),
 # or the expected output where clang fails
 if [ -n "$CTS" ]; then
@@ -182,7 +209,7 @@ if [ -n "$CTS" ]; then
             cmp -s $T/out $T/want; then pass=$((pass+1)); else note "c-testsuite $n: $(head -c 120 $T/err | tr '\n' ' ')"; fi
     done
 fi
-cts=$((pass - lang - 2))
+cts=$((pass - lang - 3))
 # csmith: the checksums clang's program prints (skipped when it takes over 10 s)
 if [ -n "$CSMITH" ]; then
     i=1 skip=0
