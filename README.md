@@ -7,7 +7,9 @@ with its own linker. It targets Linux and the System V ABI, so the code it
 makes calls C and is called by C, structs and varargs included. Give it
 source locations and gdb can step through the result. It also makes
 AArch64 code (AAPCS64), as objects and static executables, and Windows
-x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs.
+x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
+WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
+modules.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -15,9 +17,9 @@ either structured (if, loop, switch) or plain labels and jumps. The
 optimizer builds SSA form internally; the API never shows it.
 
 It's written in C99, allocates only from arenas you give it, and needs
-nothing from libc in the core. The API is documented in `anvil.h`, and
+nothing from libc in the core but setjmp (and not that with
+`ANVIL_BUILTIN_JMP`). The API is documented in `anvil.h`, and
 `docs/guide.md` walks through it. `CHANGELOG.md` has the history.
-A WebAssembly target (wasm32) is in progress.
 
 ## Quick start
 
@@ -286,6 +288,14 @@ and leaves out the frame pointer where nothing needs it. See
   unwinds through anvil frames with `RtlVirtualUnwind` and `longjmp` and
   checks the callee-saved registers, and avcc `-target x86_64-windows-gnu`
   passes the language tests against mingw gcc.
+- WebAssembly under node's WASI (`tests/wasm.sh`, with clang
+  `--target=wasm32-wasip1`, wasm-ld and wasi-libc): the API's modules
+  (libraries, programs, objects), avcc `-target wasm32-wasi` on the
+  language tests, c-testsuite and csmith programs against clang's output,
+  the random ABI tests against clang in all four pairings, the random
+  programs against clang's C halves, and anvil itself built as
+  WebAssembly by avcc making x86-64 and wasm32 objects that run as the
+  native build's do.
 
 ## A C compiler
 
@@ -342,8 +352,9 @@ They run under node, wasmtime or a browser's WASI shim:
 
 ## Limits
 
-- Three targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64)
-  and x86-64 Windows (Win64). WebAssembly is in progress. On AArch64: no
+- Four targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
+  x86-64 Windows (Win64) and WebAssembly (wasm32, clang's C ABI). On
+  AArch64: no
   JIT (it runs on the host, x86-64), static executables only (no dynamic
   linking or shared libraries), no inline assembly, no `long double`
   (`AV_F80` is an error: AArch64's is IEEE quad), no constructors run by
@@ -358,8 +369,9 @@ They run under node, wasmtime or a browser's WASI shim:
 - On WebAssembly: `long double` is `double` (clang's is IEEE quad, 16
   bytes: they disagree on it across a call, and wasi-libc's `%Lf` reads
   quad); setjmp and longjmp need the exception handling proposal and
-  wasm-ld (`av_link` refuses them); no JIT, `AV_F80`, inline assembly,
-  vector values or threads.
+  wasm-ld (`av_link` refuses them); a struct holding only an `__int128`
+  is not passed as clang passes it (an error); no JIT, `AV_F80`, inline
+  assembly, vector values or threads.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by

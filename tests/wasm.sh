@@ -6,7 +6,8 @@
 # about x86 or threads; with CTS (a c-testsuite checkout) its tests; with
 # CSMITH (bin/csmith, include/) $NCSMITH random programs (default 20)
 # against clang's; abigen's calling-convention tests ($NABIGEN, default 40)
-# against clang's C halves. Every module must pass
+# and progen's random programs ($NPROGEN, default 20) against clang's C
+# halves. Every module must pass
 # WebAssembly.validate (run.mjs checks). Needs node, wasm-ld, clang and a
 # wasi-libc sysroot (AVCC_WASI_SYSROOT, with libclang_rt.builtins.a in
 # lib/wasm32-wasip1); skips when one is missing.
@@ -70,6 +71,7 @@ else note "API: $(head -c 200 $T/err)"; fi
 for f in cc/tests/lang/*.c; do
     n=$(basename $f .c)
     case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow) continue;; esac
+    [ $n = int128 ] && { grep -v ld $f > $T/int128.c; f=$T/int128.c; }   # less its long double
     if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
     elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj
     else $CL -o $T/c.wasm $f -lc -lm $RT 2> /dev/null && run $T/c.wasm > $T/want 2>&1 || { note "$n: clang failed"; continue; }; fi
@@ -107,6 +109,19 @@ if [ -n "$CSMITH" ]; then
         i=$((i+1))
     done
 fi
+# anvil itself as WebAssembly (tests/wasmself.c, the core built by avcc
+# at -O0 and -O2): the objects it makes for x86-64 and wasm32 run as the
+# natively built one's do
+if cc -std=c99 -O1 -w -o $T/self tests/wasmself.c && (cd $T && ./self x86 n.o) && cc -o $T/n $T/n.o && $T/n > $T/want; then
+    for o in 0 2; do
+        r=""
+        $AVCC -target wasm32-wasi -O$o -o $T/self.wasm tests/wasmself.c > $T/err 2>&1 || { note "anvil as wasm -O$o: $(head -c 200 $T/err)"; continue; }
+        run $T/self.wasm x86 x.o && cc -o $T/x $T/x.o && $T/x > $T/got && cmp -s $T/want $T/got || r="$r x86-64"
+        run $T/self.wasm wasm w.o && wasm-ld -o $T/w.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/w.o -L$S/lib/wasm32-wasip1 -lc $RT &&
+            run $T/w.wasm > $T/got && cmp -s $T/want $T/got || r="$r wasm32"
+        if [ -n "$r" ]; then note "anvil as wasm -O$o:$r"; else pass=$((pass+1)); fi
+    done
+else note "anvil as wasm: the native build failed"; fi
 # abigen: random signatures, C (clang) and anvil calling each other both
 # ways at -O0 and -O2, every pairing printing the same ($NABIGEN seeds)
 cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c || note "abigen: build failed"
@@ -124,6 +139,23 @@ while [ -x $T/abigen ] && [ $i -le ${NABIGEN:-40} ]; do
         for k in 2 3 4; do cmp -s $T/p1 $T/p$k || r="$r abi$k-O$o"; done
     done
     if [ -n "$r" ]; then note "abigen seed $i:$r"; else pass=$((pass+1)); fi
+    i=$((i+1))
+done
+# progen: random programs, the anvil half at -O0..2 against clang's C
+# half in one program that checks itself (clang -O0: at -O2 clang gives
+# other results for some seeds on x86-64 too, gcc -O2 does not)
+cc -std=c99 -O1 -w -o $T/progen tests/progen.c || note "progen: build failed"
+i=1
+while [ -x $T/progen ] && [ $i -le ${NPROGEN:-20} ]; do
+    r=""
+    ANVIL_TARGET=wasm32 $T/progen $i c $T/c.c && $CL -O0 -c -o $T/c0.o $T/c.c || r=" gen"
+    for o in 0 1 2; do
+        [ -n "$r" ] && break
+        ANVIL_TARGET=wasm32 ANVIL_OPT=$o $T/progen $i o $T/a.o > $T/err 2>&1 &&
+            wasm-ld -o $T/z.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/c0.o $T/a.o -L$S/lib/wasm32-wasip1 -lc $RT >> $T/err 2>&1 &&
+            run $T/z.wasm > $T/out 2>&1 && tail -n 1 $T/out | grep -q same || r="$r O$o"
+    done
+    if [ -n "$r" ]; then note "progen seed $i:$r"; else pass=$((pass+1)); fi
     i=$((i+1))
 done
 rm -rf $T

@@ -13,7 +13,8 @@
 //
 // Version ANVIL_VERSION (below). Targets: x86-64 (System V ABI) and AArch64
 // (AAPCS64, see av_target), Linux ELF; x86-64 Windows (the Win64 ABI, COFF
-// objects, PE executables and DLLs).
+// objects, PE executables and DLLs); WebAssembly (wasm32, clang's C ABI:
+// objects for wasm-ld and whole modules).
 //
 // This is a single-file library. In exactly one translation unit:
 //
@@ -280,8 +281,9 @@ void av_pic(av_module *, int32_t on);
 // AV_WASM32 is WebAssembly (32-bit memory), the C ABI clang has for
 // wasm32: PTR is 4 bytes (av_daddr too) and va_list a pointer; I64 and
 // F64 are aligned to 8. av_object writes a relocatable WebAssembly object
-// for wasm-ld (the WASI SDK's linker), av_link a whole module (see
-// av_linkopts). Stack objects live in linear memory below the
+// for wasm-ld (the WASI SDK's linker; with wasi-libc's crt1-command.o
+// name C's main as clang does: __main_argc_argv or __main_void), av_link
+// a whole module (see av_linkopts). Stack objects live in linear memory below the
 // __stack_pointer global. Aggregates are passed by reference to a copy
 // (a struct of one scalar member as that scalar), and returned through a
 // hidden pointer; an I128 is passed as two i64 (low first) and returned
@@ -11461,7 +11463,7 @@ static i32 av_lemit_(av_l128 *L, u8 op, u8 sub, av_type t, i32 a, i32 b)
     *in = L->cur;
     in->op = op;
     in->sub = sub;
-    in->type = t;
+    in->type = op == O_CMP ? f->vals[a].type : t;   // a comparison's type is its operands' (as av_cmp_ makes it)
     in->dst = d;
     in->a = a;
     in->b = b;

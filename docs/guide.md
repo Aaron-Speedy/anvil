@@ -475,7 +475,9 @@ a name of its choice.
 
 `av_object` writes a relocatable object for `wasm-ld` (the WASI SDK's
 linker), with exported functions marked so wasm-ld keeps and exports
-them. `av_link` writes a whole module: data from address 1024, a 1 MiB
+them. Linked with wasi-libc's `crt1-command.o`, C's `main` must be named
+as clang names it: `__main_argc_argv` (taking `argc` and `argv`) or
+`__main_void`. `av_link` writes a whole module: data from address 1024, a 1 MiB
 stack (`wasmstack` in `av_linkopts` sizes it), then the heap. It exports
 the memory (`wasmmaxpages` caps its growth), the function table as
 `__indirect_function_table` (a function's address is its index there,

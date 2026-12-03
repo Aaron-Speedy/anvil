@@ -57,6 +57,8 @@ Fixed:
   other helpers) are two `i64` and results come through the hidden
   pointer, as clang passes `__int128` (they were refused, or passed by
   reference). A struct holding only an `I128` is refused there.
+- wasm32: comparisons of 128-bit integers compared the high halves as
+  32-bit (the lowering's comparisons now carry their operands' type).
 - A register-allocation list overflow (values reopened in a block wrote
   past it), sanitizer findings (an out-of-bounds lane-type read, shifts
   by 64), and avcc's `max_align_t` under `-std=c99`.
