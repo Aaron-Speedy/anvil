@@ -843,7 +843,10 @@ av_str av_listing(av_arena *, av_module *, av_str obj);
 // shared makes a library (a WASI reactor) exporting its global functions
 // and, if it has constructors, _initialize to run them, called first.
 // av_wasmimport and av_wasmexport name imports and exports; undefined
-// functions are imports from "env".
+// functions are imports from "env". The function table is exported as
+// __indirect_function_table: a function's address (av_sym) is its index
+// there, so the host calls it with table.get(address)(...).
+// wasmstack and wasmmaxpages below size the stack and cap memory.
 typedef struct {
     av_str const *objs;     // extra .o files, as bytes
     int32_t       nobjs;
@@ -868,6 +871,11 @@ typedef struct {
     // A dynamic executable that also exports the global symbols it
     // defines (ld -E, gcc -rdynamic), for dlsym and its libraries.
     int32_t       exportdynamic;
+    // wasm32: the stack's size in bytes (0: 1 MiB; rounded up to 16), and
+    // the most 64 KiB pages memory may grow to (0: no limit; at least the
+    // initial size).
+    int64_t       wasmstack;
+    int32_t       wasmmaxpages;
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -28115,7 +28123,11 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     }
     at = (at + 15) & -16;
     i64 dataend = at;
-    i64 stacktop = at + (1 << 20);
+    if (opt->wasmstack < 0 || opt->wasmstack > ((i64)1 << 31) || opt->wasmmaxpages < 0 || opt->wasmmaxpages > 65536) {
+        av_merr_(m, "av_link: wasmstack %D or wasmmaxpages %d out of range", opt->wasmstack, opt->wasmmaxpages);
+        return none;
+    }
+    i64 stacktop = at + (opt->wasmstack ? (opt->wasmstack + 15) & -16 : 1 << 20);
     i64 end = stacktop;
     // the table: functions whose address is taken, from slot 1
     i32 ntab = 0;
@@ -28175,9 +28187,15 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_putuleb_(m, &b, 1);
     av_put1_(m, &b, 0x70); av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)(ntab + 1));
     av_wsec_(m, &out, 4, &b);
-    b.len = 0;   // memory
+    b.len = 0;   // memory: its initial pages, at most wasmmaxpages
+    i64 pages = (end + 65535) >> 16;
+    if (opt->wasmmaxpages && opt->wasmmaxpages < pages) {
+        av_merr_(m, "av_link: wasmmaxpages %d is below the %D pages the data and stack take", opt->wasmmaxpages, pages);
+        return none;
+    }
     av_putuleb_(m, &b, 1);
-    av_put1_(m, &b, 0); av_putuleb_(m, &b, (u64)((end + 65535) >> 16));
+    av_put1_(m, &b, opt->wasmmaxpages ? 1 : 0); av_putuleb_(m, &b, (u64)pages);
+    if (opt->wasmmaxpages) av_putuleb_(m, &b, (u64)opt->wasmmaxpages);
     av_wsec_(m, &out, 5, &b);
     b.len = 0;   // __stack_pointer
     av_putuleb_(m, &b, 1);
@@ -28186,9 +28204,10 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_wsec_(m, &out, 6, &b);
     // exports: memory, the entry, the requested ones (shared: every global function)
     b.len = 0;
-    i32 nexp = 1;
+    i32 nexp = 2;
     av_buf e = {0};
     av_wname_(m, &e, S("memory")); av_put1_(m, &e, 2); av_put1_(m, &e, 0);
+    av_wname_(m, &e, S("__indirect_function_table")); av_put1_(m, &e, 1); av_put1_(m, &e, 0);
     for (i32 w = 0; w < W.nsyms; w++) {
         av_wsym *x = &W.syms[w];
         if (x->kind != WSK_FUNC || x->undef) continue;

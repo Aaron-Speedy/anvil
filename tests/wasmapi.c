@@ -151,6 +151,9 @@ static void more(av_module *m)
     av_daddr(d, AV_S("setup"), 0);
     f = av_func(m, AV_S("initd"), AV_I32);
     av_ret(f, av_load(f, AV_I32, av_sym(f, AV_S("inited"))));
+    // fnaddr(): classify's address, its index in __indirect_function_table
+    f = av_func(m, AV_S("fnaddr"), AV_I32);
+    av_ret(f, av_cast(f, AV_I32, av_sym(f, AV_S("classify"))));
 }
 
 static void prog(av_module *m)
@@ -187,6 +190,7 @@ int main(void)
         more(m);
         av_linkopts lo = {0};
         lo.shared = 1;
+        lo.wasmmaxpages = 40;   // memory.grow past it fails
         char path[32];
         snprintf(path, sizeof path, "lib%d.wasm", opt);
         bad |= out(m, av_link(&a, m, &lo), path);
@@ -197,7 +201,9 @@ int main(void)
         av_optlevel(m, opt);
         prog(m);
         snprintf(path, sizeof path, "prog%d.wasm", opt);
-        bad |= out(m, av_link(&a, m, 0), path);
+        av_linkopts po = {0};
+        po.wasmstack = 65536;
+        bad |= out(m, av_link(&a, m, &po), path);
         snprintf(path, sizeof path, "obj%d.o", opt);
         bad |= out(m, av_object(&a, m), path);
         av_freechain(&a);
