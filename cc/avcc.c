@@ -6173,10 +6173,29 @@ static Map needed;
 static cp_node **work;
 static int nwork, cwork;
 
+static int32_t vapackwalk(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)parent;
+    if (namedis(n, "__builtin_va_arg_pack") || namedis(n, "__builtin_va_arg_pack_len")) *(int *)ctx = 1;
+    return 1;
+}
+
+static int inlineonly(cp_sym *s);
+static int gnuinline(cp_node *d);
+
 static void need(cp_sym *s)
 {
     if (!s || s->kind != CP_SYM_FUNC || !s->def || s->def->kind != CP_D_FUNC) return;
     if (mapget(&needed, s)) return;
+    // an inline-only definition (GNU extern inline) passing on its variadic
+    // arguments (glibc's error.h and fortified printf): calls go to the
+    // external function, as gcc may also do
+    cp_node *d = s->def;
+    if (inlineonly(s) || ((d->flags & CP_SC_INLINE) && (d->flags & CP_SC_EXTERN) && gnuinline(d))) {
+        int pack = 0;
+        cp_walk(d->a, vapackwalk, &pack);
+        if (pack) return;
+    }
     mapput(&needed, s, (void *)1);
     if (nwork == cwork) work = realloc(work, sizeof(*work) * (size_t)(cwork = cwork*2 + 64));
     work[nwork++] = s->def;
