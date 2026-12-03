@@ -1886,14 +1886,14 @@ static av_val update(cp_node *e, cp_node *lhs, int op, cp_node *rhs, int post)
     return post ? old : nv;
 }
 
-// A union parameter given a value of a member's type is GCC's
-// transparent_union (glibc's __SOCKADDR_ARG for connect, accept): the
-// value goes as the first member, as GCC passes it. cparse checks the
-// call but keeps no mark of the attribute on the type, so any union
-// whose first member is a scalar is taken as one; 0 if not.
+// A union parameter of GCC's transparent_union (glibc's __SOCKADDR_ARG
+// for connect, accept; cparse marks it CP_TF_TRANSPARENT) given a value
+// of a member's type: the value goes as the first member, as GCC passes
+// it; that member's type, or 0 (another union: an error).
 static cp_type *tumember(cp_type *u)
 {
     cp_type *t = 0;
+    if (!(ST(u)->flags & CP_TF_TRANSPARENT)) return 0;
     for (cp_node *d = ST(u)->members; d && !t; d = d->next) {
         if (d->kind != CP_D_DECL || anonrec(d)) return 0;
         for (cp_node *m = d->list; m && !t; m = m->next) if (m->kind == CP_D_DECLARATOR && m->ty) t = ST(m->ty);

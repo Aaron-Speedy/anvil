@@ -115,3 +115,21 @@ elements' (C23), so `typeof_unqual(const int[2][3])` is `int[2][3]`; the
 copy is a new type, and a VLA's semantic type now keeps its length
 expression (2b79187), which avcc uses to find the length of either. From
 tcc's tests2/156_typeof_unqual.c.
+
+## transparent_union is not kept on the type
+
+Fixed (cparse fb58937, branch transparent-union; tests/api.c). The
+attribute was scanned and dropped, so avcc could not tell glibc's
+`__SOCKADDR_ARG` (connect, accept) from a plain union. The union type now
+has `CP_TF_TRANSPARENT`, set from its definition or a typedef of it, as
+GCC changes the union itself. avcc passes a member-typed argument for such
+a parameter as the first member, and rejects it for any other union.
+
+```c
+typedef union { struct sockaddr *a; } A __attribute__((transparent_union));
+int connect(int, A, int);
+int f(struct sockaddr *p) { return connect(0, p, 16); }   // fine
+union U { int *p; };
+int g(union U);
+int h(int *p) { return g(p); }                            // an error
+```

@@ -92,6 +92,11 @@ done
 # type (Core3's repro: glibc's __SOCKADDR_ARG)
 printf '#define _GNU_SOURCE\n#include <sys/socket.h>\nint f(int s, struct sockaddr *a) { return connect(s, a, 16); }\nint g(int s) { return accept(s, 0, 0); }\n' > tu.c
 $AVCC -c -o x.o tu.c > err 2>&1 && pass=$((pass+1)) || { bad "tu.c:"; head -3 err; }
+# ... and only then: a plain union parameter takes only the union
+printf 'union u { int *p; long *q; };\nint f(union u);\nint g(int *p) { return f(p); }\n' > ntu.c
+if $AVCC -c -o x.o ntu.c > err 2>&1; then bad "ntu.c compiled"
+elif grep -q '^anvil:' err || ! grep -q 'error: incompatible types' err; then bad "ntu.c: $(head -1 err)"
+else pass=$((pass+1)); fi
 for f in inc.c unk.c; do
     if $AVCC -c -o x.o $f > err 2>&1; then bad "$f compiled"
     elif grep -q 'warning:' err || ! grep -q 'error:' err; then bad "$f: $(head -1 err)"
