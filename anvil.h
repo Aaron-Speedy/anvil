@@ -879,7 +879,7 @@ av_str av_listing(av_arena *, av_module *, av_str obj);
 // exported; archive members' only if marked) and _initialize, which runs
 // the constructors: call it first. av_wasmimport and av_wasmexport name
 // imports and exports; undefined functions are imports from "env" (or
-// the module an object names). The function table is exported as
+// the module an object names), undefined weak ones null (calls trap). The function table is exported as
 // __indirect_function_table: a function's address (av_sym) is its index
 // there, so the host calls it with table.get(address)(...).
 // wasmstack and wasmmaxpages below size the stack and cap memory.
@@ -28267,6 +28267,7 @@ typedef struct {
     i32    obj, sym;   // its definition (obj -1: none, -2: __wasm_call_ctors)
     i32    lazy;       // an archive member defining it, -1
     i32    imp;        // undefined function: its import, -1
+    i32    stub;       // undefined weak function: its stub (from 0), -1
     b32    ref;        // referred to (not only weakly)
 } av_wlg;
 
@@ -28277,6 +28278,7 @@ typedef struct {
     i32       *ht;    i32 cap;      // name -> global symbol + 1
     av_str    *types; i32 ntypes, ctypes;
     i32        nimp, nfn, ctorfn, nglob;
+    i32       *stubs;  i32 nstubs, cstubs, stubfn;   // undefined weak functions' types; the first's index
     i32       *slot;                // function -> its table slot (0: none)
     i32       *tab;   i32 ntab;     // the table, from slot 1
     i64        heapbase, heapend, dataend;
@@ -28305,6 +28307,7 @@ static i32 av_wlg_(av_wld *L, av_str name)   // name's global symbol, made if ne
     g->obj = -1;
     g->lazy = -1;
     g->imp = -1;
+    g->stub = -1;
     L->ht[h] = L->ngs;
     return L->ngs - 1;
 }
@@ -28597,9 +28600,16 @@ static i32 av_wlfn_(av_wld *L, i32 oi, i32 si)
 {
     av_wlsym *y = &L->objs[oi].syms[si];
     if (y->g >= 0 && L->gs[y->g].obj == -2) return L->ctorfn;
-    if (!av_wldef_(L, &oi, &si)) return y->g >= 0 ? L->gs[y->g].imp : 0;
+    if (!av_wldef_(L, &oi, &si)) return y->g < 0 ? 0 : L->gs[y->g].stub >= 0 ? L->stubfn + L->gs[y->g].stub : L->gs[y->g].imp;
     av_wlobj *o = &L->objs[oi];
     return o->fbase + o->syms[si].index - o->nfimp;
+}
+
+// Whether a symbol is an undefined weak function (its address null).
+static b32 av_wlweak_(av_wld *L, i32 oi, i32 si)
+{
+    av_wlsym *y = &L->objs[oi].syms[si];
+    return y->g >= 0 && L->gs[y->g].stub >= 0;
 }
 
 static i32 av_wlslot_(av_wld *L, i32 fn)   // a function's table slot, given on first use
@@ -28672,8 +28682,8 @@ static void av_wlapply_(av_wld *L, i32 oi, av_wrel *x, u8 *p, i64 site)
     av_wlobj *o = &L->objs[oi];
     switch (x->type) {
     case RW_FUNC_LEB: av_wpad_(p, (u64)av_wlfn_(L, oi, x->sym)); break;
-    case RW_TABLE_SLEB: av_wspad_(p, av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;
-    case RW_TABLE_I32: av_wlput4_(p, (u64)av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;
+    case RW_TABLE_SLEB: av_wspad_(p, av_wlweak_(L, oi, x->sym) ? 0 : av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;
+    case RW_TABLE_I32: av_wlput4_(p, av_wlweak_(L, oi, x->sym) ? 0 : (u64)av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;
     case 26: av_wlput4_(p, (u64)av_wlfn_(L, oi, x->sym)); break;   // FUNCTION_INDEX_I32
     case 3: av_wpad_(p, (u32)(av_wladdr_(L, oi, x->sym) + x->add)); break;   // MEMORY_ADDR_LEB
     case RW_MEM_SLEB: case 11:   // MEMORY_ADDR_REL_SLEB: from __memory_base, 0
@@ -28886,7 +28896,12 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
                     if (e && e->syms[dsi].kind != WSK_FUNC) av_merr_(m, "av_link: %S is data, called as a function", y->name);
                     else if (o->called[i] && t != (e ? e->tmap[e->ftype[e->syms[dsi].index]] : voidt))
                         av_merr_(m, "av_link: %S is called with a type other than its definition's (in %S)", y->name, o->name);
-                } else if (d->imp < 0) {   // an import (undefined weak functions too: wasm has no null function)
+                } else if (!d->ref) {   // only weak references: null, calls trap (a stub of its type)
+                    if (d->stub < 0) {
+                        d->stub = L.nstubs;
+                        *PUSH(m, L.stubs, L.nstubs, L.cstubs) = t;
+                    }
+                } else if (d->imp < 0) {   // an import
                     d->imp = L.nimp++;
                     av_wname_(m, &imps, o->fmod[y->index]);
                     av_wname_(m, &imps, o->ffld[y->index]);
@@ -28960,7 +28975,9 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
             }
         }
     }
-    L.ctorfn = L.nfn++;
+    L.ctorfn = L.gs[cc].obj == -2 ? L.nfn++ : -1;
+    L.stubfn = L.nfn;
+    L.nfn += L.nstubs;
     at = (at + 15) & -16;
     L.dataend = at;
     i64 stacktop = at + (opt->wasmstack ? (opt->wasmstack + 15) & -16 : 1 << 20);
@@ -29028,13 +29045,11 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
         for (iz j = 0; j < (u8)t.data[1]; j++) av_put1_(m, &cb, 0x1a);   // its results dropped
     }
     av_put1_(m, &cb, 0x0b);
-    if (L.gs[cc].obj == -2) {
+    if (L.ctorfn >= 0) {
         av_putuleb_(m, &code, (u64)cb.len);
         av_put_(m, &code, cb.data, cb.len);
-    } else {
-        L.nfn--;   // defined by an object
-        L.ctorfn = -1;
     }
+    for (i32 k = 0; k < L.nstubs; k++) av_put_(m, &code, "\3\0\0\x0b", 4);   // unreachable
     // data, relocated, as one image
     u8 *img = NEW(m, L.dataend + 1, u8);
     for (i32 oi = 0; oi < L.nobjs; oi++) {
@@ -29077,6 +29092,7 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
         for (i32 i = o->nfimp; o->live && i < o->nfn; i++) av_putuleb_(m, &b, (u64)o->tmap[o->ftype[i]]);
     }
     if (L.ctorfn >= 0) av_putuleb_(m, &b, (u64)voidt);
+    for (i32 k = 0; k < L.nstubs; k++) av_putuleb_(m, &b, (u64)L.stubs[k]);
     av_wsec_(m, &out, 3, &b);
     b.len = 0;   // the table
     av_putuleb_(m, &b, 1);
@@ -29174,6 +29190,7 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_str *fnn = NEW(m, L.nfn + 1, av_str);
     for (i32 k = 0; k < L.nimp; k++) fnn[k] = names[k];
     if (L.ctorfn >= 0) fnn[L.ctorfn] = S("__wasm_call_ctors");
+    for (i32 g = 0; g < L.ngs; g++) if (L.gs[g].stub >= 0 && !fnn[L.stubfn + L.gs[g].stub].len) fnn[L.stubfn + L.gs[g].stub] = L.gs[g].name;
     for (i32 oi = 0; oi < L.nobjs; oi++) {
         av_wlobj *o = &L.objs[oi];
         for (i32 i = 0; o->live && i < o->nsyms; i++) {

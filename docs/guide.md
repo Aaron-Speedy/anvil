@@ -499,7 +499,8 @@ unless `-fvisibility=default`; archive members' only if marked
 exported), no entry, and `_initialize` to run the constructors (call it
 first). `av_wasmexport`'s names are exported either way. Undefined
 functions are imports, from `env` unless an object names another
-module.
+module; undefined weak ones are null, and calling them traps, as with
+wasm-ld.
 
 For an allocator of its own, a front end needs no import:
 `av_wmemsize(f)` and `av_wmemgrow(f, pages)` are memory.size and
