@@ -119,7 +119,7 @@ for o in 0 2; do
     for k in 1 2; do $T/wasmld -o $T/m.wasm $T/lm$k.o && run $T/m.wasm x; [ $? = 43 ] || r="$r main$k-O$o"; done
 done
 [ -n "$r" ] || { $T/wasmld -o $T/m.wasm $T/lm1.o $T/lm2.o 2>&1 | grep -q 'main_argc_argv is defined in' &&
-    $T/wasmld -api --no-entry --export-dynamic -o $T/m.wasm $T/lb.o 2>&1 | grep -q 'undefined symbol bump'; } || r="$r errors"
+    $T/wasmld --no-entry --export-dynamic -o $T/m.wasm $T/la.o 2>&1 | grep -q "undefined symbol counter"; } || r="$r errors"
 if [ -n "$r" ]; then note "av_link objects:$r"; else pass=$((pass+1)); fi
 # language tests, less those about x86, threads, long double and 64-bit
 # long (switch, overflow), and glibc's (vaargpack)

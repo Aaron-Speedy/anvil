@@ -28246,6 +28246,7 @@ typedef struct {
     iz        codecnt;             // the length of its count
     i32       nseg;
     av_str   *seg;                 // segments' bytes
+    av_str   *segname;
     u32      *segpos;              // where they are in the data section's payload
     u32      *segal, *segfl;       // alignment (log2), flags (from the linking section)
     i32       nsyms;
@@ -28279,6 +28280,8 @@ typedef struct {
     i32       *slot;                // function -> its table slot (0: none)
     i32       *tab;   i32 ntab;     // the table, from slot 1
     i64        heapbase, heapend, dataend;
+    i32        membase, tabbase;    // the globals __memory_base and __table_base (0), -1
+    av_str    *sects;  i64 *sstart, *sstop;  i32 nsects;   // named sections: __start_X, __stop_X
 } av_wld;
 
 static i32 av_wlg_(av_wld *L, av_str name)   // name's global symbol, made if new
@@ -28383,9 +28386,9 @@ static b32 av_wllinking_(av_wld *L, av_wlobj *o, av_wrd *r)   // the linking sec
         } else if (id == 5) {   // segments
             u64 n = av_wrdu_(&s);
             for (u64 i = 0; i < n && !s.bad; i++) {
-                av_wrdname_(&s);
+                av_str nm = av_wrdname_(&s);
                 u32 al = (u32)av_wrdu_(&s), fl = (u32)av_wrdu_(&s);
-                if (i < (u64)o->nseg) o->segal[i] = al > 16 ? 16 : al, o->segfl[i] = fl;
+                if (i < (u64)o->nseg) o->segal[i] = al > 16 ? 16 : al, o->segfl[i] = fl, o->segname[i] = nm;
             }
         } else if (id == 6) {   // constructors
             o->nctors = (i32)av_wrdu_(&s);
@@ -28496,6 +28499,7 @@ static b32 av_wlread_(av_wld *L, av_wlobj *o, av_str bytes)
             o->segpos = NEW(m, o->nseg, u32);
             o->segal = NEW(m, o->nseg, u32);
             o->segfl = NEW(m, o->nseg, u32);
+            o->segname = NEW(m, o->nseg, av_str);
             for (i32 i = 0; i < o->nseg && !s.bad; i++) {
                 u64 fl = av_wrdu_(&s);
                 if (fl == 2) av_wrdu_(&s);
@@ -28607,16 +28611,35 @@ static i32 av_wlslot_(av_wld *L, i32 fn)   // a function's table slot, given on 
     return L->slot[fn];
 }
 
+// The data the linker defines, as wasm-ld does: *v its address.
+static b32 av_wllinkdef_(av_wld *L, av_str n, i64 *v)
+{
+    if (av_eq_(n, S("__heap_base")) || av_eq_(n, S("__stack_high"))) *v = L->heapbase;
+    else if (av_eq_(n, S("__heap_end"))) *v = L->heapend;
+    else if (av_eq_(n, S("__data_end")) || av_eq_(n, S("__stack_low"))) *v = L->dataend;
+    else if (av_eq_(n, S("__global_base"))) *v = 1024;
+    else if (av_eq_(n, S("__wasm_first_page_end"))) *v = 65536;
+    else if (av_eq_(n, S("__dso_handle"))) *v = 0;
+    else {
+        for (i32 k = 0; k < L->nsects; k++) {
+            av_str sn = L->sects[k];
+            if (n.len == sn.len + 8 && !av_wcmpmem_(n.data, "__start_", 8) && !av_wcmpmem_(n.data + 8, sn.data, (size_t)sn.len)) { *v = L->sstart[k]; return 1; }
+            if (n.len == sn.len + 7 && !av_wcmpmem_(n.data, "__stop_", 7) && !av_wcmpmem_(n.data + 7, sn.data, (size_t)sn.len)) { *v = L->sstop[k]; return 1; }
+        }
+        return 0;
+    }
+    return 1;
+}
+
 // A data symbol's address (a function's: its table slot); 0 if undefined.
 static i64 av_wladdr_(av_wld *L, i32 oi, i32 si)
 {
     av_wlsym *y = &L->objs[oi].syms[si];
     if (y->g >= 0 && L->gs[y->g].obj == -2) return av_wlslot_(L, L->ctorfn);
     if (!av_wldef_(L, &oi, &si)) {
-        av_str n = y->name;
-        return av_eq_(n, S("__heap_base")) ? L->heapbase : av_eq_(n, S("__heap_end")) ? L->heapend
-             : av_eq_(n, S("__data_end")) ? L->dataend : av_eq_(n, S("__stack_low")) ? L->dataend
-             : av_eq_(n, S("__stack_high")) ? L->heapbase : 0;
+        i64 v = 0;
+        av_wllinkdef_(L, y->name, &v);
+        return v;
     }
     av_wlobj *o = &L->objs[oi];
     av_wlsym *d = &o->syms[si];
@@ -28632,6 +28655,8 @@ static i32 av_wlglob_(av_wld *L, i32 oi, i32 si)
         av_wlobj *o = &L->objs[oi];
         if (o->syms[si].index >= o->ngimp) return o->gbase + o->syms[si].index - o->ngimp;
     }
+    if (av_eq_(y->name, S("__memory_base")) && L->membase >= 0) return L->membase;
+    if (av_eq_(y->name, S("__table_base")) && L->tabbase >= 0) return L->tabbase;
     if (!av_eq_(y->name, S("__stack_pointer"))) av_merr_(L->m, "av_link: undefined global %S", y->name);
     return 0;
 }
@@ -28651,7 +28676,9 @@ static void av_wlapply_(av_wld *L, i32 oi, av_wrel *x, u8 *p, i64 site)
     case RW_TABLE_I32: av_wlput4_(p, (u64)av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;
     case 26: av_wlput4_(p, (u64)av_wlfn_(L, oi, x->sym)); break;   // FUNCTION_INDEX_I32
     case 3: av_wpad_(p, (u32)(av_wladdr_(L, oi, x->sym) + x->add)); break;   // MEMORY_ADDR_LEB
-    case RW_MEM_SLEB: av_wspad_(p, (i32)(av_wladdr_(L, oi, x->sym) + x->add)); break;
+    case RW_MEM_SLEB: case 11:   // MEMORY_ADDR_REL_SLEB: from __memory_base, 0
+        av_wspad_(p, (i32)(av_wladdr_(L, oi, x->sym) + x->add)); break;
+    case 12: av_wspad_(p, av_wlslot_(L, av_wlfn_(L, oi, x->sym))); break;   // TABLE_INDEX_REL_SLEB: from __table_base, 0
     case RW_MEM_I32: av_wlput4_(p, (u64)(av_wladdr_(L, oi, x->sym) + x->add)); break;
     case 23: av_wlput4_(p, (u64)(av_wladdr_(L, oi, x->sym) + x->add - site)); break;   // MEMORY_ADDR_LOCREL_I32
     case RW_TYPE_LEB: av_wpad_(p, (u64)o->tmap[x->sym]); break;
@@ -28731,6 +28758,7 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     }
     av_wld L = {0};
     L.m = m;
+    L.membase = L.tabbase = -1;
     PUSH(m, L.objs, L.nobjs, L.cobjs)->name = S("the module");   // 0: the module, read last
     for (i32 k = 0; k < opt->nobjs; k++) {
         av_str b = opt->objs[k];
@@ -28866,13 +28894,16 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
                     av_putuleb_(m, &imps, (u64)t);
                     *PUSH(m, names, nnames, cnames) = y->name;
                 }
-            } else if (y->kind == WSK_DATA && !(y->flags & WSF_WEAK) && d->obj == -1) {
-                av_str n = y->name;
-                if (!av_eq_(n, S("__heap_base")) && !av_eq_(n, S("__heap_end")) && !av_eq_(n, S("__data_end"))
-                    && !av_eq_(n, S("__stack_low")) && !av_eq_(n, S("__stack_high")) && d->imp != -2) {
-                    av_merr_(m, "av_link: undefined symbol %S", n);
+            } else if (y->kind == WSK_DATA && !(y->flags & WSF_WEAK) && d->obj == -1 && d->imp != -2) {
+                i64 v;
+                if (!av_wllinkdef_(&L, y->name, &v) && !(y->name.len > 8 && !av_wcmpmem_(y->name.data, "__start_", 8))
+                    && !(y->name.len > 7 && !av_wcmpmem_(y->name.data, "__stop_", 7))) {
+                    av_merr_(m, "av_link: undefined symbol %S", y->name);
                     d->imp = -2;   // once
                 }
+            } else if (y->kind == WSK_GLOBAL && y->index < o->ngimp && d->obj == -1) {
+                if (av_eq_(y->name, S("__memory_base")) && L.membase < 0) L.membase = -3;
+                if (av_eq_(y->name, S("__table_base")) && L.tabbase < 0) L.tabbase = -3;
             }
         }
     }
@@ -28889,11 +28920,44 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
         o->gbase = L.nglob;
         L.nglob += o->ngdef;
         o->segaddr = NEW(m, o->nseg + 1, i64);
-        for (i32 i = 0; i < o->nseg; i++) {
-            i64 al = (i64)1 << o->segal[i];
-            at = (at + al - 1) & -al;
-            o->segaddr[i] = at;
-            at += o->seg[i].len;
+    }
+    if (L.membase == -3) L.membase = L.nglob++;
+    if (L.tabbase == -3) L.tabbase = L.nglob++;
+    // data: sections named as C identifiers first, each together (its
+    // __start_ and __stop_), then the rest in order
+    i32 nsegs = 0;
+    for (i32 oi = 0; oi < L.nobjs; oi++) if (L.objs[oi].live) nsegs += L.objs[oi].nseg;
+    L.sects = NEW(m, nsegs + 1, av_str);
+    L.sstart = NEW(m, nsegs + 1, i64);
+    L.sstop = NEW(m, nsegs + 1, i64);
+    for (i32 pass = 0; pass < 2; pass++) {
+        for (i32 oi = 0; oi < L.nobjs; oi++) {
+            av_wlobj *o = &L.objs[oi];
+            for (i32 i = 0; o->live && i < o->nseg; i++) {
+                av_str sn = o->segname[i];
+                b32 named = sn.len && sn.data[0] != '.';
+                if (named != !pass || (named && o->segaddr[i])) continue;
+                i32 k = L.nsects;
+                if (named) {
+                    k = 0;
+                    while (k < L.nsects && !av_eq_(L.sects[k], sn)) k++;
+                    if (k < L.nsects) continue;   // placed with its first
+                    L.sects[L.nsects] = sn;
+                    L.sstart[L.nsects++] = -1;
+                }
+                for (i32 oj = oi; oj < L.nobjs; oj++) {   // the segment, or all of its section
+                    av_wlobj *q = &L.objs[oj];
+                    for (i32 j = oj == oi ? i : 0; q->live && j < q->nseg; j++) {
+                        if (named ? !av_eq_(q->segname[j], sn) : oj != oi || j != i) continue;
+                        i64 al = (i64)1 << q->segal[j];
+                        at = (at + al - 1) & -al;
+                        q->segaddr[j] = at;
+                        if (named && L.sstart[k] < 0) L.sstart[k] = at;
+                        at += q->seg[j].len;
+                        if (named) L.sstop[k] = at;
+                    }
+                }
+            }
         }
     }
     L.ctorfn = L.nfn++;
@@ -29035,6 +29099,10 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     for (i32 oi = 0; oi < L.nobjs; oi++) {
         av_wlobj *o = &L.objs[oi];
         for (i32 i = 0; o->live && i < o->ngdef; i++) av_put_(m, &b, o->gdef[i].data, o->gdef[i].len);
+    }
+    for (i32 k = 0; k < (L.membase >= 0) + (L.tabbase >= 0); k++) {   // __memory_base, __table_base: 0
+        av_put1_(m, &b, WT_I32); av_put1_(m, &b, 0);
+        av_put1_(m, &b, 0x41); av_put1_(m, &b, 0); av_put1_(m, &b, 0x0b);
     }
     av_wsec_(m, &out, 6, &b);
     // exports: memory, the table, the entry, those marked (av_wasmexport),
