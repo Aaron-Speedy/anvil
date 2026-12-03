@@ -341,7 +341,8 @@ kernel32, winpthreads, libgcc, and `-l` ones); `-shared` makes a DLL:
 With `-target wasm32-wasi` (or `wasm32-wasip1`, `wasm32-unknown-wasi`) it
 makes WebAssembly modules for WASI: wasi-libc's headers and clang's wasm32
 macros (`--sysroot` or `AVCC_WASI_SYSROOT`), objects for `wasm-ld`, and
-programs linked by `wasm-ld` with wasi-libc and compiler-rt's builtins.
+programs linked by anvil's own linker (`av_link`; `-fuse-ld=wasm-ld` for
+wasm-ld) with wasi-libc and compiler-rt's builtins.
 They run under node, wasmtime or a browser's WASI shim:
 
     ./avcc -target wasm32-wasi --sysroot=$WASI_SYSROOT -O2 -o prog.wasm prog.c
@@ -372,7 +373,7 @@ They run under node, wasmtime or a browser's WASI shim:
 - On WebAssembly: `long double` is `double` (clang's is IEEE quad, 16
   bytes: they disagree on it across a call, and wasi-libc's `%Lf` reads
   quad); setjmp and longjmp need the exception handling proposal and
-  wasm-ld (`av_link` refuses them); a struct holding only an `__int128`
+  wasi-libc's libsetjmp; a struct holding only an `__int128`
   is not passed as clang passes it (an error); no JIT, `AV_F80`, inline
   assembly, vector values or threads.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX

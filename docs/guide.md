@@ -483,8 +483,8 @@ the module with the relocatable objects in `objs` (from `av_object`,
 avcc `-c` or clang `-c`) and archives of them, as wasm-ld does: symbols
 resolved across them all, data and the function table merged, archive
 members (wasi-libc's `libc.a`, say) pulled in as they define what is
-still undefined. Objects using exceptions or setjmp, thread-local data
-or position-independent code need wasm-ld. It exports
+still undefined, tags (setjmp's) included. Objects with thread-local
+data or position-independent code need wasm-ld. It exports
 the memory (`wasmmaxpages` caps its growth), the function table as
 `__indirect_function_table` (a function's address is its index there,
 so the host calls it with `table.get(p)(...)`), the entry, and has a
@@ -518,8 +518,8 @@ setjmp and longjmp, called by those names, are lowered as clang's
 setjmp records its site in the `jmp_buf` through wasi-libc's
 `__wasm_setjmp`, longjmp throws the `__c_longjmp` tag, and the function
 that called setjmp catches it and resumes after that site. Locals keep
-their latest values, as volatile ones do. Such code needs `wasm-ld` and
-wasi-libc's `-lsetjmp`; `av_link` refuses it.
+their latest values, as volatile ones do. Such code needs wasi-libc's
+`libsetjmp.a`, linked by `av_link` or by `wasm-ld` with `-lsetjmp`.
 
 Limits: no JIT, no `AV_F80`, no inline assembly, no vector values or
 `av_x86`, no `av_listing`; thread-locals are ordinary data (one

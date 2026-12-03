@@ -299,8 +299,8 @@ void av_pic(av_module *, int32_t on);
 // exceptions): setjmp records its site in the jmp_buf through wasi-libc's
 // __wasm_setjmp, longjmp throws the __c_longjmp tag, and a function that
 // calls setjmp catches it and resumes after the site; its locals keep
-// their latest values. Such objects need wasm-ld and -lsetjmp (av_link
-// refuses them). A static chain (av_chain, av_callc) is an extra i32
+// their latest values. Such objects need wasi-libc's libsetjmp (av_link
+// or wasm-ld with -lsetjmp). A static chain (av_chain, av_callc) is an extra i32
 // parameter after the named ones. Calls to __builtin_wasm_memory_size(0)
 // and __builtin_wasm_memory_grow(0, pages), left undefined, are
 // memory.size and memory.grow; av_link defines __data_end, __heap_base
@@ -867,9 +867,9 @@ av_str av_listing(av_arena *, av_module *, av_str obj);
 // wasm32: a whole WebAssembly module exporting memory, of the module and
 // any relocatable wasm objects and ar archives of them given (from avcc
 // -c or clang, linked as wasm-ld links them; archive members are pulled
-// in as they define what is still undefined). Not linkable: objects using
-// exceptions or setjmp (tags), thread-local data, or position-independent
-// code (wasm-ld links those). A program gets the built-in WASI _start
+// in as they define what is still undefined; tags, for setjmp and
+// exceptions, too). Not linkable: thread-local data and position-
+// independent code (wasm-ld links those). A program gets the built-in WASI _start
 // (__wasm_call_ctors, which the linker makes to run every object's
 // constructors by priority; main, the module's or an object's, with
 // args_get's argc and argv; proc_exit) unless an object defines _start
@@ -916,6 +916,11 @@ typedef struct {
     // initial size).
     int64_t       wasmstack;
     int32_t       wasmmaxpages;
+    // wasm32: keep everything linked in, used or not (1.1); 0 leaves out
+    // what nothing kept refers to, as wasm-ld's --gc-sections does.
+    // For debugging, and for hosts that call functions by table index:
+    // every defined function then has a table slot.
+    int32_t       wasmkeepall;
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -28244,6 +28249,9 @@ typedef struct {
     av_str   *fmod, *ffld;         // functions: imports' module and field
     i32      *ftype;               // functions' types, imports first
     av_str   *gfld;                // imported globals' fields
+    i32       ntimp, ntag, tbase;  // tags: imported, all; the output index of its first defined one
+    av_str   *tfld;                // imported tags' fields
+    i32      *ttype;               // tags' types, imports first
     i32       ngdef;
     av_str   *gdef;                // defined globals: type, mutability, initializer
     av_str    code;                // the code section's payload
@@ -28286,7 +28294,7 @@ typedef struct {
     av_wlg    *gs;    i32 ngs, cgs;
     i32       *ht;    i32 cap;      // name -> global symbol + 1
     av_str    *types; i32 ntypes, ctypes;
-    i32        nimp, nfn, ctorfn, nglob;
+    i32        nimp, nfn, ctorfn, nglob, ntag;
     i32       *stubs;  i32 nstubs, cstubs, stubfn;   // undefined weak functions' types; the first's index
     i32       *slot;                // function -> its table slot (0: none)
     i32       *tab;   i32 ntab;     // the table, from slot 1
@@ -28389,11 +28397,12 @@ static b32 av_wllinking_(av_wld *L, av_wlobj *o, av_wrd *r)   // the linking sec
                     else if (y->kind == WSK_FUNC && y->index < o->nfimp) y->name = o->ffld[y->index];
                     else if (y->kind == WSK_GLOBAL && y->index < o->ngimp) y->name = o->gfld[y->index];
                     else if (y->kind == WSK_TABLE) y->name = S("__indirect_function_table");
+                    else if (y->kind == WSK_TAG && y->index < o->ntimp) y->name = o->tfld[y->index];
+                    if (y->kind == WSK_TAG && (y->index < 0 || y->index >= o->ntag || undef != (y->index < o->ntimp))) return 0;
                     if (y->kind == WSK_FUNC && (y->index < 0 || y->index >= o->nfn)) return 0;
                     if (y->kind == WSK_GLOBAL && (y->index < 0 || y->index >= o->ngimp + o->ngdef)) return 0;
                     if (y->kind == WSK_FUNC && undef != (y->index < o->nfimp)) return 0;
                 }
-                if (y->kind == WSK_TAG) o->unsup = "exceptions and setjmp need wasm-ld (they use tags)";
             }
         } else if (id == 5) {   // segments
             u64 n = av_wrdu_(&s);
@@ -28453,6 +28462,8 @@ static b32 av_wlread_(av_wld *L, av_wlobj *o, av_str bytes)
             o->ffld = NEW(m, (iz)n, av_str);
             o->ftype = NEW(m, (iz)n, i32);
             o->gfld = NEW(m, (iz)n, av_str);
+            o->tfld = NEW(m, (iz)n, av_str);
+            o->ttype = NEW(m, (iz)n, i32);
             for (u64 i = 0; i < n && !s.bad; i++) {
                 av_str mod = av_wrdname_(&s), fld = av_wrdname_(&s);
                 u8 kind = av_wrd1_(&s);
@@ -28469,15 +28480,16 @@ static b32 av_wlread_(av_wld *L, av_wlobj *o, av_str bytes)
                     av_wrd1_(&s);
                     av_wrd1_(&s);
                     o->gfld[o->ngimp++] = fld;
-                } else if (kind == 4) {
+                } else if (kind == 4) {   // a tag (longjmp's __c_longjmp)
                     av_wrd1_(&s);
-                    av_wrdu_(&s);
-                    o->unsup = "exceptions and setjmp need wasm-ld (they use tags)";
+                    o->tfld[o->ntimp] = fld;
+                    o->ttype[o->ntimp++] = (i32)av_wrdu_(&s);
                 } else {
                     s.bad = 1;
                 }
             }
             o->nfn = o->nfimp;
+            o->ntag = o->ntimp;
         } else if (id == 3) {   // functions
             u64 n = av_wrdu_(&s);
             if (n > (u64)s.n) { s.bad = 1; break; }
@@ -28546,8 +28558,17 @@ static b32 av_wlread_(av_wld *L, av_wlobj *o, av_str bytes)
         } else if (id == 8) {
             av_merr_(m, "av_link: %S is a linked module, not an object", o->name);
             return 0;
-        } else if (id == 13) {
-            o->unsup = "exceptions and setjmp need wasm-ld (they use tags)";
+        } else if (id == 13) {   // tags: imports first, as functions
+            u64 n = av_wrdu_(&s);
+            if (n > (u64)s.n) { s.bad = 1; break; }
+            i32 *t = NEW(m, o->ntimp + (iz)n + 1, i32);
+            for (i32 i = 0; i < o->ntimp; i++) t[i] = o->ttype[i];
+            for (u64 i = 0; i < n && !s.bad; i++) {
+                if (av_wrd1_(&s)) s.bad = 1;   // attribute 0: an exception
+                t[o->ntimp + (i32)i] = (i32)av_wrdu_(&s);
+            }
+            o->ttype = t;
+            o->ntag = o->ntimp + (i32)n;
         }   // 4, 5, 7, 9, 12: tables, memory, exports, elements (functions whose
             // address is taken, which the relocations give too), the data count
         if (s.bad) { r.bad = 1; break; }
@@ -28561,6 +28582,7 @@ static b32 av_wlread_(av_wld *L, av_wlobj *o, av_str bytes)
         return 0;
     }
     for (i32 i = 0; i < o->nfn; i++) if (o->ftype[i] < 0 || o->ftype[i] >= o->ntypes) return av_merr_(m, "av_link: %S: a malformed object", o->name), 0;
+    for (i32 i = 0; i < o->ntag; i++) if (o->ttype[i] < 0 || o->ttype[i] >= o->ntypes) return av_merr_(m, "av_link: %S: a malformed object", o->name), 0;
     for (i32 i = 0; i < o->nseg; i++) if (o->segfl[i] & 2) o->unsup = "thread-local data needs wasm-ld";
     o->called = NEW(m, o->nsyms + 1, u8);
     for (i32 i = 0; i < o->ncrel + o->ndrel; i++) {
@@ -28707,6 +28729,14 @@ static i64 av_wladdr_(av_wld *L, i32 oi, i32 si)
     return o->segaddr[d->index] + d->off;
 }
 
+// A tag symbol's output index.
+static i32 av_wltag_(av_wld *L, i32 oi, i32 si)
+{
+    if (!av_wldef_(L, &oi, &si)) return 0;   // an error already
+    av_wlobj *o = &L->objs[oi];
+    return o->tbase + o->syms[si].index - o->ntimp;
+}
+
 // A global symbol's output index (0: __stack_pointer).
 static i32 av_wlglob_(av_wld *L, i32 oi, i32 si)
 {
@@ -28745,6 +28775,7 @@ static void av_wlapply_(av_wld *L, i32 oi, av_wrel *x, u8 *p, i64 site)
     case RW_GLOBAL_LEB: av_wpad_(p, (u64)av_wlglob_(L, oi, x->sym)); break;
     case 13: av_wlput4_(p, (u64)av_wlglob_(L, oi, x->sym)); break;   // GLOBAL_INDEX_I32
     case RW_TABLENUM_LEB: av_wpad_(p, 0); break;
+    case RW_TAG_LEB: av_wpad_(p, (u64)av_wltag_(L, oi, x->sym)); break;
     default:
         av_merr_(L->m, "av_link: %S: relocation type %d is not supported (position-independent code needs wasm-ld)", o->name, x->type);
     }
@@ -28786,6 +28817,16 @@ static void av_wlref_(av_wld *L, av_wlwork *W, i32 oi, i32 si)
 static void av_wlgc_(av_wld *L, av_linkopts const *opt, av_str entry)
 {
     av_wlwork W = {0};
+    if (opt->wasmkeepall) {   // all of it: every function, segment and reference
+        for (i32 oi = 0; oi < L->nobjs; oi++) {
+            av_wlobj *o = &L->objs[oi];
+            if (!o->live) continue;
+            for (i32 k = 0; k < o->nfn - o->nfimp; k++) o->flive[k] = 1;
+            for (i32 i = 0; i < o->nseg; i++) o->slive[i] = 1;
+            for (i32 i = 0; i < o->nsyms; i++) o->symused[i] = 1;
+        }
+        return;
+    }
     for (i32 oi = 0; oi < L->nobjs; oi++) {
         av_wlobj *o = &L->objs[oi];
         if (!o->live) continue;
@@ -29034,6 +29075,9 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
                     av_merr_(m, "av_link: undefined symbol %S", y->name);
                     d->imp = -2;   // once
                 }
+            } else if (y->kind == WSK_TAG && d->obj == -1 && d->imp != -2) {
+                av_merr_(m, "av_link: undefined tag %S (setjmp and longjmp need wasi-libc's libsetjmp)", y->name);
+                d->imp = -2;
             } else if (y->kind == WSK_GLOBAL && y->index < o->ngimp && d->obj == -1) {
                 if (av_eq_(y->name, S("__memory_base")) && L.membase < 0) L.membase = -3;
                 if (av_eq_(y->name, S("__table_base")) && L.tabbase < 0) L.tabbase = -3;
@@ -29051,6 +29095,8 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
         for (i32 k = 0; k < o->nfn - o->nfimp; k++) o->fnew[k] = o->flive[k] ? L.nfn++ : -1;
         o->gbase = L.nglob;
         L.nglob += o->ngdef;
+        o->tbase = L.ntag;
+        L.ntag += o->ntag - o->ntimp;
         o->segaddr = NEW(m, o->nseg + 1, i64);
     }
     if (L.membase == -3) L.membase = L.nglob++;
@@ -29175,6 +29221,7 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
         }
     }
     if (m->errors) return none;
+    if (opt->wasmkeepall) for (i32 fn = L.nimp; fn < L.nfn; fn++) av_wlslot_(&L, fn);   // every function in the table
     // the module's sections
     av_buf out = {0}, b = {0};
     av_putle_(m, &out, 0x6d736100, 4);
@@ -29214,6 +29261,18 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_put1_(m, &b, opt->wasmmaxpages ? 1 : 0); av_putuleb_(m, &b, (u64)pages);
     if (opt->wasmmaxpages) av_putuleb_(m, &b, (u64)opt->wasmmaxpages);
     av_wsec_(m, &out, 5, &b);
+    if (L.ntag) {   // tags (longjmp's), between memory and globals
+        b.len = 0;
+        av_putuleb_(m, &b, (u64)L.ntag);
+        for (i32 oi = 0; oi < L.nobjs; oi++) {
+            av_wlobj *o = &L.objs[oi];
+            for (i32 i = o->ntimp; o->live && i < o->ntag; i++) {
+                av_put1_(m, &b, 0);
+                av_putuleb_(m, &b, (u64)o->tmap[o->ttype[i]]);
+            }
+        }
+        av_wsec_(m, &out, 13, &b);
+    }
     b.len = 0;   // __stack_pointer, then the objects' globals
     av_putuleb_(m, &b, (u64)L.nglob);
     av_put1_(m, &b, WT_I32); av_put1_(m, &b, 1);

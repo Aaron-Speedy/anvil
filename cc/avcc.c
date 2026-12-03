@@ -41,9 +41,10 @@
 // -target wasm32-wasi (wasm32-wasip1, wasm32-unknown-wasi): WebAssembly
 // modules for WASI, against wasi-libc (--sysroot, AVCC_WASI_SYSROOT;
 // default /usr/share/wasi-sysroot) with clang's predefined macros
-// (AVCC_WASMCC) and C23 unless -std says otherwise, linked by wasm-ld
-// (AVCC_WASMLD) with crt1-command.o, -lsetjmp, -lc and compiler-rt's
-// builtins (AVCC_WASMRT); -c makes wasm-ld objects. ILP32; main is named
+// (AVCC_WASMCC) and C23 unless -std says otherwise, linked by av_link
+// (-fuse-ld=wasm-ld or AVCC_WASMLD: by that linker instead;
+// -Wl,--no-gc-sections keeps unused code) with crt1-command.o, -lsetjmp,
+// -lc and compiler-rt's builtins (AVCC_WASMRT); -c makes wasm-ld objects. ILP32; main is named
 // as clang names it (__main_argc_argv, __main_void). One ABI difference
 // from clang: long double is double (8 bytes; clang's is IEEE quad, 16),
 // so code passing long double to clang-built code, or printing it with
@@ -6462,12 +6463,69 @@ static void jitfini(void) { av_jit_ctors(jitimage, 1); }
 // UCRT through libmsvcrt.a, kernel32, libgcc, -l ones), its built-in entry
 // WebAssembly: the objects to files, then wasm-ld with wasi-libc's start
 // file, libc and compiler-rt's builtins (from the sysroot)
+static char *useld;   // -fuse-ld=: an outside linker (wasm32)
+static int keepall;   // -Wl,--no-gc-sections (wasm32)
+
+// The archive -lNAME names, from the -L directories, then dir; 0 if none.
+static char *findlib(Strs *ldirs, char const *dir, char const *name)
+{
+    for (int k = 0; k <= ldirs->n; k++) {
+        char *p = fmt("%s/lib%s.a", k < ldirs->n ? ldirs->v[k] : dir, name);
+        FILE *f = fopen(p, "rb");
+        if (f) { fclose(f); return p; }
+    }
+    return 0;
+}
+
 static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *objs, int ncomp,
                     Strs *libs, Strs *ldirs, char *out, int nostart, int shared)
 {
     char const *o = out ? out : "a.out";
     char const *lib = fmt("%s/lib/wasm32-wasip1", wasiroot);
-    char *cmd = fmt("%s -m wasm32 -L'%s'", getenv("AVCC_WASMLD") ? getenv("AVCC_WASMLD") : "wasm-ld", lib);
+    char *rt = fmt("%s/libclang_rt.builtins.a", lib);
+    FILE *rf = fopen(rt, "rb");
+    if (!rf) {   // clang's own, where installed
+        rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT") ? getenv("AVCC_WASMRT") : "/usr/lib/clang");
+        rf = fopen(rt, "rb");
+    }
+    if (rf) fclose(rf);
+    else rt = 0;
+    char *ld = useld ? useld : getenv("AVCC_WASMLD");
+    if (!ld) {   // anvil's linker: the start file, the objects, then the libraries
+        av_str *in = xalloc(sizeof *in * (size_t)(nob + libs->n + 8));
+        int n = 0;
+        if (!nostart && !shared) {
+            in[n] = av_readfile(aa, fmt("%s/crt1-command.o", lib));
+            if (!in[n++].data) { fprintf(stderr, "avcc: cannot read %s/crt1-command.o (--sysroot)\n", lib); return 1; }
+        }
+        for (int k = 0; k < nob; k++) in[n++] = objbytes[k];
+        for (int k = 0; k <= libs->n + 1 && !nostart; k++) {
+            char const *nm = k < libs->n ? libs->v[k] : k == libs->n ? "setjmp" : "c";
+            char *p = findlib(ldirs, lib, nm);
+            if (!p) { fprintf(stderr, "avcc: no lib%s.a\n", nm); return 1; }
+            in[n++] = av_readfile(aa, p);
+        }
+        for (int k = 0; k < libs->n && nostart; k++) {
+            char *p = findlib(ldirs, lib, libs->v[k]);
+            if (!p) { fprintf(stderr, "avcc: no lib%s.a\n", libs->v[k]); return 1; }
+            in[n++] = av_readfile(aa, p);
+        }
+        if (rt && !nostart) in[n++] = av_readfile(aa, rt);
+        av_linkopts lo = {0};
+        lo.objs = in;
+        lo.nobjs = n;
+        lo.shared = shared;
+        lo.wasmkeepall = keepall;
+        av_str w = av_link(aa, last, &lo);
+        if (!w.data) return av_printerrors(last) ? 1 : 1;
+        if (!av_writefile(o, w, 0)) {
+            fprintf(stderr, "avcc: cannot write %s\n", o);
+            return 1;
+        }
+        return 0;
+    }
+    char *cmd = fmt("%s -m wasm32 -L'%s'", ld, lib);
+    if (keepall) cmd = fmt("%s --no-gc-sections", cmd);
     if (shared) cmd = fmt("%s --no-entry --export-dynamic", cmd);
     else if (!nostart) cmd = fmt("%s '%s/crt1-command.o'", cmd, lib);
     Strs tmp = {0};
@@ -6490,13 +6548,7 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
     for (int k = 0; k < libs->n; k++) cmd = fmt("%s -l'%s'", cmd, libs->v[k]);
     if (!nostart) {
         cmd = fmt("%s -lsetjmp -lc", cmd);
-        char *rt = fmt("%s/libclang_rt.builtins.a", lib);
-        FILE *f = fopen(rt, "rb");
-        if (!f) {   // clang's own, where installed
-            rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT") ? getenv("AVCC_WASMRT") : "/usr/lib/clang");
-            f = fopen(rt, "rb");
-        }
-        if (f) { fclose(f); cmd = fmt("%s '%s'", cmd, rt); }
+        if (rt) cmd = fmt("%s '%s'", cmd, rt);
     }
     cmd = fmt("%s -o '%s'", cmd, o);
     if (getenv("AVCC_VERBOSE")) fprintf(stderr, "%s\n", cmd);
@@ -6636,12 +6688,14 @@ int main(int argc, char **argv)
             if (!found || endswith(found, ".so")) push(&libs, l);
         }
         else if (!strncmp(a, "-L", 2)) push(&ldirs, a[2] ? a + 2 : argv[++i]);
+        else if (!strncmp(a, "-fuse-ld=", 9)) useld = a + 9;
         else if (!strncmp(a, "-Wl,", 4)) {   // the linker options avcc knows
             for (char *o = a + 4; *o;) {
                 size_t n = strcspn(o, ",");
                 if (n == 11 && !strncmp(o, "--as-needed", n)) asneeded = 1;
                 if ((n == 2 && !strncmp(o, "-E", n)) || (n == 16 && !strncmp(o, "--export-dynamic", n))) rdynamic = 1;
                 if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
+                if (n == 16 && !strncmp(o, "--no-gc-sections", n)) keepall = 1;
                 if ((n == 7 && !strncmp(o, "-soname", n)) || (n == 2 && !strncmp(o, "-h", n))) {
                     o += n + (o[n] == ',');
                     n = strcspn(o, ",");

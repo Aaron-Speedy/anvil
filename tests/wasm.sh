@@ -7,9 +7,10 @@
 # CSMITH (bin/csmith, include/) $NCSMITH random programs (default 20)
 # against clang's; abigen's calling-convention tests ($NABIGEN, default 40)
 # and progen's random programs ($NPROGEN, default 20) against clang's C
-# halves. av_link links objects as well (tests/wasmld.c, a wasm-ld on it):
-# its own tests, each language test once more (L), abigen at -O2, progen
-# at -O1 and anvil as wasm. Every module must pass
+# halves. avcc links with av_link (AVCC_WASMLD=wasm-ld: with wasm-ld);
+# each language test is linked by wasm-ld once more (W), and abigen at
+# -O2, progen at -O1 and anvil as wasm link through tests/wasmld.c, a
+# wasm-ld on av_link. Every module must pass
 # WebAssembly.validate (run.mjs checks). Needs node, wasm-ld, clang and a
 # wasi-libc sysroot (AVCC_WASI_SYSROOT, with libclang_rt.builtins.a in
 # lib/wasm32-wasip1); skips when one is missing.
@@ -148,6 +149,7 @@ for o in 0 2; do
 done
 $AVCC -target wasm32-wasi -c -O2 -o $T/lc.o $T/lc.c && $T/wasmld --no-entry --export-dynamic -o $T/c.wasm $T/lc.o -L$S/lib/wasm32-wasip1 -lc $RT &&
     (cd $T && node --no-warnings lc.mjs c.wasm) 2>&1 | grep -q '^ok 1 2 3 9$' || r="$r libc-no-imports"
+$T/wasmld -api --no-gc-sections --no-entry --export-dynamic -o $T/m.wasm $T/la.o $T/lb.o 2>&1 | grep -q 'undefined symbol nodata' || r="$r keepall"
 [ -n "$r" ] || { $T/wasmld -o $T/m.wasm $T/lm1.o $T/lm2.o 2>&1 | grep -q 'main_argc_argv is defined in' &&
     $T/wasmld -api --no-entry --export-dynamic -o $T/m.wasm $T/la.o 2>&1 | grep -q "undefined symbol bump"; } || r="$r errors"
 if [ -n "$r" ]; then note "av_link objects:$r"; else pass=$((pass+1)); fi
@@ -161,10 +163,10 @@ for f in cc/tests/lang/*.c; do
     elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj
     else $CL -o $T/c.wasm $f -lc -lm $RT 2> /dev/null && run $T/c.wasm > $T/want 2>&1 || { note "$n: clang failed"; continue; }; fi
     r=""
-    for v in 0 2 L; do   # L: -O2 linked by av_link (wasmld), not wasm-ld
-        o=$v ld=wasm-ld
-        [ $v = L ] && { [ $n = setjmp ] && continue; o=2 ld=$T/wasmld; }   # setjmp's tags need wasm-ld
-        AVCC_WASMLD=$ld $AVCC -target wasm32-wasi -O$o -o $T/a.wasm $f -lm > $T/err 2>&1 && run $T/a.wasm > $T/got 2>&1 &&
+    for v in 0 2 W; do   # W: -O2 linked by wasm-ld, not av_link
+        o=$v ld=
+        [ $v = W ] && o=2 ld=-fuse-ld=wasm-ld
+        $AVCC -target wasm32-wasi -O$o $ld -o $T/a.wasm $f -lm > $T/err 2>&1 && run $T/a.wasm > $T/got 2>&1 &&
             cmp -s $T/want $T/got || { r="$r O$v"; head -3 $T/err; }
     done
     if [ -n "$r" ]; then note "$n:$r"; else pass=$((pass+1)); fi

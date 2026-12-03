@@ -1,8 +1,8 @@
 // av_link as wasm-ld (tests/wasm.sh): wasmld [-api] [wasm-ld options] files
 // links relocatable WebAssembly objects and archives into a module, the
 // way avcc's wasm-ld command line asks (AVCC_WASMLD=wasmld): -o, -L, -l,
-// --no-entry (with --export-dynamic: a library), -e/--entry, and -m,
-// ignored. -api adds functions built with the API to the module: twice(x)
+// --no-entry (with --export-dynamic: a library), -e/--entry,
+// --no-gc-sections (wasmkeepall), and -m, ignored. -api adds functions built with the API to the module: twice(x)
 // = add(x, x), from an object; fnaddr() = bump's address, taken without
 // a call or a declaration; viaptr(x) = the call through it.
 #define ANVIL_IMPLEMENTATION
@@ -38,6 +38,7 @@ int main(int argc, char **argv)
         else if (!strncmp(s, "-L", 2) && nd < 64) dirs[nd++] = s[2] ? s + 2 : argv[++i];
         else if (!strcmp(s, "--no-entry")) noentry = 1;
         else if (!strcmp(s, "--export-dynamic")) dyn = 1;
+        else if (!strcmp(s, "--no-gc-sections")) o.wasmkeepall = 1;
         else if ((!strcmp(s, "-e") || !strcmp(s, "--entry")) && i + 1 < argc) { i++; o.entry = (av_str){argv[i], (ptrdiff_t)strlen(argv[i])}; }
         else if (!strncmp(s, "-l", 2)) {
             int k = 0;
