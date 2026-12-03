@@ -12,11 +12,13 @@ measured against the matching level of the others.
     cc/corpus/mktable.sh     the tables below, from cc/corpus/results/
 
 The scripts in `cc/corpus/projects/` say how each project is built,
-tested, compared and timed. Times are wall clock on a shared machine (an
-i5-8350U, 8 threads, with a load of 8 to 11 from other work), best of
-three: differences under about 15% are noise. The benchmark section below
-uses instruction and cycle counts from the CPU's counters, which are
-steadier.
+tested, compared and timed. The Projects tables are the 1.0 run
+(2026-12-03, avcc from gaps at 3bdc760; grep again at 0263055 after the
+fix it needed): times are wall clock on a shared machine (a Ryzen 5
+5500U, 12 threads, two make jobs, niced, with other work running), best
+of three: differences under about 15% are noise. The Speed section is
+from the optimizer phase before it and uses instruction counts from the
+CPU's counters, which are steadier.
 
 ## Speed
 
@@ -60,34 +62,34 @@ output and JIT compare a fixed workload with the gcc -O0 build.
 
 | project | build O0/O1/O2 | own tests O0 | O1 | O2 | output = gcc O0/O1/O2 | JIT = gcc O0/O1/O2 |
 |---|---|---|---|---|---|---|
-| bash | ok/ok/ok | 83 scripts, 99 diff lines | 83 scripts, 99 diff lines | 83 scripts, 99 diff lines | yes/yes/yes | - |
-| busybox | FAIL/FAIL/FAIL | - | - | - | // | - |
+| bash | ok/ok/ok | 83 scripts, 120 diff lines | 83 scripts, 120 diff lines | 83 scripts, 120 diff lines | yes/yes/yes | - |
+| busybox | ok/ok/ok | 722/914 | 722/914 | 722/914 | yes/yes/yes | - |
 | bzip2 | ok/ok/ok | 6/6 | 6/6 | 6/6 | yes/yes/yes | - |
 | chibicc | ok/ok/ok | 41/41 | 41/41 | 41/41 | yes/yes/yes | - |
 | cjson | ok/ok/ok | 21/21 | 21/21 | 21/21 | yes/yes/yes | - |
 | coremark | ok/ok/ok | 1/1 | 1/1 | 1/1 | yes/yes/yes | yes/yes/yes |
-| cpython | FAIL/FAIL/FAIL | - | - | - | // | - |
-| curl | FAIL/FAIL/FAIL | - | - | - | // | - |
+| cpython | ok/ok/ok | 15/15 | 15/15 | 15/15 | yes/yes/yes | - |
+| curl | ok/ok/ok | 20/20 | 20/20 | 20/20 | yes/yes/yes | - |
 | gawk | ok/ok/ok | ok | ok | ok | yes/yes/yes | - |
-| git | FAIL/FAIL/FAIL | - | - | - | // | - |
+| git | ok/ok/ok | 8/8 | 8/8 | 8/8 | yes/yes/yes | - |
 | grep | ok/ok/ok | 109/109 | 109/109 | 109/109 | yes/yes/yes | - |
 | libpng | ok/ok/ok | 32/32 | 32/32 | 32/32 | yes/yes/yes | - |
-| libxml2 | ok/ok/ok | 0/0 | 0/0 | 0/0 | yes/yes/yes | - |
+| libxml2 | ok/ok/ok | 7/7 | 7/7 | 7/7 | yes/yes/yes | - |
 | lmdb | ok/ok/ok | 5/5 | 5/5 | 5/5 | yes/yes/yes | - |
 | lua | ok/ok/ok | 1/1 | 1/1 | 1/1 | yes/yes/yes | yes/yes/yes |
 | lz4 | ok/ok/ok | 3/3 | 3/3 | 3/3 | yes/yes/yes | - |
-| make | ok/ok/ok | 131/132 | 131/132 | 131/132 | yes/yes/yes | - |
-| mbedtls | ok/ok/ok | 8/8 | 8/8 | 8/8 | yes/yes/NO | - |
+| make | ok/ok/ok | 133/134 | 133/134 | 133/134 | yes/yes/yes | - |
+| mbedtls | ok/ok/ok | 8/8 | 8/8 | 8/8 | yes/yes/yes | - |
 | mruby | FAIL/FAIL/FAIL | - | - | - | // | - |
 | musl | ok/ok/ok | 1/1 | 1/1 | 1/1 | yes/yes/yes | - |
 | pcre2 | ok/ok/ok | 3/3 | 3/3 | 3/3 | yes/yes/yes | - |
 | quickjs | ok/ok/ok | 9/9 | 9/9 | 9/9 | yes/yes/yes | - |
-| redis | ok/ok/ok | 0/1 | 1/1 | 1/1 | NO/yes/yes | - |
+| redis | ok/ok/ok | 0/0 | 0/0 | 0/0 | yes/yes/yes | - |
 | sed | ok/ok/ok | 58/58 | 58/58 | 58/58 | yes/yes/yes | - |
 | speedtest1 | ok/ok/ok | 1/1 | 1/1 | 1/1 | yes/yes/yes | - |
-| sqlite | ok/ok/ok | 1/1 | 1/1 | 1/1 | NO/yes/yes | NO/yes/yes |
+| sqlite | ok/ok/ok | 1/1 | 1/1 | 1/1 | yes/yes/yes | yes/yes/yes |
 | tcc | ok/ok/ok | 137/137 | 137/137 | 137/137 | yes/yes/yes | - |
-| tcl | ok/ok/ok | 47031/47032 | 0/ | 0/ | yes/yes/yes | - |
+| tcl | ok/ok/ok | 47031/47032 | 47031/47032 | 47031/47032 | yes/yes/yes | - |
 | wren | ok/ok/ok | 862/862 | 862/862 | 862/862 | yes/yes/yes | yes/yes/yes |
 | xz | ok/ok/ok | 19/19 | 19/19 | 19/19 | yes/yes/yes | - |
 | zlib | ok/ok/ok | 1/1 | 1/1 | 1/1 | yes/yes/yes | - |
@@ -101,38 +103,38 @@ is faster).
 
 | project | avcc O0 | O1 | O2 | vs gcc O0 | vs gcc O1 | vs gcc O2 | vs clang O1 | vs clang O2 | avcc O2/O1 |
 |---|---|---|---|---|---|---|---|---|---|
-| bash | 9548 | 7279 | 8659 | 0.86 | 1.16 | 1.32 | 1.11 | 1.69 | 1.19 |
-| busybox | - | - | - | - | - | - | - | - | - |
-| bzip2 | 652 | 584 | 499 | 0.72 | 1.74 | 1.53 | 1.30 | 1.23 | 0.85 |
-| chibicc | 1468 | 1249 | 1229 | 1.08 | 1.13 | 1.20 | 1.12 | 1.22 | 0.98 |
-| cjson | 91 | 86 | 77 | 1.34 | 1.04 | 0.96 | 1.01 | 0.92 | 0.90 |
-| coremark | 4158 | 2301 | 2904 | 0.86 | 1.38 | 2.23 | 2.16 | 2.32 | 1.26 |
-| cpython | - | - | - | - | - | - | - | - | - |
-| curl | - | - | - | - | - | - | - | - | - |
-| gawk | 2507 | 1778 | 1630 | 0.67 | 1.23 | 1.11 | 1.19 | 1.02 | 0.92 |
-| git | - | - | - | - | - | - | - | - | - |
-| grep | 190 | 141 | 174 | 1.10 | 1.45 | 1.79 | 1.47 | 1.96 | 1.23 |
-| libpng | 1672 | 1716 | 1544 | 0.89 | 1.24 | 1.10 | 1.20 | 1.03 | 0.90 |
-| libxml2 | 140 | 103 | 102 | 1.08 | 1.18 | 1.21 | 1.27 | 1.23 | 0.99 |
-| lmdb | 109 | 97 | 80 | 1.91 | 1.23 | 1.00 | 1.28 | 0.95 | 0.82 |
-| lua | 1112 | 684 | 621 | 1.27 | 1.01 | 1.11 | 1.43 | 1.16 | 0.91 |
-| lz4 | 650 | 331 | 557 | 0.86 | 1.22 | 2.25 | 1.15 | 2.28 | 1.68 |
-| make | 2583 | 2582 | 2459 | 1.19 | 1.26 | 1.21 | 1.25 | 1.20 | 0.95 |
-| mbedtls | 106403 | 106190 | 102109 | 1.00 | 1.02 | 0.96 | - | - | 0.96 |
+| bash | 5937 | 4895 | 4626 | 1.04 | 1.23 | 1.29 | 1.31 | 1.25 | 0.95 |
+| busybox | 2033 | 1712 | 1740 | 0.99 | 1.10 | 1.12 | 1.15 | 1.15 | 1.02 |
+| bzip2 | 318 | 260 | 265 | 0.61 | 1.27 | 1.37 | 1.30 | 1.26 | 1.02 |
+| chibicc | 1078 | 1018 | 993 | 1.01 | 1.06 | 1.05 | 1.02 | 1.11 | 0.98 |
+| cjson | 49 | 49 | 52 | 0.82 | 0.84 | 0.91 | 0.83 | 0.88 | 1.06 |
+| coremark | 1716 | 853 | 870 | 0.67 | 1.00 | 1.26 | 1.15 | 1.44 | 1.02 |
+| cpython | 566 | 306 | 312 | 0.99 | 1.21 | 1.43 | 1.26 | 1.26 | 1.02 |
+| curl | 42 | 41 | 41 | 1.02 | 1.05 | 0.82 | 1.05 | 1.02 | 1.00 |
+| gawk | 1853 | 1737 | 1556 | 0.68 | 1.67 | 1.58 | 1.44 | 1.32 | 0.90 |
+| git | 7043 | 6935 | 6861 | 1.02 | 1.00 | 1.00 | 0.98 | 0.97 | 0.99 |
+| grep | 51 | 47 | 47 | 0.91 | 0.92 | 1.07 | 1.00 | 1.07 | 1.00 |
+| libpng | 1094 | 1045 | 1019 | 0.90 | 1.07 | 1.08 | 1.08 | 1.07 | 0.98 |
+| libxml2 | 87 | 76 | 80 | 0.94 | 1.03 | 1.14 | 1.04 | 1.18 | 1.05 |
+| lmdb | 801 | 812 | 833 | 0.98 | 1.00 | 1.01 | 0.98 | 1.08 | 1.03 |
+| lua | 545 | 485 | 504 | 0.88 | 1.13 | 1.18 | 1.16 | 1.28 | 1.04 |
+| lz4 | 293 | 143 | 127 | 0.99 | 1.19 | 1.08 | 1.15 | 1.09 | 0.89 |
+| make | 1748 | 1732 | 1564 | 0.93 | 0.96 | 0.88 | 0.98 | 0.89 | 0.90 |
+| mbedtls | 101342 | 101366 | 100892 | 0.99 | 1.01 | 0.99 | 1.01 | 1.00 | 1.00 |
 | mruby | - | - | - | - | - | - | - | - | - |
-| musl | 271 | 229 | 230 | 1.57 | 1.80 | 1.81 | 1.78 | 1.81 | 1.00 |
-| pcre2 | 298 | 265 | 261 | 0.73 | 1.15 | 1.20 | 1.23 | 1.17 | 0.98 |
-| quickjs | 141015 | 128285 | 125660 | 1.14 | 1.20 | 1.16 | 1.14 | 1.09 | 0.98 |
-| redis | 1024 | 1008 | 12245 | 0.08 | - | - | 0.08 | 0.49 | 12.15 |
-| sed | 3891 | 3700 | 3143 | 1.22 | 1.23 | 1.01 | 1.00 | 0.86 | 0.85 |
-| speedtest1 | 2100 | 1891 | 1573 | 0.68 | 1.91 | 2.25 | 1.63 | 1.49 | 0.83 |
-| sqlite | 641 | 484 | 465 | 0.42 | 1.40 | 1.57 | 1.51 | 1.52 | 0.96 |
-| tcc | 434 | 374 | 358 | 0.81 | 1.18 | 1.19 | 1.14 | 1.10 | 0.96 |
-| tcl | 372 | 268 | 252 | 0.65 | 1.40 | 1.43 | 1.44 | 1.35 | 0.94 |
-| wren | 2539 | 1786 | 1813 | 1.31 | 1.76 | 2.11 | 2.19 | 2.00 | 1.02 |
-| xz | 1365 | 745 | 746 | 1.43 | 1.72 | 1.83 | 1.70 | 1.89 | 1.00 |
-| zlib | 1327 | 1187 | 1260 | 0.66 | 1.10 | 1.24 | 1.26 | 1.36 | 1.06 |
-| zstd | 872 | 322 | 300 | 1.36 | 1.82 | 2.05 | 2.03 | 1.85 | 0.93 |
+| musl | 136 | 156 | 120 | 0.94 | 1.34 | 1.03 | 1.43 | 1.01 | 0.77 |
+| pcre2 | 153 | 142 | 166 | 0.72 | 0.87 | 1.22 | 1.16 | 1.42 | 1.17 |
+| quickjs | 113032 | 114943 | 114219 | 0.97 | 0.95 | 0.96 | 1.04 | 0.98 | 0.99 |
+| redis | 4754 | 4743 | 4693 | 1.00 | 1.01 | 1.01 | 1.01 | 0.99 | 0.99 |
+| sed | 1175 | 1124 | 1101 | 1.01 | 1.05 | 1.04 | 1.06 | 1.05 | 0.98 |
+| speedtest1 | 776 | 587 | 589 | 0.59 | 1.10 | 1.28 | 1.20 | 1.16 | 1.00 |
+| sqlite | 418 | 347 | 329 | 0.54 | 1.18 | 1.42 | 1.34 | 1.20 | 0.95 |
+| tcc | 270 | 236 | 230 | 0.85 | 1.11 | 1.22 | 1.18 | 1.19 | 0.97 |
+| tcl | 228 | 194 | 193 | 0.62 | 1.16 | 1.28 | 1.15 | 1.20 | 0.99 |
+| wren | 1458 | 996 | 857 | 1.05 | 1.20 | 1.23 | 1.48 | 1.28 | 0.86 |
+| xz | 611 | 410 | 394 | 0.88 | 1.11 | 1.13 | 1.15 | 1.10 | 0.96 |
+| zlib | 738 | 554 | 547 | 0.75 | 1.12 | 1.11 | 1.09 | 1.12 | 0.99 |
+| zstd | 520 | 249 | 241 | 1.29 | 1.95 | 1.77 | 1.90 | 1.77 | 0.97 |
 
 ### Compile time
 
@@ -141,40 +143,46 @@ one), then avcc's time divided by gcc's and clang's at the same level.
 
 | project | avcc O0 | O1 | O2 | vs gcc O0 | vs gcc O1 | vs gcc O2 | vs clang O1 | vs clang O2 |
 |---|---|---|---|---|---|---|---|---|
-| bash | 39727 | 56821 | 32508 | 0.98 | 1.41 | 0.74 | 1.20 | 0.37 |
-| busybox | 12066 | 11708 | 10444 | 0.32 | 0.24 | 0.21 | 0.23 | 0.20 |
-| bzip2 | 179 | 242 | 241 | 0.37 | 0.19 | 0.08 | 0.18 | 0.11 |
-| chibicc | 187 | 194 | 199 | 0.37 | 0.17 | 0.09 | 0.21 | 0.19 |
-| cjson | 4252 | 3763 | 4169 | 0.34 | 0.12 | 0.08 | 0.11 | 0.13 |
-| coremark | 105 | 118 | 120 | 0.27 | 0.18 | 0.10 | 0.15 | 0.14 |
-| cpython | 19318 | 18711 | 21929 | 0.31 | 0.01 | 0.26 | 0.28 | 0.26 |
-| curl | 3597 | 6120 | 4224 | 0.11 | 0.17 | 0.10 | 0.16 | 0.09 |
-| gawk | 9354 | 10577 | 10380 | 0.86 | 0.73 | 0.51 | 0.64 | 0.58 |
-| git | 2591 | 2412 | 2510 | 0.65 | 0.46 | 0.33 | 0.05 | 0.05 |
-| grep | 29560 | 30795 | 27317 | 1.03 | 0.90 | 0.77 | 0.71 | 0.65 |
-| libpng | 6086 | 6124 | 6104 | 0.89 | 0.81 | 0.51 | 0.60 | 0.54 |
-| libxml2 | 6108 | 6137 | 6190 | 0.70 | 0.36 | 0.24 | 0.37 | 0.34 |
-| lmdb | 427 | 428 | 473 | 0.26 | 0.10 | 0.04 | 0.09 | 0.10 |
-| lua | 1067 | 967 | 858 | 0.32 | 0.13 | 0.06 | 0.13 | 0.12 |
-| lz4 | 507 | 711 | 615 | 0.23 | 0.17 | 0.08 | 0.30 | 0.16 |
-| make | 8274 | 8356 | 8173 | 1.00 | 0.76 | 0.62 | 0.47 | 0.65 |
-| mbedtls | 19165 | 21774 | 22387 | 0.56 | 0.55 | 0.27 | 0.54 | 0.58 |
-| mruby | 645 | 559 | 547 | 0.04 | 0.02 | 0.01 | 0.02 | 0.02 |
-| musl | 17006 | 15902 | 19223 | 0.95 | 0.87 | 0.80 | 0.57 | 0.82 |
-| pcre2 | 6075 | 6169 | 6020 | 0.91 | 0.49 | 0.38 | 0.51 | 0.47 |
-| quickjs | 961 | 1185 | 1579 | 0.13 | 0.05 | 0.03 | 0.05 | 0.04 |
-| redis | 26749 | 36629 | 21841 | 0.88 | 0.48 | 0.40 | 0.56 | 0.28 |
-| sed | 29040 | 25207 | 25143 | 1.12 | 0.81 | 0.83 | 0.65 | 0.58 |
-| speedtest1 | 1282 | 1740 | 2784 | 0.15 | 0.07 | 0.04 | 0.06 | 0.07 |
-| sqlite | 813 | 1348 | 2209 | 0.11 | 0.06 | 0.04 | 0.06 | 0.06 |
-| tcc | 1580 | 1191 | 1205 | 0.93 | 0.32 | 0.17 | 0.31 | 0.24 |
-| tcl | 10801 | 12607 | 12645 | 0.68 | 0.48 | 0.41 | 0.47 | 0.45 |
-| wren | 505 | 573 | 605 | 0.21 | 0.17 | 0.10 | 0.19 | 0.19 |
-| xz | 14713 | 16558 | 17515 | 1.02 | 1.07 | 0.91 | 0.77 | 0.88 |
-| zlib | 894 | 809 | 637 | 0.37 | 0.11 | 0.06 | 0.17 | 0.12 |
-| zstd | 1830 | 2248 | 1751 | 0.30 | 0.15 | 0.06 | 0.23 | 0.14 |
+| bash | 26484 | 26193 | 27003 | 0.97 | 0.80 | 0.67 | 0.61 | 0.64 |
+| busybox | 32803 | 32598 | 32975 | 0.97 | 0.79 | 0.67 | 0.68 | 0.62 |
+| bzip2 | 205 | 217 | 228 | 0.57 | 0.24 | 0.12 | 0.24 | 0.15 |
+| chibicc | 223 | 228 | 244 | 0.48 | 0.22 | 0.14 | 0.22 | 0.21 |
+| cjson | 2282 | 2521 | 2761 | 0.29 | 0.15 | 0.09 | 0.14 | 0.14 |
+| coremark | 67 | 81 | 82 | 0.30 | 0.22 | 0.13 | 0.17 | 0.14 |
+| cpython | 52836 | 48485 | 47113 | 0.78 | 0.57 | 0.40 | 0.51 | 0.47 |
+| curl | 30606 | 30701 | 31011 | 0.96 | 0.89 | 0.81 | 0.71 | 0.66 |
+| gawk | 8723 | 8708 | 8714 | 0.86 | 0.62 | 0.49 | 0.50 | 0.49 |
+| git | 19954 | 20716 | 21670 | 0.70 | 0.44 | 0.31 | 0.39 | 0.38 |
+| grep | 27639 | 27820 | 27271 | 1.02 | 0.99 | 0.91 | 0.76 | 0.73 |
+| libpng | 5075 | 4918 | 4862 | 0.90 | 0.66 | 0.43 | 0.54 | 0.48 |
+| libxml2 | 6061 | 6207 | 6065 | 0.67 | 0.42 | 0.27 | 0.40 | 0.38 |
+| lmdb | 214 | 230 | 235 | 0.40 | 0.17 | 0.10 | 0.19 | 0.17 |
+| lua | 551 | 672 | 703 | 0.22 | 0.14 | 0.08 | 0.13 | 0.13 |
+| lz4 | 370 | 481 | 548 | 0.25 | 0.15 | 0.09 | 0.19 | 0.16 |
+| make | 8757 | 8222 | 8130 | 1.07 | 0.87 | 0.75 | 0.60 | 0.60 |
+| mbedtls | 7113 | 7142 | 7393 | 0.74 | 0.49 | 0.36 | 0.50 | 0.47 |
+| mruby | 5 | 5 | 2 | 1.67 | 1.67 | 1.00 | 2.50 | 1.00 |
+| musl | 19227 | 20014 | 19597 | 1.33 | 1.18 | 0.98 | 0.81 | 0.77 |
+| pcre2 | 5664 | 5560 | 5570 | 0.96 | 0.65 | 0.43 | 0.60 | 0.56 |
+| quickjs | 431 | 681 | 804 | 0.14 | 0.06 | 0.03 | 0.06 | 0.06 |
+| redis | 8236 | 8748 | 9080 | 0.71 | 0.45 | 0.32 | 0.48 | 0.46 |
+| sed | 24595 | 24638 | 25048 | 0.97 | 0.97 | 0.95 | 0.72 | 0.73 |
+| speedtest1 | 458 | 606 | 885 | 0.12 | 0.05 | 0.03 | 0.04 | 0.05 |
+| sqlite | 541 | 826 | 1104 | 0.11 | 0.06 | 0.03 | 0.05 | 0.05 |
+| tcc | 868 | 869 | 903 | 0.66 | 0.32 | 0.18 | 0.29 | 0.26 |
+| tcl | 11384 | 11393 | 11391 | 0.87 | 0.58 | 0.41 | 0.53 | 0.50 |
+| wren | 375 | 421 | 451 | 0.28 | 0.19 | 0.13 | 0.18 | 0.17 |
+| xz | 13421 | 13400 | 13366 | 1.01 | 0.89 | 0.83 | 0.75 | 0.73 |
+| zlib | 439 | 525 | 542 | 0.27 | 0.18 | 0.11 | 0.17 | 0.15 |
+| zstd | 1628 | 1799 | 1983 | 0.40 | 0.21 | 0.13 | 0.24 | 0.21 |
 
 ### Notes on the projects
+
+- mruby: not built in the 1.0 run by any compiler (the test machine has
+  no rake); it built and agreed at every level in the run before.
+- grep: the 1.0 run found glibc's `error.h` wrappers (`__builtin_va_arg_pack`,
+  inline-only) refused at every level; avcc now leaves such wrappers to
+  the external function, and grep builds, passes and agrees again.
 
 - Tcl: one test fails at every level and with gcc alike (http-4.15
   needs DNS to fail for a made-up host). load and unload tests are left
@@ -182,7 +190,7 @@ one), then avcc's time divided by gcc's and clang's at the same level.
 - bash: its test suite prints differences for some scripts with any
   compiler (locale and terminal dependent); the count is the same at all
   three levels.
-- make: one test of 132 fails at every level (a test of make's own
+- make: one test of 134 fails at every level (a test of make's own
   output timing).
 - Redis: built by one make in src/ (three top-level goals ran three makes
   that raced building deps/, which made earlier runs fail at random); its
