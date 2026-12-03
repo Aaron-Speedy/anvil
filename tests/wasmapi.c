@@ -108,6 +108,49 @@ static void more(av_module *m)
     av_fn *f = av_func(m, AV_S("ucast8"), AV_I64);
     av_val x = av_param(f, AV_I32);
     av_ret(f, av_ucast(f, AV_I64, av_cast(f, AV_I8, x)));
+    // chained(x): a static chain (av_chain, av_callc), directly and through
+    // a pointer: k = 2x, inner(x) + inner(1) = 3x + 1 + 2x
+    f = av_func(m, AV_S("inner"), AV_I32);
+    av_symflags(m, AV_S("inner"), AV_STATIC | AV_NOINLINE);
+    x = av_param(f, AV_I32);
+    av_val c = av_chain(f);
+    av_ret(f, av_add(f, x, av_load(f, AV_I32, c)));
+    f = av_func(m, AV_S("chained"), AV_I32);
+    x = av_param(f, AV_I32);
+    av_val k = av_local(f, AV_I32), fp = av_var(f, AV_PTR);
+    av_store(f, k, av_mul(f, x, av_int(f, AV_I32, 2)));
+    av_set(f, fp, av_sym(f, AV_S("inner")));
+    av_val r1 = av_callc(f, av_sym(f, AV_S("inner")), k, AV_I32, AV_ARGS(x));
+    av_val r2 = av_callc(f, fp, k, AV_I32, AV_ARGS(av_int(f, AV_I32, 1)));
+    av_ret(f, av_add(f, r1, r2));
+    // heap(): memory.size and memory.grow by clang's builtin names, the
+    // linker's __heap_base and __heap_end; 2111 when all hold
+    f = av_func(m, AV_S("heap"), AV_I32);
+    av_val ms = av_sym(f, AV_S("__builtin_wasm_memory_size")), mg = av_sym(f, AV_S("__builtin_wasm_memory_grow"));
+    av_val old = av_call(f, ms, AV_I32, AV_ARGS(av_int(f, AV_I32, 0)));
+    av_val got = av_call(f, mg, AV_I32, AV_ARGS(av_int(f, AV_I32, 0), av_int(f, AV_I32, 2)));
+    av_val now = av_call(f, ms, AV_I32, AV_ARGS(av_int(f, AV_I32, 0)));
+    av_val hb = av_cast(f, AV_I32, av_sym(f, AV_S("__heap_base")));
+    av_val he = av_cast(f, AV_I32, av_sym(f, AV_S("__heap_end")));
+    av_store(f, av_cast(f, AV_PTR, av_sub(f, av_mul(f, now, av_int(f, AV_I32, 65536)), av_int(f, AV_I32, 4))), now);
+    av_val t = av_mul(f, av_sub(f, now, old), av_int(f, AV_I32, 1000));
+    t = av_add(f, t, av_mul(f, av_cast(f, AV_I32, av_eq(f, got, old)), av_int(f, AV_I32, 100)));
+    t = av_add(f, t, av_mul(f, av_cast(f, AV_I32, av_ge(f, hb, av_int(f, AV_I32, 1 << 20))), av_int(f, AV_I32, 10)));
+    t = av_add(f, t, av_cast(f, AV_I32, av_eq(f, he, av_mul(f, old, av_int(f, AV_I32, 65536)))));
+    av_ret(f, t);
+    // a constructor: _initialize (a library's) runs it; initd() reads 7
+    av_data *d = av_global(m, AV_S("inited"), 0);
+    av_dalign(d, 4);
+    av_dint(d, AV_I32, 0);
+    f = av_func(m, AV_S("setup"), AV_VOID);
+    av_symflags(m, AV_S("setup"), AV_STATIC);
+    av_store(f, av_sym(f, AV_S("inited")), av_int(f, AV_I32, 7));
+    av_ret(f, AV_NONE);
+    d = av_global(m, AV_S("setup_ctor"), AV_STATIC);
+    av_symsection(m, AV_S("setup_ctor"), AV_S(".init_array"));
+    av_daddr(d, AV_S("setup"), 0);
+    f = av_func(m, AV_S("initd"), AV_I32);
+    av_ret(f, av_load(f, AV_I32, av_sym(f, AV_S("inited"))));
 }
 
 static void prog(av_module *m)
