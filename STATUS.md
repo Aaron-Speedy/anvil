@@ -62,6 +62,33 @@ quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 
+### 2026-12-03 (wasm32 av_link links objects, branch wasm-ld, for Core3)
+
+av_link on wasm32 now links relocatable wasm objects and archives with
+the module, as wasm-ld does. Before, any objs was an error.
+- The module goes through av_wasmobj_ and is read back like any other
+  object, so there is one linker.
+- Supported: symbols, weak definitions, data, function table and globals
+  merged, linker-made __wasm_call_ctors, archive members pulled in as
+  needed.
+- The linker defines __heap_base, __heap_end, __data_end, __global_base,
+  __wasm_first_page_end, __stack_low/high and __start_/__stop_ for named
+  sections, plus crt1's __memory_base/__table_base (0).
+- Undefined weak functions are now null, with trap stubs, as with
+  wasm-ld. Before, they were imports.
+- Shared libraries always export _initialize.
+- No gc-sections: unused archive members' imports stay (all of
+  wasi-libc's WASI imports, for example).
+- tests/wasmld.c is a wasm-ld on top of av_link. wasm.sh uses it for its
+  object tests and as AVCC_WASMLD for each language test (L), for abigen
+  at -O2, progen at -O1, and anvil as wasm.
+- Results:
+  - wasm.sh on panel-shop-3: 343 passed, 1 failed. The failure was
+    setjmp's L variant, which needs tags (wasm-ld); it is now skipped.
+  - run.sh m18 on core-customs: only the known cross-tool failures. Its
+    wasm line ran an earlier snapshot; the fixes were then tested by the
+    wasm.sh run above.
+
 ### 2026-12-02 (optimizer performance, branch gaps-perf, for Core3)
 
 Core3 (proto/lang/NOTES.md, gaps #1 and #2) compiles straight to anvil
