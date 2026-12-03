@@ -11842,7 +11842,7 @@ static b32 av_l128ins_(av_l128 *L, av_ins *in)
         av_ins c = *in;
         c.b = start;
         c.imm = nargs;
-        if (in->sub == 1) c.scale = nnamed;
+        if (in->sub == 1) c.scale = (u8)nnamed;
         if (w32 && in->type == I) c.type = L->t128;   // the hidden pointer's slot (unused: scratch)
         i32 d = in->dst;
         if (d && TY(d) == I) {
@@ -12109,7 +12109,7 @@ static void av_lower128_(av_fn *f)
             }
             i32 l, h;
             av_lhalves_(&L, v, &l, &h);
-            f->vals[v].flags &= ~VF_PARAM;
+            f->vals[v].flags = (u8)(f->vals[v].flags & ~VF_PARAM);
             for (i32 k = 0; k < 2; k++) {
                 i32 x = av_newval_(f, AV_I64, V_REG);
                 f->vals[x].flags |= VF_PARAM;
