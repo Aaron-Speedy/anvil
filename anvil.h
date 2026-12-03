@@ -24,6 +24,15 @@
 // provides. ANVIL_HOSTED adds a malloc-backed arena, file writing, and the
 // JIT (mmap, dlsym).
 //
+// Running out of memory unwinds to the API call (see av_newarena) with
+// the C library's setjmp and longjmp, the core's only use of it. Without
+// a C library, define before the implementation either
+// ANVIL_BUILTIN_JMP, for GCC's and clang's __builtin_setjmp and
+// __builtin_longjmp (x86-64, AArch64; not WebAssembly), or all three of
+// ANVIL_JMPBUF (a type name, an array), ANVIL_SETJMP(buf) (0 when set,
+// nonzero when unwound to) and ANVIL_LONGJMP(buf) (does not return), the
+// host's own, as Shokado's skd_except.h lets its host supply them.
+//
 // Example: factorial, compiled and called in process.
 //
 //     av_arena   a = av_newarena(1 << 20);
@@ -959,8 +968,25 @@ void av_hostthreads(av_module *, int32_t n);
 //                            IMPLEMENTATION
 // ======================================================================
 #ifdef ANVIL_IMPLEMENTATION
-#include <setjmp.h>
 #include <stdarg.h>
+#if defined(ANVIL_SETJMP) || defined(ANVIL_LONGJMP) || defined(ANVIL_JMPBUF)
+#  if !defined(ANVIL_SETJMP) || !defined(ANVIL_LONGJMP) || !defined(ANVIL_JMPBUF)
+#    error "anvil: define all of ANVIL_JMPBUF, ANVIL_SETJMP and ANVIL_LONGJMP"
+#  endif
+#elif defined(ANVIL_BUILTIN_JMP)
+#  if !defined(__GNUC__) && !defined(__clang__)
+#    error "anvil: ANVIL_BUILTIN_JMP needs GCC or clang"
+#  endif
+typedef void *av_jmpbuf_[5];
+#  define ANVIL_JMPBUF     av_jmpbuf_
+#  define ANVIL_SETJMP(b)  __builtin_setjmp(b)
+#  define ANVIL_LONGJMP(b) __builtin_longjmp(b, 1)
+#else
+#  include <setjmp.h>
+#  define ANVIL_JMPBUF     jmp_buf
+#  define ANVIL_SETJMP(b)  setjmp(b)
+#  define ANVIL_LONGJMP(b) longjmp(b, 1)
+#endif
 
 // Out of memory unwinds with longjmp to the public entry point, which
 // returns at once without touching its locals, so GCC's warning that they
@@ -1266,7 +1292,7 @@ struct av_fn {
 struct av_module {
     av_arena   *arena;   // where allocation goes now: home, or an output arena
     av_arena   *home;    // the module's own (a worker copy's: its arena)
-    jmp_buf     jb;
+    ANVIL_JMPBUF jb;
     i32         nest;    // 1: the next GUARD is inside another entry point's; AV_NESTALL: all are
     b32         oom;
     b32         inplace; // changing the module itself (lowering, optimizing)
@@ -1331,7 +1357,7 @@ static void av_oom_(av_module *m)
         m->lasterr = &m->oomerr;
         m->nerrors++;
     }
-    longjmp(m->jb, 1);
+    ANVIL_LONGJMP(m->jb);
 }
 
 static void *av_new_(av_module *m, iz count, iz size, iz align)
@@ -1373,7 +1399,7 @@ enum { AV_NESTALL = 2 };
 #define GUARD(m, r) \
     if (!(m)) return r; \
     if ((m)->nest) (m)->nest &= AV_NESTALL; \
-    else { if ((m)->oom) return r; if (setjmp((m)->jb)) { (m)->nest = 0; return r; } }
+    else { if ((m)->oom) return r; if (ANVIL_SETJMP((m)->jb)) { (m)->nest = 0; return r; } }
 #define NEST(m) ((m)->nest |= 1)
 
 static av_str av_strdup_(av_module *m, av_str s)
@@ -2072,7 +2098,7 @@ av_module *av_new(av_arena *a)
     if (!m) return 0;
     m->arena = a;
     m->home = a;
-    if (setjmp(m->jb)) {
+    if (ANVIL_SETJMP(m->jb)) {
         av_reset(a, mk);
         return 0;
     }
@@ -4813,7 +4839,7 @@ av_str av_dump(av_arena *a, av_module *m)
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
     m->arena = a;
-    if (setjmp(m->jb)) {
+    if (ANVIL_SETJMP(m->jb)) {
         m->arena = save;
         av_outfail_(m, es, 1);
         return none;
@@ -15953,7 +15979,7 @@ static void av_optjob_(void *arg, i32 i, i32 w)
     av_module *wm = &P->w[w].m;
     av_fn *f = P->fns[i];
     if (wm->oom) return;
-    if (setjmp(wm->jb)) {
+    if (ANVIL_SETJMP(wm->jb)) {
         f->m = P->m;
         return;
     }
@@ -16131,7 +16157,7 @@ static void av_optall_(av_module *m)
     m->wk.run(m->wk.ctx, m->wk.nworkers, av_schedjob_, &P);
     av_pardone_(&P);
     m->once = 0;
-    if (m->oom) longjmp(m->jb, 1);
+    if (m->oom) ANVIL_LONGJMP(m->jb);
 }
 
 // Loads used once, by the next instruction, an integer operation that
@@ -19912,7 +19938,7 @@ static void av_cgjob_(void *arg, i32 i, i32 w)
     av_fn *f = P->fns[i];
     av_frag *fr = &((av_frag *)P->frag)[i];
     if (wm->oom) return;
-    if (setjmp(wm->jb)) {
+    if (ANVIL_SETJMP(wm->jb)) {
         f->m = P->m;
         return;
     }
@@ -19975,7 +20001,7 @@ static void av_cgall_(av_out *out, av_module *m)
     }
     m->wk.run(m->wk.ctx, n, av_cgjob_, &P);
     av_pardone_(&P);
-    if (m->oom) longjmp(m->jb, 1);
+    if (m->oom) ANVIL_LONGJMP(m->jb);
     if (m->errors) return;
     av_osec *text = &out->o.secs[out->stext];
     i32 rosym = out->o.secs[out->srodata].sym;
@@ -20611,7 +20637,7 @@ av_str av_object(av_arena *a, av_module *m)
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
     m->arena = a;
-    if (setjmp(m->jb)) {
+    if (ANVIL_SETJMP(m->jb)) {
         m->arena = save;
         av_outfail_(m, es, 1);
         return none;
@@ -22380,7 +22406,7 @@ av_str av_listing(av_arena *a, av_module *m, av_str obj)
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
     m->arena = a;
-    if (setjmp(m->jb)) {
+    if (ANVIL_SETJMP(m->jb)) {
         m->arena = save;
         av_outfail_(m, es, 1);
         return none;
@@ -25613,7 +25639,7 @@ av_str av_link(av_arena *a, av_module *m, av_linkopts const *opt)
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
     m->arena = a;
-    if (setjmp(m->jb)) {
+    if (ANVIL_SETJMP(m->jb)) {
         m->arena = save;
         av_outfail_(m, es, 1);
         return none;
@@ -25648,7 +25674,7 @@ av_image *av_image_new(av_arena *a, av_module *m, av_str const *objs, int32_t no
     av_errstate es = av_errsave_(m);
     av_arena *save = m->arena;
     m->arena = a;
-    if (setjmp(m->jb)) {
+    if (ANVIL_SETJMP(m->jb)) {
         m->arena = save;
         av_outfail_(m, es, 1);
         return 0;
@@ -28413,7 +28439,7 @@ static struct av_gdbentry *av_gdbregister_(av_image *L, u8 *mem)
     av_arena *save = m->arena;
     av_errstate es = av_errsave_(m);
     m->arena = &a;
-    if (setjmp(m->jb)) {   // out of memory: no registration, the module as it was
+    if (ANVIL_SETJMP(m->jb)) {   // out of memory: no registration, the module as it was
         m->arena = save;
         av_outfail_(m, es, 0);
         av_freechain(&a);

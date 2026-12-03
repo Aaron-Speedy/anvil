@@ -20,6 +20,11 @@ Added:
 - `av_linkopts.exportdynamic` (avcc `-rdynamic`) and, hosted,
   `av_hostlibs`: link options for this machine's C library as gcc
   links.
+- No C library needed by the core: `ANVIL_BUILTIN_JMP` (GCC's and
+  clang's builtin setjmp) or the host's own `ANVIL_JMPBUF`,
+  `ANVIL_SETJMP` and `ANVIL_LONGJMP` replace `<setjmp.h>`; built
+  freestanding, the core needs only the compiler's `memcpy` and
+  `memset`.
 - Out of memory: output functions change the module only in its home
   arena, so an output arena may be freed; running out there leaves the
   module usable.

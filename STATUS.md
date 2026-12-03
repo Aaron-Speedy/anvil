@@ -43,7 +43,8 @@ API 1.0
 - [ ] review anvil.h names and consistency (the docs agent lists them)
 - [x] ANVIL_VERSION_MAJOR/MINOR/PATCH, the compatibility promise (0.9.0,
       b14d00f; 1.0.0 at the tag)
-- [ ] no-libc core: setjmp-free unwinding option (Shokado's approach)
+- [x] no-libc core: ANVIL_BUILTIN_JMP or the host's ANVIL_JMPBUF/SETJMP/
+      LONGJMP (Shokado's approach); same speed as libc setjmp (sqlite3.c)
 Docs
 - [ ] reference for every public function and type; README quick start;
       guide (IR, targets, JIT, linking, threads, hosted layer); CHANGELOG

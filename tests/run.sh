@@ -32,6 +32,12 @@ for cc in gcc clang; do
         else note "$cc -std=c99 -pedantic -W...: avcc.c" ok; fi
     fi
 done
+# the core without a C library: GCC's builtin setjmp (ANVIL_BUILTIN_JMP),
+# freestanding; the compiler's memcpy, memmove, memset are all it needs
+if gcc -std=c99 -O2 -ffreestanding -fno-stack-protector -w -c -x c -DANVIL_IMPLEMENTATION -DANVIL_BUILTIN_JMP -o $T/free.o anvil.h 2>$T/err; then
+    u=$(nm -u $T/free.o | awk '{print $2}' | grep -v '^memcpy$\|^memmove$\|^memset$\|^memcmp$' | tr '\n' ' ')
+    [ -z "$u" ] && note "core without a C library (ANVIL_BUILTIN_JMP)" ok || note "core without a C library" "needs: $u"
+else note "core without a C library" "FAIL (build)"; head -5 $T/err; fi
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
 export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1
 
@@ -60,6 +66,9 @@ fi
 # and under ASan and UBSan, with allocation failure at every point
 if cc -std=c99 -O1 -g -rdynamic $SAN -w -o $T/apis tests/api.c -lm 2>/dev/null; then
     r=$($T/apis oom 2>&1); [ "$(echo "$r" | tail -1)" = "api ok" ] && note "API checks, out of memory (ASan)" ok || { note "API checks (ASan)" FAIL; echo "$r" | head -20; }
+    if [ $full = 1 ] && cc -std=c99 -O1 -g -rdynamic $SAN -DANVIL_BUILTIN_JMP -w -o $T/apib tests/api.c -lm 2>/dev/null; then
+        r=$($T/apib oom 2>&1); [ "$(echo "$r" | tail -1)" = "api ok" ] && note "API checks, out of memory, builtin setjmp" ok || { note "API checks (builtin setjmp)" FAIL; echo "$r" | head -20; }
+    fi
 else
     note "API checks (ASan)" "skipped (no sanitizers)"
 fi
