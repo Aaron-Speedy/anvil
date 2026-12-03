@@ -133,7 +133,7 @@ for f in cc/tests/lang/*.c; do
     r=""
     for v in 0 2 L; do   # L: -O2 linked by av_link (wasmld), not wasm-ld
         o=$v ld=wasm-ld
-        [ $v = L ] && o=2 ld=$T/wasmld
+        [ $v = L ] && { [ $n = setjmp ] && continue; o=2 ld=$T/wasmld; }   # setjmp's tags need wasm-ld
         AVCC_WASMLD=$ld $AVCC -target wasm32-wasi -O$o -o $T/a.wasm $f -lm > $T/err 2>&1 && run $T/a.wasm > $T/got 2>&1 &&
             cmp -s $T/want $T/got || { r="$r O$v"; head -3 $T/err; }
     done
