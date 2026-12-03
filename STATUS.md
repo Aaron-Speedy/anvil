@@ -139,6 +139,12 @@ Brayer; their bug reports come here. Installed avcc:
 new file in build/, mv over; the previous one stays as build/avcc.prev).
 
 Installed builds:
+- 2026-12-03 14:56: c5c4064 (release-1.0: anvil 1.0.0, avcc 1.1): the
+  API freeze, wasm32 ABI fixes (narrow signedness, I128), JIT
+  thread-locals of -fPIC objects, glibc's va_arg_pack wrappers (grep).
+  run.sh (m17, core-customs) passed its x86-64 Linux parts; on vigor
+  win.sh 40/0, a64.sh 40/0, avcc driver 27/0; on panel-shop-3 wasm.sh
+  343/0. build/avcc.prev is 6eb59f5.
 - 2026-12-03 10:28: 6eb59f5 (avcc 1.1): the 1.0 merges (gaps-perf,
   gaps-rel, gaps-wasm). run.sh (m10, core-customs) passed its x86-64
   Linux parts with the sanitizer and libFuzzer stages; on vigor win.sh
