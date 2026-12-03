@@ -15,7 +15,9 @@
 // With ANVIL_TARGET=aarch64: AArch64 (no long double), the C half
 // freestanding for clang (tests/a64rt.c has printf); x links any number
 // of objects. With ANVIL_TARGET=win64: Windows (COFF objects, PE executables;
-// the C half for mingw-w64 gcc).
+// the C half for mingw-w64 gcc). With ANVIL_TARGET=wasm32: a relocatable
+// object for wasm-ld beside clang --target=wasm32-wasip1's C half (long
+// double is double in anvil there, so none is generated).
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -51,7 +53,8 @@ struct T {
 
 static T types[8192];
 static int ntypes, nstructs;
-static int a64;   // AArch64: no long double
+static int a64;   // AArch64 or wasm32: no long double
+static int w32;   // wasm32: 4-byte pointers
 
 static T *scalar(int sc)
 {
@@ -75,10 +78,12 @@ static T *gentype(int depth, int allowagg)
     if (t->kind == AR) {
         t->n = 1 + (int)rnd(4);
         t->f[0] = gentype(depth + 1, rnd(3) == 0);
+        if (w32 && t->n == 1 && t->f[0]->kind == SC && t->f[0]->sc == INT128) t->f[0]->sc = LONG;
         return t;
     }
     t->n = 1 + (int)rnd(t->kind == UN ? 3 : 5);
     for (int i = 0; i < t->n; i++) t->f[i] = gentype(depth + 1, 1);
+    if (w32 && t->n == 1 && t->f[0]->kind == SC && t->f[0]->sc == INT128) t->f[0]->sc = LONG;   // anvil: not done
     return t;
 }
 
@@ -328,7 +333,7 @@ static void rec(av_fn *f, int sc, av_val v)
     av_val x;
     if (isf) x = sc != DOUBLE ? av_cast(f, AV_F64, v) : v;
     else if (sc == UINT) x = av_ucast(f, AV_I64, v);
-    else if (sc == PTR) x = av_bitcast(f, AV_I64, v);
+    else if (sc == PTR) x = w32 ? av_ucast(f, AV_I64, av_bitcast(f, AV_I32, v)) : av_bitcast(f, AV_I64, v);
     else x = av_cast(f, AV_I64, v);
     av_call(f, av_sym(f, isf ? AV_S("rec_d") : AV_S("rec_i")), AV_VOID, 1, &x);
     if (sc == INT128) {
@@ -343,7 +348,7 @@ static av_val leafconst(av_fn *f, int sc, unsigned seed)
     double dv = 0;
     constant(sc, seed, &iv, &dv);
     if (isfp(sc)) return av_float(f, avsc[sc], dv);
-    if (sc == PTR) return av_bitcast(f, AV_PTR, av_int(f, AV_I64, iv));
+    if (sc == PTR) return w32 ? av_bitcast(f, AV_PTR, av_int(f, AV_I32, iv)) : av_bitcast(f, AV_PTR, av_int(f, AV_I64, iv));
     if (sc == INT128) {
         av_val hi = av_shl(f, av_int(f, AV_I128, iv ^ 0x5555), av_int(f, AV_I128, 64));
         return av_or(f, hi, av_ucast(f, AV_I128, av_int(f, AV_I64, iv)));
@@ -415,7 +420,7 @@ static void buildav(av_module *m)
         }
         args[i] = av_load(f, avtype(m, t), p);
     }
-    av_val r = av_call(f, fn, rt, nparams, args);
+    av_val r = variadic ? av_callv(f, fn, rt, nfixed, nparams, args) : av_call(f, fn, rt, nparams, args);
     if (ret && ret->kind == SC) {
         rec(f, ret->sc, r);
     } else if (ret) {
@@ -438,7 +443,8 @@ int main(int argc, char **argv)
     rng = strtoull(argv[1], 0, 10) * 0x9e3779b97f4a7c15ull + 1;
     for (int i = 0; i < 4; i++) rnd(2);
     char const *tgt = getenv("ANVIL_TARGET");
-    a64 = tgt && !strcmp(tgt, "aarch64");
+    w32 = tgt && !strcmp(tgt, "wasm32");
+    a64 = (tgt && !strcmp(tgt, "aarch64")) || w32;
     gensig();
     char mode = argv[2][0];
     if (mode == 'c') {
@@ -449,7 +455,8 @@ int main(int argc, char **argv)
     }
     av_arena a = av_newarena(1 << 22);
     av_module *m = av_new(&a);
-    if (a64) av_target(m, AV_AARCH64);
+    if (w32) av_target(m, AV_WASM32);
+    else if (a64) av_target(m, AV_AARCH64);
     if (tgt && !strcmp(tgt, "win64")) av_target(m, AV_X86_64_WIN);
     if (getenv("ANVIL_OPT")) av_optlevel(m, atoi(getenv("ANVIL_OPT")));
     buildav(m);

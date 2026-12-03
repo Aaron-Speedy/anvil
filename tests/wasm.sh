@@ -5,7 +5,8 @@
 # (or NAME.out for avcc-only tests): avcc's language tests that are not
 # about x86 or threads; with CTS (a c-testsuite checkout) its tests; with
 # CSMITH (bin/csmith, include/) $NCSMITH random programs (default 20)
-# against clang's. Every module must pass
+# against clang's; abigen's calling-convention tests ($NABIGEN, default 40)
+# against clang's C halves. Every module must pass
 # WebAssembly.validate (run.mjs checks). Needs node, wasm-ld, clang and a
 # wasi-libc sysroot (AVCC_WASI_SYSROOT, with libclang_rt.builtins.a in
 # lib/wasm32-wasip1); skips when one is missing.
@@ -68,7 +69,7 @@ else note "API: $(head -c 200 $T/err)"; fi
 # long (switch, overflow)
 for f in cc/tests/lang/*.c; do
     n=$(basename $f .c)
-    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|int128|bitint_big|smallmem|mathops|switch|overflow) continue;; esac
+    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow) continue;; esac
     if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
     elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj
     else $CL -o $T/c.wasm $f -lc -lm $RT 2> /dev/null && run $T/c.wasm > $T/want 2>&1 || { note "$n: clang failed"; continue; }; fi
@@ -106,6 +107,25 @@ if [ -n "$CSMITH" ]; then
         i=$((i+1))
     done
 fi
+# abigen: random signatures, C (clang) and anvil calling each other both
+# ways at -O0 and -O2, every pairing printing the same ($NABIGEN seeds)
+cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c || note "abigen: build failed"
+i=1
+while [ -x $T/abigen ] && [ $i -le ${NABIGEN:-40} ]; do
+    r=""
+    ANVIL_TARGET=wasm32 $T/abigen $i c $T/b.c && $CL -O1 -c -o $T/b.o $T/b.c || r=" gen"
+    for o in 0 2; do
+        [ -n "$r" ] && break
+        ANVIL_TARGET=wasm32 ANVIL_OPT=$o $T/abigen $i o $T/a.o > $T/err 2>&1 &&
+            wasm-ld -o $T/z.wasm $S/lib/wasm32-wasip1/crt1-command.o $T/b.o $T/a.o -L$S/lib/wasm32-wasip1 -lc $RT >> $T/err 2>&1 &&
+            run $T/z.wasm > $T/out 2>&1 || { r="$r run-O$o"; break; }
+        : > $T/p1; : > $T/p2; : > $T/p3; : > $T/p4
+        awk -v d=$T 'BEGIN {n = 1} /^--$/ {n++; next} {print > (d "/p" n)}' $T/out
+        for k in 2 3 4; do cmp -s $T/p1 $T/p$k || r="$r abi$k-O$o"; done
+    done
+    if [ -n "$r" ]; then note "abigen seed $i:$r"; else pass=$((pass+1)); fi
+    i=$((i+1))
+done
 rm -rf $T
 echo "wasm tests: $pass passed ($lang language, $cts c-testsuite), $fail failed"
 [ $fail = 0 ]

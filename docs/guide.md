@@ -460,7 +460,9 @@ blocks and loops, and an irreducible function becomes a loop over a
 `br_table`. Stack objects live in linear memory below the
 `__stack_pointer` global. Aggregates are passed by reference to a copy
 (a struct of one scalar member as that scalar) and returned through a
-hidden pointer; variadic arguments are passed in a memory buffer, so a
+hidden pointer. An `I128` is passed as two `i64` (low half first) and
+returned through the hidden pointer, as clang does; a struct holding only
+an `I128` is not supported as a parameter or result there. Variadic arguments are passed in a memory buffer, so a
 call to a variadic function needs its named parameter count: `av_callv`,
 or the callee's `av_func` or `av_extern`.
 

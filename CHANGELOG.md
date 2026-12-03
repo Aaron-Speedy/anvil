@@ -49,6 +49,14 @@ Changed (the API freeze):
 
 Fixed:
 
+- wasm32: `U8` and `U16` values were read as signed (and `I8`, `I16`
+  as unsigned) of their own width by signed (unsigned) casts, division,
+  shifts and comparisons; they are their value promoted to int, as on
+  the other targets (`av_cast(I64, a U8 of 233)` gave -23).
+- wasm32: `I128` parameters and arguments (also to `__divti3` and the
+  other helpers) are two `i64` and results come through the hidden
+  pointer, as clang passes `__int128` (they were refused, or passed by
+  reference). A struct holding only an `I128` is refused there.
 - A register-allocation list overflow (values reopened in a block wrote
   past it), sanitizer findings (an out-of-bounds lane-type read, shifts
   by 64), and avcc's `max_align_t` under `-std=c99`.

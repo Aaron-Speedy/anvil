@@ -284,7 +284,9 @@ void av_pic(av_module *, int32_t on);
 // av_linkopts). Stack objects live in linear memory below the
 // __stack_pointer global. Aggregates are passed by reference to a copy
 // (a struct of one scalar member as that scalar), and returned through a
-// hidden pointer; variadic arguments are passed in memory, so calls to a
+// hidden pointer; an I128 is passed as two i64 (low first) and returned
+// through the hidden pointer (a struct holding only an I128 is not
+// supported as a parameter or result); variadic arguments are passed in memory, so calls to a
 // variadic function need its named parameter count (av_callv, or the
 // callee's av_func or av_extern). Integer values are WebAssembly i32
 // (I8 to I32, PTR) and i64 locals; control flow becomes structured
@@ -11550,9 +11552,19 @@ static i32 av_lcall_(av_l128 *L, char const *name, av_type ret, i32 n, i32 const
     i32 c = av_newval_(f, AV_PTR, V_SYM);
     f->vals[c].ref = av_intern_(f->m, av_cstr_(name));
     f->m->syms[f->vals[c].ref].used = 1;
-    GROW(f->m, f->pool, f->npool, f->cpool, f->npool + n);
+    i32 lo[4], hi[4];   // wasm32: a pair as two I64 arguments (the helpers take __int128 so)
+    for (i32 i = 0; i < n; i++) {
+        lo[i] = args[i];
+        hi[i] = 0;
+        if (f->m->target == AV_WASM32 && f->vals[args[i]].type == L->t128) av_lunpack_(L, args[i], &lo[i], &hi[i]);
+    }
+    GROW(f->m, f->pool, f->npool, f->cpool, f->npool + 2 * n);
     i32 start = f->npool;
-    for (i32 i = 0; i < n; i++) f->pool[f->npool++] = args[i];
+    for (i32 i = 0; i < n; i++) {
+        f->pool[f->npool++] = lo[i];
+        if (hi[i]) f->pool[f->npool++] = hi[i];
+    }
+    n = f->npool - start;
     i32 r = 0;
     if (av_isagg_(ret)) {
         r = av_lslot_(L);
@@ -11797,22 +11809,39 @@ static b32 av_l128ins_(av_l128 *L, av_ins *in)
         return 1;
     }
     case O_CALL: {
-        b32 any = in->dst && TY(in->dst) == I;
+        b32 any = (in->dst && TY(in->dst) == I) || (m->target == AV_WASM32 && in->type == I);
         for (i64 k = 0; k < in->imm; k++) any |= TY(f->pool[in->b + k]) == I;
         if (!any) return 0;
-        GROW(m, f->pool, f->npool, f->cpool, f->npool + (i32)in->imm);
+        b32 w32 = m->target == AV_WASM32;   // two I64 arguments there
+        i32 named = in->sub == 1 ? in->scale : (i32)in->imm, nargs = 0, nnamed = named;
+        GROW(m, f->pool, f->npool, f->cpool, f->npool + 2 * (i32)in->imm);
         i32 start = f->npool;
         for (i64 k = 0; k < in->imm; k++) {
             i32 v = (i32)f->pool[in->b + k];
             if (TY(v) == I) {
                 i32 l, h;
                 av_lhalves_(L, v, &l, &h);
-                v = av_lpack_(L, l, h);
+                if (w32 && k >= named) {
+                    av_ferr_(f, "128-bit variadic arguments are not supported on wasm32");
+                    return 1;
+                }
+                if (w32) {
+                    f->pool[f->npool++] = l;
+                    v = h;
+                    nargs++;
+                    nnamed++;
+                } else {
+                    v = av_lpack_(L, l, h);
+                }
             }
             f->pool[f->npool++] = v;
+            nargs++;
         }
         av_ins c = *in;
         c.b = start;
+        c.imm = nargs;
+        if (in->sub == 1) c.scale = nnamed;
+        if (w32 && in->type == I) c.type = L->t128;   // the hidden pointer's slot (unused: scratch)
         i32 d = in->dst;
         if (d && TY(d) == I) {
             c.dst = av_lslot_(L);
@@ -12049,7 +12078,7 @@ static void av_lower128_(av_fn *f)
     // parameters arrive as a 16-byte pair in memory or two registers
     for (i32 p = 0; p < f->nparams; p++) {
         i32 v = f->params[p];
-        if (f->vals[v].type != AV_I128) continue;
+        if (f->vals[v].type != AV_I128 || m->target == AV_WASM32) continue;
         i32 l, h;
         av_lhalves_(&L, v, &l, &h);
         L.was[v] = 1;
@@ -12061,6 +12090,33 @@ static void av_lower128_(av_fn *f)
         av_lunpack_(&L, v, &rl, &rh);
         av_lcopy_(&L, l, rl);
         av_lcopy_(&L, h, rh);
+    }
+    // wasm32 (clang's ABI): an I128 parameter is two I64 parameters, low
+    // half first; returned, it is a 16-byte pair through the hidden pointer
+    if (m->target == AV_WASM32) {
+        i32 n = 0;
+        for (i32 p = 0; p < f->nparams; p++) n += f->vals[f->params[p]].type == AV_I128 ? 2 : 1;
+        i32 *ps = NEW(m, n + 1, i32);
+        n = 0;
+        for (i32 p = 0; p < f->nparams; p++) {
+            i32 v = f->params[p];
+            if (f->vals[v].type != AV_I128) {
+                if (f->vals[v].kind == V_SLOT) f->slots[f->vals[v].ref].param = n + 1;
+                ps[n++] = v;
+                continue;
+            }
+            i32 l, h;
+            av_lhalves_(&L, v, &l, &h);
+            f->vals[v].flags &= ~VF_PARAM;
+            for (i32 k = 0; k < 2; k++) {
+                i32 x = av_newval_(f, AV_I64, V_REG);
+                f->vals[x].flags |= VF_PARAM;
+                ps[n++] = x;
+                av_lcopy_(&L, k ? h : l, x);
+            }
+        }
+        f->params = ps;
+        f->nparams = f->cparams = n;
     }
     if (f->ret == AV_I128) f->ret = L.t128;
     for (i32 i = 0; i < f->nins; i++) {
@@ -25879,6 +25935,7 @@ static av_type av_wsingle_(av_module *m, av_type t)
 // WT_* for a scalar or single element aggregate, or 1 for a reference.
 static i32 av_wpass_(av_module *m, av_type t)
 {
+    if (t == AV_I128) return 1;   // returned through the hidden pointer (as two I64 parameters: av_wfntype_)
     if (!av_isagg_(t)) return av_wt_(t);
     if (m->types[t].size == 0) return 0;
     av_type s = av_wsingle_(m, t);
@@ -25902,14 +25959,21 @@ static i32 av_wtype_(av_wout *W, u8 const *p, i32 n)
 static i32 av_wfntype_(av_wout *W, av_type ret, av_type const *ps, i32 n, b32 variadic)
 {
     av_module *m = W->m;
-    u8 *p = NEW(m, n + 8, u8);
+    u8 *p = NEW(m, 2 * n + 8, u8);
     i32 k = 0, np = 0;
     p[k++] = 0;   // params count, patched (fewer than 128: one byte)
-    if (ret == AV_F80 || ret == AV_I128) return -1;
+    // (an aggregate holding only an I128 is passed as clang passes the
+    // I128: not done)
+    if (ret == AV_F80 || (av_isagg_(ret) && av_wsingle_(m, ret) == AV_I128)) return -1;
     i32 rp = ret == AV_VOID ? 0 : av_wpass_(m, ret);
     if (rp == 1) { p[k++] = WT_I32; np++; }
     for (i32 i = 0; i < n; i++) {
-        if (ps[i] == AV_F80 || ps[i] == AV_I128) return -1;
+        if (ps[i] == AV_F80 || (av_isagg_(ps[i]) && av_wsingle_(m, ps[i]) == AV_I128)) return -1;
+        if (ps[i] == AV_I128) {   // two i64, as clang passes __int128
+            p[k++] = WT_I64; p[k++] = WT_I64;
+            np += 2;
+            continue;
+        }
         i32 a = av_wpass_(m, ps[i]);
         if (!a) continue;
         p[k++] = a == 1 ? WT_I32 : (u8)a;
@@ -26027,13 +26091,8 @@ static void av_wnorm_(av_wcg *g, av_type t)
     }
 }
 
-// Reinterpret a normalized narrow value on the stack as signed or unsigned
-// of its width.
-static void av_wsx_(av_wcg *g, av_type t)
-{
-    if (t == AV_U8) av_wb_(g, 0xc0);
-    if (t == AV_U16) av_wb_(g, 0xc1);
-}
+// A normalized narrow value on the stack as unsigned of its width (for
+// counting bits).
 static void av_wzx_(av_wcg *g, av_type t)
 {
     if (t == AV_I8) { av_wi32_(g, 0xff); av_wb_(g, 0x71); }
@@ -26248,14 +26307,10 @@ static void av_wbin_(av_wcg *g, av_ins *in)
         #undef HI
         return;
     }
-    b32 sgn = in->sub == B_DIV || in->sub == B_REM || in->sub == B_SHR;
-    b32 uns = in->sub == B_UDIV || in->sub == B_UREM || in->sub == B_USHR;
+    // narrow operands are already their value promoted to int (by their
+    // own signedness), and the operation is done on that, as elsewhere
     av_wval_(g, a, w);
-    if (sgn) av_wsx_(g, t);
-    if (uns) av_wzx_(g, t);
     av_wval_(g, b, w);
-    if ((sgn && in->sub != B_SHR) ) av_wsx_(g, t);
-    if (in->sub == B_UDIV || in->sub == B_UREM) av_wzx_(g, t);
     static const u8 op32[] = {0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76};
     if (in->sub > B_USHR) { av_werr_(g, "this integer operation"); return; }
     av_wb_(g, l ? op32[in->sub] + 0x12 : op32[in->sub]);
@@ -26432,15 +26487,9 @@ static void av_wcmp_(av_wcg *g, av_ins *in)
         }
         return;
     }
-    // integers: signedness from the comparison, width from the type
-    b32 sgn = in->sub >= AV_LT && in->sub <= AV_GE;
-    b32 uns = in->sub >= AV_ULT && in->sub <= AV_UGE;
+    // integers: signedness from the comparison, of the promoted values
     av_wval_(g, a, w);
-    if (sgn) av_wsx_(g, t);
-    if (uns) av_wzx_(g, t);
     av_wval_(g, b, w);
-    if (sgn) av_wsx_(g, t);
-    if (uns) av_wzx_(g, t);
     static const u8 io[] = {0x46, 0x47, 0x48, 0x4c, 0x4a, 0x4e, 0x49, 0x4d, 0x4b, 0x4f};
     if (in->sub > AV_UGE) { av_werr_(g, "this comparison"); return; }
     av_wb_(g, io[in->sub] + (l ? 0x0b : 0));
@@ -26471,11 +26520,10 @@ static void av_wcast_(av_wcg *g, av_ins *in)
         av_wnorm_(g, to);
         return;
     }
-    // from an integer, read as signed or unsigned: an I8 or I16 as the
-    // int it holds (so that copies between I8 and I32 stay free, as the
-    // optimizer takes them: av_ucast(I64, an I8 of -3) is 0xfffffffd)
-    if (u || from == AV_PTR) { if (from != AV_I8 && from != AV_I16) av_wzx_(g, from); }
-    else av_wsx_(g, from);
+    // from an integer, read as signed or unsigned: a narrow one as the int
+    // it holds, promoted by its own signedness (so that copies between I8
+    // and I32 stay free, as the optimizer takes them: av_ucast(I64, an I8
+    // of -3) is 0xfffffffd, av_cast(I64, a U8 of 233) is 233)
     b32 ru = u || from == AV_PTR || ((from == AV_U8 || from == AV_U16) && in->sub == K_BITS);
     if (ti) {
         static const u8 cv[2][2] = {{0xb2, 0xb4}, {0xb7, 0xb9}};   // f32/f64 from i32/i64, signed; +1 unsigned
@@ -26526,10 +26574,13 @@ static av_wsigs av_wcallsig_(av_wcg *g, av_ins *in, i32 sym)
         struct av_wsig *w = &m->wsigs[i];
         if (w->sym != sym) continue;
         s.ret = w->ret;
-        s.n = w->nparams;
-        s.ps = w->params;
         s.variadic = w->variadic;
-        s.nfixed = w->nparams;
+        s.ps = NEW(m, 2 * w->nparams + 1, av_type);
+        for (i32 k = 0; k < w->nparams; k++) {   // an I128 as the two I64 the call passes
+            if (w->params[k] == AV_I128) s.ps[s.n++] = AV_I64;
+            s.ps[s.n++] = w->params[k] == AV_I128 ? AV_I64 : w->params[k];
+        }
+        s.nfixed = s.n;
         return s;
     }
     s.ret = in->type;
@@ -26640,7 +26691,7 @@ static void av_wcall_(av_wcg *g, av_ins *in)
         return;
     }
     i32 type = av_wfntype_(g->W, s.ret, s.ps, s.n, s.variadic);
-    if (type < 0) { av_werr_(g, "a call with long double or __int128"); return; }
+    if (type < 0) { av_werr_(g, "a call with long double or a struct holding only an __int128"); return; }
     i32 nfixed = s.variadic ? s.nfixed : (i32)in->imm;
     if (!s.variadic && in->imm != s.n - s.chain) {
         av_merr_(m, "%S: call to %S with %D arguments, but it takes %d", m->syms[f->sym].name,
@@ -27589,7 +27640,7 @@ static void av_wsyms_(av_wout *W)
         x->index = W->nfn++;
         av_type *ps = av_wparamtypes_(m, f, 0);
         x->type = av_wfntype_(W, f->ret, ps, f->nparams, f->variadic);
-        if (x->type < 0) av_merr_(m, "%S: long double or __int128 parameters are not supported on wasm32", s->name);
+        if (x->type < 0) av_merr_(m, "%S: long double parameters, and structs holding only an __int128, are not supported on wasm32", s->name);
     }
     // data: a segment each (.init_array entries are constructors)
     for (av_data *d = m->datas; d; d = d->next) {
