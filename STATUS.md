@@ -62,6 +62,30 @@ quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 
+### 2026-12-03 (wasm32 av_link leaves out unused code, branch wasm-gc)
+
+av_link on wasm32 now leaves out unused code, as wasm-ld's --gc-sections
+does.
+- Roots: the entry, exports (EXPORTED; shared: the global functions of
+  the module and objs), constructors, no-strip symbols, and retained or
+  named segments.
+- Everything else is kept only if a root reaches it through relocations.
+  Unused functions, segments and imports are dropped, along with the
+  type checks and undefined-symbol errors for code that is left out.
+- Sizes:
+  - hello (printf) on wasi-libc: 26167 bytes with 45 imports before,
+    19622 bytes with 6 imports now (wasm-ld: 28962 bytes, 6 imports);
+  - the qsort/malloc/string library in wasm.sh: 18127 to 14566 bytes, no
+    imports, instantiated with {};
+  - Core3's repro: 217 bytes either way (nothing in it is unused).
+- wasi-libc's stdio needs poll_oneoff, because of its locks; wasm-ld
+  needs it too.
+- Results:
+  - 7e73a36: wasm.sh 344/0 on panel-shop-3, run.sh m19 on core-customs.
+  - The GC branch: wasm.sh 344/0, run.sh m20.
+  - Both run.sh runs failed only the usual tests core-customs lacks the
+    aarch64 and Windows tools for.
+
 ### 2026-12-03 (wasm32 av_link links objects, branch wasm-ld, for Core3)
 
 av_link on wasm32 now links relocatable wasm objects and archives with
