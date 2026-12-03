@@ -25,33 +25,39 @@ Stabilize
 - [x] merge gaps-simd (11 commits: vectors, SSE/AVX intrinsics) after
       its tests (081261e; rodata race fixed); avcc advertises SSE2 on
       x86-64 Linux (stb_image's SSE2 path)
-- [ ] x86-64 Linux, AArch64 Linux, x86-64 Windows, JIT, ELF/PE linkers,
-      threads: known gaps listed and closed or documented
+- [x] x86-64 Linux, AArch64 Linux, x86-64 Windows, JIT, ELF/PE linkers,
+      threads: known gaps listed and closed or documented (README
+      Limits; the JIT takes -fPIC objects' thread-locals, 0d3abcb)
 WebAssembly (wasm32)
-- [ ] module writer: types, imports, functions, memory, globals, data,
+- [x] module writer: types, imports, functions, memory, globals, data,
       exports, custom names; validated (node's WebAssembly.validate)
-- [ ] structured control flow from any CFG (stackifier on the dominator
+- [x] structured control flow from any CFG (stackifier on the dominator
       tree, as LLVM/Cranelift do)
-- [ ] linear-memory ABI (C's: wasm32 basic C ABI, shadow stack pointer
-      global, by-value aggregates through memory)
-- [ ] imports/exports in the API; WASI preview 1 entry (_start), avcc
+- [x] linear-memory ABI (C's: wasm32 basic C ABI, shadow stack pointer
+      global, by-value aggregates through memory); I128 and narrow
+      integers as clang (wasm-abi, 8135520 and 613eb30)
+- [x] imports/exports in the API; WASI preview 1 entry (_start), avcc
       -target wasm32-wasi runs programs under node's WASI
-- [ ] setjmp/longjmp through WASM exception handling (node has it)
-- [ ] tests: progen/abigen vs clang --target=wasm32, language tests,
-      corpus programs where feasible; anvil itself built as WASM
+- [x] setjmp/longjmp through WASM exception handling (node has it)
+- [x] tests: progen/abigen vs clang --target=wasm32, language tests,
+      anvil itself built as WASM (tests/wasm.sh: 343/0); corpus programs
+      on wasm32 not run (wasi-libc lacks what most of them need)
 API 1.0
-- [ ] review anvil.h names and consistency (the docs agent lists them)
+- [x] review anvil.h names and consistency: the freeze (ce900ab)
 - [x] ANVIL_VERSION_MAJOR/MINOR/PATCH, the compatibility promise (0.9.0,
-      b14d00f; 1.0.0 at the tag)
+      b14d00f; 1.0.0 on release-1.0, tagged when the license is decided)
 - [x] no-libc core: ANVIL_BUILTIN_JMP or the host's ANVIL_JMPBUF/SETJMP/
       LONGJMP (Shokado's approach); same speed as libc setjmp (sqlite3.c)
 Docs
-- [ ] reference for every public function and type; README quick start;
+- [x] reference for every public function and type; README quick start;
       guide (IR, targets, JIT, linking, threads, hosted layer); CHANGELOG
 Release engineering
-- [ ] one runner over all targets (qemu, wine, node), sanitizers, the
-      AFL++ API fuzzer plus allocation-failure injection; corpus results
-      recorded; clean -Wall -Wextra -pedantic C99
+- [x] one runner over all targets (tests/run.sh: qemu, wine, node stages,
+      skipped without the tools), sanitizers, the libFuzzer/AFL++ API
+      fuzzer plus allocation-failure injection; clean -Wall -Wextra
+      -Wconversion -pedantic C99 (gcc and clang)
+- [ ] corpus results recorded (CORPUS.md)
+- [ ] the license line in anvil.h (Aaron's decision), then tag v1.0.0
 
 Helpers (2026-12-02): gaps-wasm (the WebAssembly target), gaps-docs
 (reference audit, README quick start, docs/guide.md, CHANGELOG.md),

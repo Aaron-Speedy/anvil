@@ -61,26 +61,25 @@
 #ifndef ANVIL_H
 #define ANVIL_H
 
-// Version: 0.9 is the 1.0 candidate. From 1.0 on, within one major
-// version: every name declared here keeps its meaning and its value (enum
-// constants included), and code written for an earlier minor version
-// compiles and works unchanged; minor versions only add (functions, enum
-// constants, fields at the end of the option structs such as av_linkopts,
-// where zero keeps the earlier behavior: zero-initialize those, e.g. with
-// a designated initializer). Promised too, as ABIs other code relies on:
-// the calling conventions of each target, and on wasm32 the static chain
-// as a last i32 parameter, the function table exported as
-// __indirect_function_table with a function's address its index, memory
-// exported as memory, and _initialize exported by a library with
-// constructors. Not promised: the numbers behind av_type handles other
-// than the AV_ constants, the exact machine code, object bytes and layout
-// (they improve), error message text, the av_dump format, and anything
-// beyond the documented behavior (undefined behavior in the input stays
-// undefined). A patch version only fixes bugs.
-#define ANVIL_VERSION_MAJOR 0
-#define ANVIL_VERSION_MINOR 9
+// Version: within one major version (from 1.0): every name declared here
+// keeps its meaning and its value (enum constants included), and code
+// written for an earlier minor version compiles and works unchanged; minor
+// versions only add (functions, enum constants, fields at the end of the
+// option structs such as av_linkopts, where zero keeps the earlier
+// behavior: zero-initialize those, e.g. with a designated initializer).
+// Promised too, as ABIs other code relies on: the calling conventions of
+// each target, and on wasm32 the static chain as a last i32 parameter, the
+// function table exported as __indirect_function_table with a function's
+// address its index, memory exported as memory, and _initialize exported
+// by a library with constructors. Not promised: the numbers behind av_type
+// handles other than the AV_ constants, the exact machine code, object
+// bytes and layout (they improve), error message text, the av_dump format,
+// and anything beyond the documented behavior (undefined behavior in the
+// input stays undefined). A patch version only fixes bugs.
+#define ANVIL_VERSION_MAJOR 1
+#define ANVIL_VERSION_MINOR 0
 #define ANVIL_VERSION_PATCH 0
-#define ANVIL_VERSION "0.9.0"
+#define ANVIL_VERSION "1.0.0"
 
 #include <stddef.h>
 #include <stdint.h>

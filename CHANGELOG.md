@@ -4,7 +4,7 @@ Versions before 1.0 promise no compatibility. From 1.0 on, the promise in
 `anvil.h` (next to `ANVIL_VERSION`) holds: within a major version names
 and values keep their meaning and minor versions only add.
 
-## Unreleased (toward 1.0)
+## 1.0.0 (the date of the tag)
 
 Added:
 
