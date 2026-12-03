@@ -62,6 +62,27 @@ quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 
+### 2026-12-03 (avcc links wasm with av_link; Core3 fixes, branch wasm-avld)
+
+- avcc's wasm32 path links through av_link (crt1-command.o, the objects,
+  -l libs, libsetjmp, libc, clang_rt); -fuse-ld=wasm-ld or AVCC_WASMLD
+  uses wasm-ld. av_linkopts.wasmkeepall turns the GC off. av_link reads
+  tags, so setjmp links.
+- Core3: a struct taken from an int is a diagnostic; __builtin_floor and
+  friends are wasm instructions and __builtin_wasm_memory_size/grow keep
+  their names (no recursion, no env imports).
+- transparent_union (a10cc7d broke glibc's connect/accept): cparse
+  fb58937 marks the type (CP_TF_TRANSPARENT); avcc passes an argument of
+  the first member's type only for such unions. Tests: Core3's tu.c,
+  ntu.c (rejected), lang/sockets.c.
+- Results at d9f22ec with cparse fb58937: wasm.sh 345/0 with av_link and
+  with wasm-ld (panel-shop-3); run.sh m23 (core-customs) only the usual
+  aarch64/Windows tool failures; vigor win.sh 40/0, a64.sh 40/0, avcc
+  driver 31/0; cparse tests/run.sh exit 0, same as main.
+- The wasm.sh launcher used to start the av_link half before avcc was
+  rebuilt, so early stages could run the previous binary; it now builds
+  first.
+
 ### 2026-12-03 (wasm32 av_link leaves out unused code, branch wasm-gc)
 
 av_link on wasm32 now leaves out unused code, as wasm-ld's --gc-sections
@@ -183,6 +204,9 @@ Brayer; their bug reports come here. Installed avcc:
 new file in build/, mv over; the previous one stays as build/avcc.prev).
 
 Installed builds:
+- 2026-12-03: d9f22ec (avcc 1.1): avcc links wasm with av_link, wasm
+  GC and tags, Core3's builtin/struct fixes, transparent_union; tested
+  as in the journal entry of the same day.
 - 2026-12-03 10:28: 6eb59f5 (avcc 1.1): the 1.0 merges (gaps-perf,
   gaps-rel, gaps-wasm). run.sh (m10, core-customs) passed its x86-64
   Linux parts with the sanitizer and libFuzzer stages; on vigor win.sh

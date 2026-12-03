@@ -19,6 +19,26 @@ Added:
 - wasm32 `av_link` leaves out unused functions, data and imports, as
   wasm-ld's `--gc-sections` does (roots: the entry, exports,
   constructors, no-strip symbols, retained and named sections).
+- `av_linkopts.wasmkeepall`: keep everything linked in (the old
+  behaviour; every defined function gets a table slot).
+- wasm32 `av_link` reads the tag section (setjmp/longjmp objects and
+  wasi-libc's libsetjmp link).
+- avcc `-target wasm32-wasi` links with `av_link`; `-fuse-ld=wasm-ld` (or
+  `AVCC_WASMLD`) uses wasm-ld, `-Wl,--no-gc-sections` keeps everything.
+- avcc: `__builtin_wasm_memory_size` and `_grow`; on wasm32
+  `__builtin_floor` and the like are instructions, not libm calls.
+- avcc: `transparent_union` arguments (glibc's `__SOCKADDR_ARG`): an
+  argument of the first member's type is accepted, only for unions
+  cparse marks transparent (`CP_TF_TRANSPARENT`); a plain union is an
+  error, as with gcc.
+
+Fixed:
+
+- avcc: a struct from a non-struct (an undeclared function's int) is an
+  "incompatible types" error, not an anvil crash.
+- avcc on wasm32: `__builtin_` names other than `__builtin_wasm_` lost
+  their prefix, so a `floor` made of `__builtin_floor` called itself and
+  the memory builtins became imports.
 
 ## Unreleased (toward 1.0)
 
