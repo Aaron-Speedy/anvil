@@ -67,10 +67,10 @@ OUT
     cmp -s $T/want $T/got && pass=$((pass+1)) || { note "API: differs"; diff $T/want $T/got | head; head -3 $T/err; }
 else note "API: $(head -c 200 $T/err)"; fi
 # language tests, less those about x86, threads, long double and 64-bit
-# long (switch, overflow)
+# long (switch, overflow), and glibc's (vaargpack)
 for f in cc/tests/lang/*.c; do
     n=$(basename $f .c)
-    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow) continue;; esac
+    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow|vaargpack) continue;; esac
     [ $n = int128 ] && { grep -v ld $f > $T/int128.c; f=$T/int128.c; }   # less its long double
     if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
     elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj
