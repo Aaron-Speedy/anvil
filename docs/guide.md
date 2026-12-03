@@ -618,7 +618,12 @@ The JIT runs no constructors by itself. `av_jit_ctors(j, 0)` runs
 in reverse.
 
 Thread-locals of JIT code get a block per thread, made on first use and
-freed at thread exit; the host's extern thread-locals work too. Unwind
+freed at thread exit; the host's extern thread-locals work too. Objects
+given to `av_jit_objs` reach theirs by general or local dynamic access
+(gcc's and clang's `-fPIC` objects call `__tls_get_addr`, which the JIT
+serves for them); local or initial exec access in an object (no
+`-fPIC`, or avcc's `-fPIC`) is an error, as it needs a fixed place in
+static TLS. Unwind
 information is registered, so backtraces and exceptions cross JIT code,
 and debug information goes to gdb through its JIT interface.
 `av_jit_free` unregisters all that and unmaps the code; the memory taken

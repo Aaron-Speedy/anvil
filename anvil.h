@@ -939,7 +939,9 @@ av_str  av_readfile(av_arena *, char const *path);
 // ELF objects and archives for av_jit_objs. resolve defaults to dlsym
 // over the program and its libraries. Null on error (see av_errors).
 // Thread-locals get a block per thread, made on first use and freed at
-// thread exit; unwind information is registered with the unwinder and
+// thread exit (objects reach theirs by general or local dynamic access,
+// as gcc and clang -fPIC objects do: the JIT serves their __tls_get_addr;
+// local and initial exec access in an object is an error); unwind information is registered with the unwinder and
 // debug information with gdb's JIT interface. The JIT and the code stay
 // valid until av_jit_free, which unmaps the code (memory from the arena
 // stays the arena's).
@@ -1332,6 +1334,7 @@ struct av_module {
     b32         pic;         // position-independent code (av_pic)
     b32         vecmade;     // av_vector made a vector value type (the target's)
     void     *(*jittlsfn)(void *);   // JIT: this thread's TLS block (hosted layer)
+    void     *(*jittlsga)(void *);   // and __tls_get_addr for its objects' (module, offset) pairs
     void       *jittlsctx;
     u64         jittp;       // JIT: the thread pointer (for the host's thread-locals)
     i64         jittlsmax;   // and the size of static TLS below it, 0 if unknown
@@ -22766,6 +22769,20 @@ static void av_adddrel_(av_image *L, i32 sec, u64 off, u32 type, i32 dyn, i64 ad
     d->sym = sym;
 }
 
+// A JIT image's import: the resolver's, but __tls_get_addr is the JIT's
+// own, for the general and local dynamic thread-locals of its objects
+// (their GOT pairs hold its TLS context and the offset in its block).
+static void *av_jitresolve_(av_image *L, av_str name)
+{
+    if (L->m->jittlsga && av_eq_(name, S("__tls_get_addr"))) {
+        void *(*fn)(void *) = L->m->jittlsga;
+        void *p;
+        av_cpy_(&p, &fn, (iz)sizeof(p));
+        return p;
+    }
+    return L->resolve ? L->resolve(L->ctx, name) : 0;
+}
+
 // The GOT pair for a TLSGD (module, offset) or TLSLD (module) reference.
 static i32 av_gotpair_(av_image *L, i32 oi, i32 si, b32 ld, b32 add)
 {
@@ -23029,7 +23046,7 @@ static b32 av_linkprep_(av_image *L)
         av_gsym *g = &L->g[gi];
         if (g->obj >= 0 || g->synth) continue;
         if (L->jit) {
-            void *p = L->resolve ? L->resolve(L->ctx, g->name) : 0;
+            void *p = av_jitresolve_(L, g->name);
             if (!p && g->strong) {
                 av_lerr_(L, "undefined symbol %S", g->name);
                 continue;
@@ -23147,12 +23164,21 @@ static b32 av_linkprep_(av_image *L)
     }
     if (m->errors) return 0;
     for (i32 i = 0; i < L->nlibs && L->libbytes && !L->jit; i++) av_libaliases_(L, L->libbytes[i], i);
-    if (L->jit && L->g) {   // the JIT reaches only the host's thread-locals by the GOT
+    if (L->jit && L->g) {   // the JIT reaches the host's thread-locals by the GOT
         for (i32 i = 0; i < L->ngot; i++) {
             av_osym *s = &L->objs[L->got[i].obj].syms[L->got[i].sym];
             if (!av_istls_(L, L->got[i].obj, L->got[i].sym)) continue;
-            if (s->glob < 0 || !L->g[s->glob].import) {
-                av_lerr_(L, "thread-local storage is not supported by the JIT");
+            b32 host = s->glob >= 0 && L->g[s->glob].import;
+            if (L->got[i].kind && !host && m->jittlsga) continue;   // its own, general or local dynamic
+            if (!host) {
+                av_lerr_(L, "%S: initial exec thread-local access to %S is not supported by the JIT"
+                         " (gcc and clang -fPIC objects use general dynamic access, which is)",
+                         L->objs[L->got[i].obj].name, s->name);
+                return 0;
+            }
+            if (L->got[i].kind) {
+                av_lerr_(L, "%S: general dynamic thread-local access to the host's %S is not"
+                         " supported by the JIT", L->objs[L->got[i].obj].name, s->name);
                 return 0;
             }
             if (!m->jittp) {
@@ -23846,7 +23872,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
     }
     for (i32 i = 0; i < L->nplt; i++) {   // the PLT's slots: the loader fills them
         av_gsym *g = &L->g[L->plt[i]];
-        u64 v = L->jit && L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
+        u64 v = L->jit ? (u64)(uintptr_t)av_jitresolve_(L, g->name) : 0;
         if (L->jit && !v && g->strong) av_lerr_(L, "undefined symbol %S", g->name);
         av_wr_(ls[LS_GOT].b.data + 8*(L->ngot + i), v, 8);
     }
@@ -23855,12 +23881,10 @@ static b32 av_linkapply_(av_image *L, u64 base)
         av_osym *s = &L->objs[e->obj].syms[e->sym];
         av_gsym *g = s->glob >= 0 ? &L->g[s->glob] : 0;
         u64 v;
-        if (e->kind && L->jit) {
-            av_lerr_(L, "%S: general dynamic thread-local access is not supported by the JIT",
-                     L->objs[e->obj].name);
-            break;
-        }
-        if (e->kind == 1 || e->kind == 3) {
+        if (e->kind && L->jit) {   // the image's own: the JIT's __tls_get_addr takes the pair
+            v = e->kind == 1 || e->kind == 3 ? (u64)(uintptr_t)m->jittlsctx
+              : e->kind == 2 ? av_symaddr2_(L, e->obj, e->sym) - L->tlsaddr : 0;
+        } else if (e->kind == 1 || e->kind == 3) {
             v = 1;   // module 1: the executable (in a shared library the loader's)
         } else if (e->kind == 4 || (e->kind == 2 && av_preempt_(L, g))) {
             v = 0;
@@ -23869,7 +23893,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
         } else if (g && g->copy) {
             v = base + g->addr;
         } else if (g && g->import) {
-            v = L->jit && L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
+            v = L->jit ? (u64)(uintptr_t)av_jitresolve_(L, g->name) : 0;
             if (L->jit && !v && g->strong) {
                 av_lerr_(L, "undefined symbol %S", g->name);
             }
@@ -23922,7 +23946,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
                     S = (u64)(sym->sec == SEC_ABS ? sym->value
                               : L->objs[g->obj].syms[g->sym].value);
                 } else if (undef && L->jit && (g->plt < 0 || r->type != R_X86_64_PLT32)) {
-                    S = L->resolve ? (u64)(uintptr_t)L->resolve(L->ctx, g->name) : 0;
+                    S = (u64)(uintptr_t)av_jitresolve_(L, g->name);
                 } else if (undef && !L->jit && g->plt < 0) {
                     S = 0;
                 } else {
@@ -23978,7 +24002,8 @@ static b32 av_linkapply_(av_image *L, u64 base)
                 case R_X86_64_PC8:  v = S + (u64)A - P; n = 1; break;
                 case R_X86_64_TPOFF32:
                     if (L->jit) {   // JIT code reaches TLS only through its stubs
-                        av_lerr_(L, "%S: thread-local access the JIT cannot do", o->name);
+                        av_lerr_(L, "%S: local exec thread-local access is not supported by the JIT"
+                                 " (compile with -fPIC)", o->name);
                         continue;
                     }
                     v = S - base - L->tlsaddr - L->tlsend + (u64)A; n = 4; sgn = 1; break;
@@ -28692,6 +28717,18 @@ static void *av_jittls_(void *ctx)
 
 static void av_jittlsfree_(void *b) { free(b); }
 
+// __tls_get_addr for JIT objects' general and local dynamic accesses: the
+// pair is (the image's av_jittls, offset in its block), filled by the
+// linker; only the image's own thread-locals are reached this way.
+static void *av_jittlsga_(void *pair)
+{
+    void *t;
+    u64 off;
+    av_cpy_(&t, pair, (iz)sizeof(t));
+    av_cpy_(&off, (u8 *)pair + 8, 8);
+    return (u8 *)av_jittls_(t) + off;
+}
+
 // The size of static TLS, from glibc's dynamic loader (0 elsewhere: unknown).
 static i64 av_tlsstatic_;
 static pthread_once_t av_tlsinfoonce_ = PTHREAD_ONCE_INIT;
@@ -28718,6 +28755,7 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
         return 0;
     }
     m->jittlsfn = av_jittls_;
+    m->jittlsga = av_jittlsga_;
     m->jittlsctx = tls;
     // x86-64 glibc and musl: pthread_self() is the thread pointer (fs:0)
     m->jittp = (u64)(uintptr_t)pthread_self();
@@ -28727,6 +28765,7 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
     m->jittlsfn = 0;
     if (!img) {
         m->jittp = 0;
+        m->jittlsga = 0;
         return 0;
     }
     size_t size = (size_t)av_image_size(img);
@@ -28734,10 +28773,13 @@ av_jit *av_jit_objs(av_arena *a, av_module *m, av_str const *objs, int32_t nobjs
     void *mem = mmap(0, size, 3, 0x22, -1, 0);   // RW, MAP_PRIVATE|MAP_ANONYMOUS
     if (mem == (void *)-1) {
         av_merr_(m, "mmap failed");
+        m->jittp = 0;
+        m->jittlsga = 0;
         return 0;
     }
-    b32 placed = av_image_place(img, mem);
+    b32 placed = av_image_place(img, mem);   // (relocating: jittlsga resolves __tls_get_addr)
     m->jittp = 0;
+    m->jittlsga = 0;
     if (!placed) {
         munmap(mem, size);
         return 0;

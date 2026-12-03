@@ -240,6 +240,34 @@ echo 'int f2(int); int main(void) { return f2(-1); }' > fm.c
 ck ".eh_frame terminators" sh -c "$AVCC -o fe fm.c \$(gcc -print-file-name=crtend.o) f2.o && ./fe && $AVCC -o fe2 fm.c f2.o &&
     [ \"\$(readelf -x .eh_frame_hdr fe | sed -n 3p | awk '{print \$4}')\" = \"\$(readelf -x .eh_frame_hdr fe2 | sed -n 3p | awk '{print \$4}')\" ]"
 
+# Thread-locals of -fPIC objects in the JIT (general and local dynamic,
+# through the JIT's own __tls_get_addr): a block per thread; local exec
+# (no -fPIC) is an error
+cat > tl.c <<'X'
+static __thread int x = 5;
+__thread int y;
+int bump(void) { x += 1; y += 2; return x * 100 + y; }
+X
+cat > tm.c <<'X'
+#include <stdio.h>
+#include <pthread.h>
+int bump(void);
+static void *th(void *p) { (void)p; bump(); printf("thread %d\n", bump()); return 0; }
+int main(void)
+{
+    int a = bump(), b = bump();
+    pthread_t t;
+    pthread_create(&t, 0, th, 0);
+    pthread_join(t, 0);
+    printf("main %d %d %d\n", a, b, bump());
+    return 0;
+}
+X
+gcc -O2 -fPIC -c -o tlp.o tl.c && gcc -O2 -fno-pic -c -o tln.o tl.c
+ck "JIT: thread-locals of -fPIC objects" sh -c "[ \"\$($AVCC tlp.o -run tm.c -lpthread)\" = 'thread 704
+main 602 704 806' ]"
+ck "JIT: local exec thread-locals are an error" sh -c "! $AVCC tln.o -run tm.c 2>/dev/null && $AVCC tln.o -run tm.c 2>&1 | grep -q 'local exec thread-local access is not supported by the JIT'"
+
 rm -rf $T
 echo "link tests: $pass passed, $fail failed"
 [ $fail = 0 ]

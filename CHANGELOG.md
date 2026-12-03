@@ -28,6 +28,10 @@ Added:
   `ANVIL_SETJMP` and `ANVIL_LONGJMP` replace `<setjmp.h>`; built
   freestanding, the core needs only the compiler's `memcpy` and
   `memset`.
+- The JIT takes thread-locals of objects (`av_jit_objs`, avcc `-run`)
+  by general and local dynamic access, as gcc's and clang's `-fPIC`
+  objects reach them: it serves their `__tls_get_addr`, with a block per
+  thread. Local and initial exec access there is a clearer error.
 - Out of memory: output functions change the module only in its home
   arena, so an output arena may be freed; running out there leaves the
   module usable.

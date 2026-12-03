@@ -176,8 +176,8 @@ I/O, and the JIT (mmap, dlsym).
   or general dynamic access), and `av_pic` makes objects for
   `gcc -shared`. Static executables link against glibc's `libc.a`
   (IFUNCs through IRELATIVE relocations, static TLS).
-- A JIT with thread-local storage (its own, and the host's extern
-  thread-locals) and unwind information registered, so backtraces and
+- A JIT with thread-local storage (its own, `-fPIC` objects', and the
+  host's extern thread-locals) and unwind information registered, so backtraces and
   exceptions cross JIT code, and debug information registered with gdb
   through its JIT interface. Modules compile and load in parallel
   threads, each with its own arena.
@@ -376,8 +376,10 @@ They run under node, wasmtime or a browser's WASI shim:
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by
   lane, no x86 intrinsics or `av_x86`).
-- The JIT does not take IFUNCs or general dynamic thread-locals from gcc
-  objects, and code that reaches shared library data without the GOT
+- The JIT does not take IFUNCs from gcc objects, and takes their
+  thread-locals only by general or local dynamic access (gcc's and
+  clang's `-fPIC` objects; not local or initial exec, which need a fixed
+  place in static TLS), and code that reaches shared library data without the GOT
   (gcc's default objects) only if the data is within 2 GB of the JIT's
   memory; `-fPIC` objects always load.
 - avcc compiles MSVC `__asm` blocks in Intel syntax for anvil's
