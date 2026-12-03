@@ -169,7 +169,7 @@ static void apifuzz(int target)
         case 24: case 25: { av_val p = pickv(); av_store(f, p, pickv()); } break;
         case 26: { av_val p = pickv(); av_type t = pickt(); int i = (int)byte() - 1; addv(av_field(f, p, t, i)); } break;
         case 27: { av_val p = pickv(); av_type t = pickt(); av_val i = pickv(); addv(av_index(f, p, t, i)); } break;
-        case 28: { av_val d = pickv(); av_val s2 = pickv(); av_copy(f, d, s2, pickt()); } break;
+        case 28: { av_val d = pickv(); av_val s2 = pickv(); av_copy(f, pickt(), d, s2); } break;
         case 29: addv(av_addrof(f, pickv())); break;
         case 30: case 31: {
             av_val callee = pickv();

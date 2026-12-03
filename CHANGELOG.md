@@ -12,9 +12,12 @@ Added:
   wasm32 C ABI, structured control flow from any CFG, relocatable
   objects for wasm-ld and whole WASI modules from `av_link`; setjmp and
   longjmp with the exception handling proposal; `av_callv`,
-  `av_extern`, `av_wasmimport`, `av_wasmexport`. avcc
+  `av_extern`, `av_wasmimport`, `av_wasmexport`; `av_wmemsize` and
+  `av_wmemgrow` (memory.size and memory.grow), static chains,
+  `__heap_base`, `_initialize` for libraries, the function table
+  exported, `av_linkopts.wasmmaxpages` and `wasmstack`. avcc
   `-target wasm32-wasi` with wasi-libc.
-- Memory orders for atomics: `av_aloado`, `av_astoreo` (`AV_SEQCST`,
+- Memory orders for atomics: `av_aload_order`, `av_astore_order` (`AV_SEQCST`,
   `AV_RELAXED`, `AV_ACQUIRE`, `AV_RELEASE`, `AV_ACQREL`); relaxed and
   release stores are plain stores.
 - `av_linkopts.exportdynamic` (avcc `-rdynamic`) and, hosted,
@@ -29,8 +32,16 @@ Added:
   arena, so an output arena may be freed; running out there leaves the
   module usable.
 
-Changed:
+Changed (the API freeze):
 
+- `av_copy(f, t, dst, src)`: the type comes first, as in `av_load` and
+  `av_cast` (it came last).
+- `av_aloado` and `av_astoreo` are `av_aload_order` and
+  `av_astore_order`.
+- Unknown `av_global` flags are an error, as in `av_symflags`.
+- The compatibility promise names the ABIs promised (wasm32's static
+  chain, exported table, memory and `_initialize`) and what is not
+  (`av_type` numbers beyond the `AV_` constants).
 - `av_target` after making a type or function is an error.
 - Scalar replacement through whole-aggregate copies (by-value struct
   temporaries in registers), overflow checks computed once, comparison

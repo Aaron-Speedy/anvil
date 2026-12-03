@@ -359,7 +359,7 @@ They run under node, wasmtime or a browser's WASI shim:
   bytes: they disagree on it across a call, and wasi-libc's `%Lf` reads
   quad); setjmp and longjmp need the exception handling proposal and
   wasm-ld (`av_link` refuses them); no JIT, `AV_F80`, inline assembly,
-  vector values, static chains or threads.
+  vector values or threads.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by

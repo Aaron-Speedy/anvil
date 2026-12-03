@@ -123,13 +123,14 @@ static void more(av_module *m)
     av_val r1 = av_callc(f, av_sym(f, AV_S("inner")), k, AV_I32, AV_ARGS(x));
     av_val r2 = av_callc(f, fp, k, AV_I32, AV_ARGS(av_int(f, AV_I32, 1)));
     av_ret(f, av_add(f, r1, r2));
-    // heap(): memory.size and memory.grow by clang's builtin names, the
+    // heap(): memory.size and memory.grow (av_wmemsize, av_wmemgrow and clang's builtin names), the
     // linker's __heap_base and __heap_end; 2111 when all hold
     f = av_func(m, AV_S("heap"), AV_I32);
     av_val ms = av_sym(f, AV_S("__builtin_wasm_memory_size")), mg = av_sym(f, AV_S("__builtin_wasm_memory_grow"));
     av_val old = av_call(f, ms, AV_I32, AV_ARGS(av_int(f, AV_I32, 0)));
-    av_val got = av_call(f, mg, AV_I32, AV_ARGS(av_int(f, AV_I32, 0), av_int(f, AV_I32, 2)));
-    av_val now = av_call(f, ms, AV_I32, AV_ARGS(av_int(f, AV_I32, 0)));
+    av_val got = av_wmemgrow(f, av_int(f, AV_I32, 1));   // av_wmemgrow and the builtin name: 2 pages
+    av_call(f, mg, AV_I32, AV_ARGS(av_int(f, AV_I32, 0), av_int(f, AV_I32, 1)));
+    av_val now = av_wmemsize(f);
     av_val hb = av_cast(f, AV_I32, av_sym(f, AV_S("__heap_base")));
     av_val he = av_cast(f, AV_I32, av_sym(f, AV_S("__heap_end")));
     av_store(f, av_cast(f, AV_PTR, av_sub(f, av_mul(f, now, av_int(f, AV_I32, 65536)), av_int(f, AV_I32, 4))), now);

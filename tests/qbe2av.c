@@ -627,7 +627,7 @@ static void emit(Ins *in, int first)
         return;
     }
     if (!strcmp(op, "blit")) {
-        av_copy(F, val(in->args[1], 'l'), val(in->args[0], 'l'), av_opaque(M, in->args[2].ival, 1));
+        av_copy(F, av_opaque(M, in->args[2].ival, 1), val(in->args[1], 'l'), val(in->args[0], 'l'));
         return;
     }
     if (!strcmp(op, "vastart")) { av_vastart(F, val(in->args[0], 'l')); return; }

@@ -474,12 +474,23 @@ a name of its choice.
 `av_object` writes a relocatable object for `wasm-ld` (the WASI SDK's
 linker), with exported functions marked so wasm-ld keeps and exports
 them. `av_link` writes a whole module: data from address 1024, a 1 MiB
-stack, a function table for addresses taken, the memory and the entry
-exported, and a `name` section. Its own `_start` runs the constructors,
-gets the arguments through WASI and calls `main`, then `proc_exit`;
-destructors are registered with `atexit`. `shared` exports every global
-function and has no entry; `av_wasmexport`'s names are exported either
-way.
+stack (`wasmstack` in `av_linkopts` sizes it), then the heap. It exports
+the memory (`wasmmaxpages` caps its growth), the function table as
+`__indirect_function_table` (a function's address is its index there,
+so the host calls it with `table.get(p)(...)`), the entry, and has a
+`name` section. Its own `_start` runs the constructors, gets the
+arguments through WASI and calls `main`, then `proc_exit`; destructors
+are registered with `atexit`. `shared` makes a library: every global
+function exported, no entry, and `_initialize` to run the constructors
+if there are any (call it first). `av_wasmexport`'s names are exported
+either way.
+
+For an allocator of its own, a front end needs no import:
+`av_wmemsize(f)` and `av_wmemgrow(f, pages)` are memory.size and
+memory.grow, and `av_link` defines `__heap_base` (the heap's start, above
+the stack), `__heap_end` (the initial memory's end) and `__data_end`, as
+wasm-ld does. A static chain (`av_chain`, `av_callc`) is passed as a last
+`i32` parameter.
 
 setjmp and longjmp, called by those names, are lowered as clang's
 `-mllvm -wasm-enable-sjlj` does it, with the exception handling proposal
@@ -490,9 +501,9 @@ that called setjmp catches it and resumes after that site. Locals keep
 their latest values, as volatile ones do. Such code needs `wasm-ld` and
 wasi-libc's `-lsetjmp`; `av_link` refuses it.
 
-Limits: no JIT, no `AV_F80`, no inline assembly, no static chains, no
-vector values or `av_x86`, no `av_listing`; thread-locals are ordinary
-data (one thread). avcc's `long double` is `double` on wasm32 (clang's is
+Limits: no JIT, no `AV_F80`, no inline assembly, no vector values or
+`av_x86`, no `av_listing`; thread-locals are ordinary data (one
+thread). avcc's `long double` is `double` on wasm32 (clang's is
 IEEE quad): they disagree on it across a call.
 
 ## 8. Objects

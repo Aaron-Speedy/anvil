@@ -1090,7 +1090,7 @@ static void lvstore(LV lv, av_val v, cp_node *where)
         return;
     }
     if (lv.k == LV_MEM) {
-        if (isrec(lv.t)) av_copy(F, lv.p, v, rect(lv.t, where));
+        if (isrec(lv.t)) av_copy(F, rect(lv.t, where), lv.p, v);
         else if (isatomicq(lv.t) && av_sizeof(M, av_typeof(F, v)) <= 8 && av_typeof(F, v) != AV_F80
                  && (isint(lv.t) || isptr(lv.t))) av_astore(F, lv.p, v);
         else if (isatomicq(lv.t) && (av_typeof(F, v) == AV_F32 || av_typeof(F, v) == AV_F64)) {
@@ -1891,7 +1891,7 @@ static av_val assign(cp_node *e)
         av_val src = rval(e->b);
         if (isboxed(lt)) src = cvt(src, e->b->ty, lt, e);
         av_val dst = addr(e->a);
-        av_copy(F, dst, src, rect(lt, e));
+        av_copy(F, rect(lt, e), dst, src);
         return dst;
     }
     LV lv = lval(e->a);
@@ -2212,7 +2212,7 @@ static av_val atomicop(cp_node *e, cp_str name, int *done)
         av_val p = rval(a0);
         cp_node *ord = !strcmp(n, "__atomic_load") ? a2 : a1;
         int o = memorder(ord);
-        av_val v = av_aloado(F, t, p, o == AV_RELAXED || o == AV_ACQUIRE ? o : AV_SEQCST);
+        av_val v = av_aload_order(F, t, p, o == AV_RELAXED || o == AV_ACQUIRE ? o : AV_SEQCST);
         *done = 1;
         if (!strcmp(n, "__atomic_load")) {   // (p, ret, order)
             av_store(F, rval(a1), v);
@@ -2230,12 +2230,12 @@ static av_val atomicop(cp_node *e, cp_str name, int *done)
             v = av_int(F, t, 0);
             int o = !strcmp(n, "__atomic_clear") ? memorder(a1) : AV_RELEASE;
             if (a1) discard(a1);
-            av_astoreo(F, p, v, o == AV_RELAXED || o == AV_RELEASE ? o : AV_SEQCST);
+            av_astore_order(F, p, v, o == AV_RELAXED || o == AV_RELEASE ? o : AV_SEQCST);
         } else {
             v = !strcmp(n, "__atomic_store") ? av_load(F, t, rval(a1)) : VALUE(a1);
             int o = memorder(a2);
             if (a2) discard(a2);
-            av_astoreo(F, p, v, o == AV_RELAXED || o == AV_RELEASE ? o : AV_SEQCST);
+            av_astore_order(F, p, v, o == AV_RELAXED || o == AV_RELEASE ? o : AV_SEQCST);
         }
         *done = 1;
         return I32(0);
@@ -3028,7 +3028,7 @@ static av_val builtin(cp_node *e, int *done)
     }
     if (namedis(c, "__builtin_va_end")) { discard(a0); return I32(0); }
     if (namedis(c, "__builtin_va_copy")) {
-        if (!win && !wasm) { av_val d = rval(a0); av_copy(F, d, rval(a1), AV_VALIST); return I32(0); }
+        if (!win && !wasm) { av_val d = rval(a0); av_copy(F, AV_VALIST, d, rval(a1)); return I32(0); }
         av_val v = rval(a1);   // a pointer: copied as one
         LV lv = lval(a0);
         if (lv.k == LV_VAR) av_set(F, lv.p, v); else av_store(F, lv.p, v);
@@ -4550,7 +4550,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
         while (s->kind != CP_E_STRING) s = s->a;
         int64_t n = ST(s->ty)->size;
         if (n > t->size) n = t->size;
-        if (n > 0) av_copy(F, p, rval(s), av_opaque(M, n, 1));
+        if (n > 0) av_copy(F, av_opaque(M, n, 1), p, rval(s));
         return;
     }
     av_val x = AV_NONE;
@@ -4561,7 +4561,7 @@ static void dfn(InitCtx *c, cp_type *t, int64_t off, int64_t boff, int bw, cp_no
     }
     if (isrec(t)) {
         if (isboxed(t)) x = cvt(x, v->ty, t, v);
-        av_copy(F, p, x, rect(t, v));
+        av_copy(F, rect(t, v), p, x);
         return;
     }
     x = cvt(x, v->ty, t, v);
@@ -5504,7 +5504,7 @@ static av_val blocklit(cp_node *e)
         if (b->byref[i]) {
             av_store(F, at, addr(&id));
         } else if (isrec(v->ty)) {
-            av_copy(F, at, rval(&id), rect(v->ty, e));
+            av_copy(F, rect(v->ty, e), at, rval(&id));
         } else {
             av_store(F, at, rval(&id));
         }
@@ -5820,7 +5820,7 @@ static void funcdef(cp_node *d)
         if (eo) {   // used by nested functions: kept in the environment
             l->mem = 1;
             l->v = av_add(F, envp, I64(eo - 1));
-            if (t && isrec(t)) av_copy(F, l->v, av_addrof(F, v), rect(t, m));
+            if (t && isrec(t)) av_copy(F, rect(t, m), l->v, av_addrof(F, v));
             else {
                 if (kr && t && !isarr(t)) v = mcvt(v, defpromote(t, m), mt(t, m));
                 av_store(F, l->v, v);

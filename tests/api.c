@@ -905,6 +905,13 @@ static void errors(void)
     av_vector(v, AV_I32, 4);
     av_target(v, AV_X86_64_WIN);
     CHECK(av_errors(v) != 0, "av_target after a vector type");
+    av_module *w = av_new(&a);
+    av_global(w, AV_S("g"), AV_NOINLINE);
+    CHECK(av_errors(w) && strstr(av_errors(w)->msg.data, "unknown flags"), "av_global flags");
+    av_module *x = av_new(&a);
+    av_fn *xf = av_func(x, AV_S("f"), AV_I32);
+    av_ret(xf, av_wmemsize(xf));
+    CHECK(av_errors(x) && strstr(av_errors(x)->msg.data, "only on wasm32"), "av_wmemsize on x86-64");
     av_freechain(&a);
 }
 

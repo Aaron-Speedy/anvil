@@ -64,8 +64,15 @@
 // version: every name declared here keeps its meaning and its value (enum
 // constants included), and code written for an earlier minor version
 // compiles and works unchanged; minor versions only add (functions, enum
-// constants, fields at the end of the option structs: zero-initialize
-// those). Not promised: the exact machine code, object bytes and layout
+// constants, fields at the end of the option structs such as av_linkopts,
+// where zero keeps the earlier behavior: zero-initialize those, e.g. with
+// a designated initializer). Promised too, as ABIs other code relies on:
+// the calling conventions of each target, and on wasm32 the static chain
+// as a last i32 parameter, the function table exported as
+// __indirect_function_table with a function's address its index, memory
+// exported as memory, and _initialize exported by a library with
+// constructors. Not promised: the numbers behind av_type handles other
+// than the AV_ constants, the exact machine code, object bytes and layout
 // (they improve), error message text, the av_dump format, and anything
 // beyond the documented behavior (undefined behavior in the input stays
 // undefined). A patch version only fixes bugs.
@@ -372,7 +379,8 @@ av_error *av_errors(av_module *);
 // Global data is built item by item, packed with no padding between
 // items (use av_dzero for padding). Data that is all zeros goes to .bss
 // (.tbss for AV_TLS), AV_RDONLY data to .rodata, the rest to .data. flags
-// are added to the symbol's (see av_symflags). Defining a name twice is an
+// (AV_STATIC, AV_WEAK, AV_RDONLY, AV_TLS; others are an error) are added
+// to the symbol's (see av_symflags). Defining a name twice is an
 // error; the second av_global then returns an object whose items go
 // nowhere. The av_d functions take a null av_data and do nothing.
 typedef struct av_data av_data;
@@ -646,8 +654,8 @@ void   av_fence(av_fn *);
 // (consume too) or seq_cst; a store's relaxed, release or seq_cst (the
 // others are an error). Never removed or moved by the optimizer.
 enum { AV_SEQCST, AV_RELAXED, AV_ACQUIRE, AV_RELEASE, AV_ACQREL };
-av_val av_aloado(av_fn *, av_type, av_val addr, int32_t order);
-void   av_astoreo(av_fn *, av_val addr, av_val, int32_t order);
+av_val av_aload_order(av_fn *, av_type, av_val addr, int32_t order);
+void   av_astore_order(av_fn *, av_val addr, av_val, int32_t order);
 // Address of field i of the struct or union of type t at addr, or of
 // element i of the array (or vector) type t.
 av_val av_field(av_fn *, av_val addr, av_type t, int32_t i);
@@ -655,8 +663,8 @@ av_val av_field(av_fn *, av_val addr, av_type t, int32_t i);
 // elem at addr.
 av_val av_index(av_fn *, av_val addr, av_type elem, av_val i);
 // Copy an object of type t from src to dst (both addresses). With
-// AV_VALIST it is C's va_copy.
-void   av_copy(av_fn *, av_val dst, av_val src, av_type t);
+// AV_VALIST it is C's va_copy. (Before 1.0 the type came last.)
+void   av_copy(av_fn *, av_type t, av_val dst, av_val src);
 // Address of an aggregate value's storage (from av_load, av_param,
 // av_call or av_vaarg), valid for the rest of the call; of a vector value:
 // of a copy.
@@ -672,6 +680,12 @@ av_val av_addrof(av_fn *, av_val agg);
 av_val av_call(av_fn *, av_val callee, av_type ret, int32_t n, av_val const *args);
 // A call that also passes a static chain (see av_chain).
 av_val av_callc(av_fn *, av_val callee, av_val chain, av_type ret, int32_t n, av_val const *args);
+// WebAssembly: memory.size (the memory's size in 64 KiB pages) and
+// memory.grow (by pages: the old size, or -1 if it cannot grow), as I32;
+// the same as calls to __builtin_wasm_memory_size(0) and
+// __builtin_wasm_memory_grow(0, pages). An error on other targets.
+av_val av_wmemsize(av_fn *);
+av_val av_wmemgrow(av_fn *, av_val pages);
 // A call to a variadic function whose first nfixed arguments are its
 // named parameters (the rest are "..."). The same as av_call except on
 // WebAssembly, where the rest are passed in memory; there a plain av_call
@@ -2272,6 +2286,10 @@ static b32 av_define_(av_module *m, av_str name, u8 kind, i32 *sym)
 av_data *av_global(av_module *m, av_str name, int32_t flags)
 {
     GUARD(m, 0);
+    if (flags & ~(AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS)) {
+        av_merr_(m, "av_global: unknown flags %d for %S", flags, name);
+        flags &= AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS;
+    }
     av_data *d = NEW(m, 1, av_data);
     d->m = m;
     d->align = 8;
@@ -2689,6 +2707,36 @@ av_val av_chain(av_fn *f)
     f->vals[v].flags |= VF_PARAM | VF_CHAIN;
     *PUSH(f->m, f->params, f->nparams, f->cparams) = v;
     return av_mkh_(f, v);
+}
+
+av_val av_wmemsize(av_fn *f)
+{
+    FGUARD(f, AV_NONE);
+    if (f->m->target != AV_WASM32) {
+        av_ferr_(f, "av_wmemsize: only on wasm32");
+        return AV_NONE;
+    }
+    NEST(f->m);
+    av_val c = av_sym(f, S("__builtin_wasm_memory_size"));
+    NEST(f->m);
+    av_val z = av_int(f, AV_I32, 0);
+    NEST(f->m);
+    return av_call(f, c, AV_I32, 1, &z);
+}
+
+av_val av_wmemgrow(av_fn *f, av_val pages)
+{
+    FGUARD(f, AV_NONE);
+    if (f->m->target != AV_WASM32) {
+        av_ferr_(f, "av_wmemgrow: only on wasm32");
+        return AV_NONE;
+    }
+    NEST(f->m);
+    av_val c = av_sym(f, S("__builtin_wasm_memory_grow"));
+    NEST(f->m);
+    av_val args[2] = {av_int(f, AV_I32, 0), pages};
+    NEST(f->m);
+    return av_call(f, c, AV_I32, 2, args);
 }
 
 void av_variadic(av_fn *f)
@@ -3711,18 +3759,18 @@ av_val av_aload(av_fn *f, av_type t, av_val addr)
 
 void av_astore(av_fn *f, av_val addr, av_val v)
 {
-    av_astoreo(f, addr, v, AV_SEQCST);
+    av_astore_order(f, addr, v, AV_SEQCST);
 }
 
 // O_ATOMIC AT_STORE: scale is the order (AV_SEQCST, AV_RELAXED, AV_RELEASE)
-void av_astoreo(av_fn *f, av_val addr, av_val v, int32_t order)
+void av_astore_order(av_fn *f, av_val addr, av_val v, int32_t order)
 {
     FGUARD(f, );
     i32 a = av_addrarg_(f, addr, "av_astore");
     i32 x = av_use_(f, v, "av_astore");
     if (!a || !x) return;
     if (order != AV_SEQCST && order != AV_RELAXED && order != AV_RELEASE) {
-        av_ferr_(f, "av_astoreo: bad order %d for a store", order);
+        av_ferr_(f, "av_astore_order: bad order %d for a store", order);
         return;
     }
     i32 n = f->nins;
@@ -3730,10 +3778,10 @@ void av_astoreo(av_fn *f, av_val addr, av_val v, int32_t order)
     if (f->nins > n && f->ins[f->nins - 1].op == O_ATOMIC) f->ins[f->nins - 1].scale = (u8)order;
 }
 
-av_val av_aloado(av_fn *f, av_type t, av_val addr, int32_t order)
+av_val av_aload_order(av_fn *f, av_type t, av_val addr, int32_t order)
 {
     if (f && order != AV_SEQCST && order != AV_RELAXED && order != AV_ACQUIRE) {
-        av_ferr_(f, "av_aloado: bad order %d for a load", order);
+        av_ferr_(f, "av_aload_order: bad order %d for a load", order);
         return av_mkh_(f, av_dummy_(f, t));
     }
     av_val r = av_aload(f, t, addr);
@@ -3860,7 +3908,7 @@ av_val av_index(av_fn *f, av_val addr, av_type elem, av_val idx)
     return av_mkh_(f, av_bin_(f, B_ADD, a, i));
 }
 
-void av_copy(av_fn *f, av_val dst, av_val src, av_type t)
+void av_copy(av_fn *f, av_type t, av_val dst, av_val src)
 {
     FGUARD(f, );
     i32 d = av_addrarg_(f, dst, "av_copy");
