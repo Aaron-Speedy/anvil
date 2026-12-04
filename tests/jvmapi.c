@@ -84,30 +84,30 @@ int main(void)
     int bad = 0;
     for (int o = 0; o <= 2; o += 2) {
         char p[32];
-        av_arena a = {0};
+        av_arena a = av_newarena(1 << 20);
         av_module *m = av_new(&a);
         av_target(m, AV_JVM);
-        av_opt(m, o);
+        av_optlevel(m, o);
         lib(m);
         av_linkopts lo = {0};
         lo.shared = 1;
         lo.jvmclass = AV_S("Lib");
         snprintf(p, sizeof p, "lib%d.jar", o);
         bad |= out(m, av_link(&a, m, &lo), p);
-        av_free(&a);
+        av_freechain(&a);
         m = av_new(&a);
         av_target(m, AV_JVM);
-        av_opt(m, o);
+        av_optlevel(m, o);
         prog(m);
         av_linkopts po = {0};
         po.jvmclass = AV_S("Prog");
         po.jvmversion = 49;
         snprintf(p, sizeof p, "prog%d.jar", o);
         bad |= out(m, av_link(&a, m, &po), p);
-        av_free(&a);
+        av_freechain(&a);
     }
     // a function over 64 KiB of bytecode: an error, not a broken class
-    av_arena a = {0};
+    av_arena a = av_newarena(1 << 20);
     av_module *m = av_new(&a);
     av_target(m, AV_JVM);
     av_fn *f = av_func(m, AV_S("huge"), AV_I32);
@@ -118,6 +118,6 @@ int main(void)
     av_str r = av_object(&a, m);
     if (r.data) { printf("huge: no error\n"); bad = 1; }
     else { av_printerrors(m); }
-    av_free(&a);
+    av_freechain(&a);
     return bad;
 }
