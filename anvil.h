@@ -11314,10 +11314,13 @@ static void av_genins_(av_cg *g, i32 i)
             g->ffloat = flt;
             break;
         }
+        // the result's own register when it has one (no mov from al)
+        i32 r = !flt && in->dst && f->vals[in->dst].kind == V_REG && g->reg[in->dst] >= 0 && g->reg[in->dst] < 16
+                ? g->reg[in->dst] : RAX;
         if (flt) av_fsetcc_(g, in->sub);
-        else av_setcc_(a, av_icc_(in->sub), RAX);
-        av_movx_(a, 0, 1, 0, RAX, av_R_(RAX));
-        av_sti_(g, in->dst, RAX);
+        else av_setcc_(a, av_icc_(in->sub), r);
+        av_movx_(a, 0, 1, 0, r, av_R_(r));
+        if (r == RAX) av_sti_(g, in->dst, RAX);
     } break;
     case O_CAST:
         if (g->extld && g->extld[i]) {   // the load before it, extended as it is read
