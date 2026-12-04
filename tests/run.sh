@@ -135,6 +135,10 @@ if [ -f ../cparse/cparse.h ]; then
     NCSMITH=$((full ? 100 : 20)) tests/wasm.sh $T/avcc > $T/wasm 2>&1; r=$(last $T/wasm)
     case "$r" in *skipped*) note "wasm32 (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "wasm32 (node)" "ok: ${r#wasm tests: }";;
         *) note "wasm32 (node)" "$r"; head -10 $T/wasm;; esac
+    # the JVM: the API, avcc -target jvm, debug information (java -Xverify:all)
+    tests/jvm.sh $T/avcc > $T/jvm 2>&1; r=$(last $T/jvm)
+    case "$r" in *skipped*) note "jvm (java)" "skipped: ${r#*skipped }";; *" 0 failed") note "jvm (java)" "ok: ${r#jvm tests: }";;
+        *) note "jvm (java)" "$r"; head -10 $T/jvm;; esac
 else
     note "avcc" "skipped (no ../cparse/cparse.h)"
 fi
