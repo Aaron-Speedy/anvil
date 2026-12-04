@@ -28,6 +28,8 @@ int64_t mixed(int64_t n)   // * and + sites: one kept as a call
     if (n % 3 == 0) return 2 + mixed(n - 1);
     return 3 * mixed(n - 1);
 }
+int64_t chain(int64_t n, int64_t k) { if (n <= 0) return k; return n + (k * 3 + chain(n - 1, k + 1)); }   // two adds
+uint32_t chainm(uint32_t n) { if (n == 0) return 1; return (n | 1) * (3 * chainm(n - 1)); }
 int64_t notail(int64_t n) { if (n <= 0) return 1; return 2 * notail(n - 1) - 1; }   // - is not accumulated
 int64_t ackish(int64_t m, int64_t n) { if (m == 0) return n + 1; if (n == 0) return ackish(m - 1, 1); return ackish(m - 1, ackish(m, n - 1)); }
 static int count;
@@ -62,6 +64,7 @@ int main(void)
     printf("fact %llu %llu\n", (unsigned long long)fact(20), (unsigned long long)fact(70));
     printf("and %u or %llx xor %d %d\n", andr(40), (unsigned long long)orr(200), xorr(41), xorr(40));
     printf("two %lld %lld\n", (long long)two(1001, 2), (long long)two(0, 4));
+    printf("chain %lld %lld %u\n", (long long)chain(1000, 2), (long long)chain(0, 5), chainm(50));
     printf("mixed %lld notail %lld ack %lld\n", (long long)mixed(40), (long long)notail(30), (long long)ackish(2, 3));
     walk(1000);
     union { double d; unsigned long long u; } h = {halve(1000.0, 60)};   // no %g in tests/a64rt.c

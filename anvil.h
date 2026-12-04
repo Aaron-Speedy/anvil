@@ -16329,7 +16329,8 @@ static void av_otailrec_(av_module *m, av_fn *f)
     }
     i32 n = f->nins, nsite = 0;
     i32 *end = 0;      // for a site's call: 1 + the last instruction it replaces
-    i32 *accx = 0;     // and the value it accumulates (0: none)
+    i32 *accx = 0;     // and where the values it accumulates are in xs (-1: none)
+    i32 *xs = 0, nxs = 0, cxs = 0;
     u8 *mv = 0;        // instructions after a site's call done before its jump
     u8 aop = 0xff;     // the accumulating operation
     for (i32 i = 0; i < n; i++) {
@@ -16344,8 +16345,9 @@ static void av_otailrec_(av_module *m, av_fn *f)
             ok = x->type == f->vals[f->params[p]].type && x->kind != V_SLOT;
         }
         if (!ok) continue;
-        // what follows the call: copies, at most one op with x, jumps, then ret
-        i32 cur = c->dst, x = 0, e = -1, cp[16], ncp = 0, mvl[32], nmv = 0;
+        // what follows the call: copies, ops (all one kind) with values
+        // x from before the call, jumps, then ret; cp: what the path defines
+        i32 cur = c->dst, x[4], nx = 0, e = -1, cp[16], ncp = 0, mvl[32], nmv = 0;
         u8 op = 0xff;
         b32 found = 0;
         for (i32 j = i + 1, steps = 0; j < n && steps < 32; steps++) {
@@ -16389,18 +16391,21 @@ static void av_otailrec_(av_module *m, av_fn *f)
                 }
             }
             if (in->type != f->ret) break;
-            if (in->op == O_COPY && in->a == cur && ncp < 16) {
+            if (in->op == O_COPY && in->a == cur && ncp < 15) {
                 cp[ncp++] = in->dst;
                 cur = in->dst;
                 j++;
                 continue;
             }
-            if (in->op == O_BIN && op == 0xff && acct && (in->a == cur) != (in->b == cur)
+            if (in->op == O_BIN && (op == 0xff || op == in->sub) && nx < 4 && ncp < 15 && acct
+                    && (in->a == cur) != (in->b == cur)
                     && (in->sub == B_ADD || in->sub == B_MUL || in->sub == B_AND || in->sub == B_OR || in->sub == B_XOR)) {
                 op = in->sub;
-                x = in->a == cur ? in->b : in->a;
-                for (i32 q = 0; q < ncp; q++) if (cp[q] == x) ok = 0;
-                if (!ok || x == c->dst) break;
+                i32 xv = in->a == cur ? in->b : in->a;
+                for (i32 q = 0; q < ncp; q++) if (cp[q] == xv) ok = 0;
+                if (!ok || xv == c->dst) break;
+                x[nx++] = xv;
+                cp[ncp++] = in->dst;
                 cur = in->dst;
                 j++;
                 continue;
@@ -16419,7 +16424,10 @@ static void av_otailrec_(av_module *m, av_fn *f)
         if (nmv && !mv) mv = NEW(m, n, u8);
         for (i32 q = 0; q < nmv; q++) mv[mvl[q]] = 1;
         end[i] = e;
-        accx[i] = op == 0xff ? 0 : x;
+        accx[i] = nx ? nxs : -1;
+        GROW(m, xs, nxs, cxs, nxs + nx + 1);
+        for (i32 q = 0; q < nx; q++) xs[nxs++] = x[q];
+        xs[nxs++] = 0;
         nsite++;
         i = e - 1;
     }
@@ -16431,7 +16439,7 @@ static void av_otailrec_(av_module *m, av_fn *f)
         f->vals[acc].flags = 0;
     }
     i32 head = av_newlbl_(f);
-    i32 cap = n + 8 + nsite * (f->nparams * 2 + 2), nn = 0;
+    i32 cap = n + 8 + nsite * (f->nparams * 2 + 6), nn = 0;
     av_ins *ni = NEW(m, cap, av_ins);
     av_ins *old = f->ins;
 #define TR_EMIT(o_) (GROW(m, ni, nn, cap, nn + 1), av_zero_(&ni[nn], (iz)sizeof(av_ins)), ni[nn].op = (o_), ni[nn].line = at.line, ni[nn].file = at.file, &ni[nn++])
@@ -16465,13 +16473,13 @@ static void av_otailrec_(av_module *m, av_fn *f)
                 GROW(m, ni, nn, cap, nn + 1);
                 ni[nn++] = old[j];
             }
-            if (accx[i]) {
+            for (i32 q = accx[i]; q >= 0 && xs[q]; q++) {
                 e = TR_EMIT(O_BIN);
                 e->sub = aop;
                 e->type = rt;
                 e->dst = acc;
                 e->a = acc;
-                e->b = accx[i];
+                e->b = xs[q];
             }
             for (i32 p = 0; p < f->nparams; p++) {
                 if (tmp[p] == f->params[p]) continue;
