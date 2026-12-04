@@ -84,6 +84,7 @@ static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
 static int a64;         // -target aarch64: AArch64 code, freestanding static links
 static int win;         // -target x86_64-windows-gnu: Windows (mingw-w64's headers and libraries)
 static int wasm;        // -target wasm32-wasi: WebAssembly, WASI (wasi-libc's headers and libraries)
+static int jvm;         // -target jvm: the JVM (wasm is set too: the same ILP32 C ABI)
 static char const *wasiroot;   // its sysroot: --sysroot, AVCC_WASI_SYSROOT, /usr/share/wasi-sysroot
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
@@ -904,7 +905,7 @@ static char const *linkname(cp_sym *s)
 {
     char const *n = mapget(&gnames, s);
     if (n) return n;
-    if (wasm && s->kind == CP_SYM_FUNC && !s->depth && s->name.len == 4 && !memcmp(s->name.data, "main", 4)) {
+    if (wasm && !jvm && s->kind == CP_SYM_FUNC && !s->depth && s->name.len == 4 && !memcmp(s->name.data, "main", 4)) {
         // as clang names it: wasi-libc's _start calls __main_void, which
         // gets the arguments for __main_argc_argv
         cp_type *ft = ST(s->ty);
@@ -6379,6 +6380,12 @@ static void externfn(cp_sym *s)
 {
     cp_type *ft = ST(s->ty);
     if (!ft || ft->kind != CP_T_FUNC || (ft->flags & CP_TF_NOPROTO)) return;
+    if (jvm) {   // glibc's headers declare _Float128 functions: unused, not imported
+        for (int i = 0; i <= ft->nargs; i++) {
+            cp_type *t = ST(i < ft->nargs ? ft->args[i] : ft->base);
+            if (t && t->kind == CP_T_BUILTIN && !(t->flags & CP_TF_COMPLEX) && t->basic >= CP_BT_FLOAT128 && t->basic != CP_BT_NULLPTR) return;
+        }
+    }
     av_type *ps = xalloc(sizeof(av_type) * (size_t)(ft->nargs + 1));
     for (int i = 0; i < ft->nargs; i++) {
         cp_type *pt = ST(ft->args[i]);
@@ -6611,6 +6618,66 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
     return r != 0;
 }
 
+// The JVM: the objects and avcc's C library for it (cc/jvm/libc.c,
+// compiled here unless -nostdlib; AVCC_JVMLIBC names another source or a
+// compiled object) linked by av_link into a jar whose main class is
+// named after the output (hello.jar: hello; AVCC_JVMCLASS another).
+static int jvmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, char *out, int nostart, int shared,
+                   char const *self)
+{
+    char const *o = out ? out : "a.out";
+    av_str *in = xalloc(sizeof *in * (size_t)(nob + 2));
+    int n = 0;
+    for (int k = 0; k < nob; k++) in[n++] = objbytes[k];
+    if (!nostart) {
+        char const *src = getenv("AVCC_JVMLIBC");
+        if (!src) {   // next to avcc's source: from where avcc is, or from here
+            char const *sl = strrchr(self, '/');
+            char *dir = sl ? xstrdup(self, (size_t)(sl - self)) : xstrdup(".", 1);
+            char const *const tries[] = {"%s/cc/jvm/libc.c", "%s/../cc/jvm/libc.c", "%s/jvm/libc.c", "%s/../../cc/jvm/libc.c"};
+            for (int k = 0; k < 4 && !src; k++) {
+                char *p = fmt(tries[k], dir);
+                FILE *f = fopen(p, "rb");
+                if (f) { fclose(f); src = p; }
+            }
+            if (!src) {
+                char const *here = __FILE__, *hs = strrchr(here, '/');
+                char *p = hs ? fmt("%.*s/jvm/libc.c", (int)(hs - here), here) : "jvm/libc.c";
+                FILE *f = fopen(p, "rb");
+                if (f) { fclose(f); src = p; }
+            }
+            if (!src) { fprintf(stderr, "avcc: no C library for the JVM (cc/jvm/libc.c; AVCC_JVMLIBC; -nostdlib)\n"); return 1; }
+        }
+        char *obj = endswith(src, ".c") ? fmt("%s.libc.o", o) : (char *)src;
+        if (endswith(src, ".c") && system(fmt("'%s' -target jvm -O2 -c -o '%s' '%s'", self, obj, src))) return 1;
+        in[n] = av_readfile(aa, obj);
+        if (endswith(src, ".c")) remove(obj);
+        if (!in[n++].data) { fprintf(stderr, "avcc: cannot read %s\n", obj); return 1; }
+    }
+    av_linkopts lo = {0};
+    lo.objs = in;
+    lo.nobjs = n;
+    lo.shared = shared;
+    char const *cn = getenv("AVCC_JVMCLASS");
+    if (!cn) {   // the output's name, without directories and extension, as a Java name
+        char const *b = strrchr(o, '/') ? strrchr(o, '/') + 1 : o;
+        char *c = xstrdup(b, strlen(b));
+        char *dot = strchr(c, '.');
+        if (dot) *dot = 0;
+        for (char *p = c; *p; p++) if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '$')) *p = '_';
+        if (!*c || (*c >= '0' && *c <= '9')) c = fmt("C%s", c);
+        cn = c;
+    }
+    lo.jvmclass = avs(cn);
+    av_str w = av_link(aa, last, &lo);
+    if (!w.data) return av_printerrors(last) ? 1 : 1;
+    if (!av_writefile(o, w, 0)) {
+        fprintf(stderr, "avcc: cannot write %s\n", o);
+        return 1;
+    }
+    return 0;
+}
+
 static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *libs, Strs *ldirs,
                    char *out, int shared, char *sonm)
 {
@@ -6691,21 +6758,24 @@ int main(int argc, char **argv)
         }
         // queries that configure scripts and build systems make
         if (!strcmp(a, "-dumpmachine")) {
-            puts(a64 ? "aarch64-unknown-linux-gnu" : win ? "x86_64-w64-mingw32" : wasm ? "wasm32-unknown-wasip1" : "x86_64-pc-linux-gnu");
+            puts(a64 ? "aarch64-unknown-linux-gnu" : win ? "x86_64-w64-mingw32" : jvm ? "jvm-unknown-none" : wasm ? "wasm32-unknown-wasip1" : "x86_64-pc-linux-gnu");
             return 0;
         }
         if ((!strcmp(a, "-target") && i + 1 < argc) || !strncmp(a, "--target=", 9)) {
             char *t = a[1] == '-' ? a + 9 : argv[++i];
-            win = wasm = 0;
+            win = wasm = jvm = 0;
             if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
             else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) {
                 a64 = 0;
                 win = strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32");
+            } else if (!strncmp(t, "jvm", 3) || !strncmp(t, "java", 4)) {
+                a64 = 0;
+                wasm = jvm = 1;
             } else if (!strncmp(t, "wasm32", 6) && (!t[6] || strstr(t, "wasi"))) {
                 a64 = 0;
                 wasm = 1;
             } else {
-                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64 or wasm32-wasi)\n", t);
+                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64, wasm32-wasi or jvm)\n", t);
                 return 2;
             }
             continue;
@@ -6850,7 +6920,35 @@ int main(int argc, char **argv)
     cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
     // no MMX macros (the __m64 builtins are not compiled); for Windows no
     // SSE ones either (vectors are aggregates there: no intrinsics)
-    if (wasm) {
+    if (jvm) {
+        // the JVM: glibc's headers and gcc's predefined macros for 32-bit
+        // x86 (ILP32, SSE math), without x86's own macros; long double is
+        // double, as on wasm32
+        push(&ppargs, "--cc");
+        push(&ppargs, getenv("AVCC_JVMCC") ? getenv("AVCC_JVMCC") : "gcc -m32 -msse2 -mfpmath=sse -mno-mmx");
+        push(&ppargs, "--target");
+        push(&ppargs, "wasm32");
+        static char *jd[] = {
+            "-U__i386__", "-U__i386", "-Ui386", "-U__i686__", "-U__i686", "-U__pentium4__", "-U__pentium4",
+            "-U__SSE__", "-U__SSE2__", "-U__SSE_MATH__", "-U__SSE2_MATH__", "-U__MMX__", "-U__SEG_FS", "-U__SEG_GS",
+            "-U__code_model_32__", "-U__GCC_ASM_FLAG_OUTPUTS__", "-D__jvm__=1", "-D__ANVIL_JVM__=1",
+            "-U__SIZEOF_LONG_DOUBLE__", "-D__SIZEOF_LONG_DOUBLE__=8",
+            "-U__LDBL_MANT_DIG__", "-D__LDBL_MANT_DIG__=53", "-U__LDBL_DIG__", "-D__LDBL_DIG__=15",
+            "-U__LDBL_MIN_EXP__", "-D__LDBL_MIN_EXP__=(-1021)", "-U__LDBL_MAX_EXP__", "-D__LDBL_MAX_EXP__=1024",
+            "-U__LDBL_MIN_10_EXP__", "-D__LDBL_MIN_10_EXP__=(-307)", "-U__LDBL_MAX_10_EXP__", "-D__LDBL_MAX_10_EXP__=308",
+            "-U__LDBL_DECIMAL_DIG__", "-D__LDBL_DECIMAL_DIG__=17",
+            "-U__LDBL_MAX__", "-D__LDBL_MAX__=1.79769313486231570815e+308L",
+            "-U__LDBL_NORM_MAX__", "-D__LDBL_NORM_MAX__=1.79769313486231570815e+308L",
+            "-U__LDBL_MIN__", "-D__LDBL_MIN__=2.22507385850720138309e-308L",
+            "-U__LDBL_EPSILON__", "-D__LDBL_EPSILON__=2.22044604925031308085e-16L",
+            "-U__LDBL_DENORM_MIN__", "-D__LDBL_DENORM_MIN__=4.94065645841246544177e-324L", 0,
+        };
+        for (int k = 0; jd[k]; k++) push(&ppargs, jd[k]);
+        if (run) {
+            fprintf(stderr, "avcc: -target jvm makes class files (-c) and jars (no -run: java -jar)\n");
+            return 2;
+        }
+    } else if (wasm) {
         // clang's predefined macros and headers for wasm32-wasip1 with
         // wasi-libc's sysroot; long double is double (clang's is a
         // 16-byte IEEE quad: printf's %Lf and the l math functions differ)
@@ -6972,7 +7070,7 @@ int main(int argc, char **argv)
         M = av_new(&aa);
         if (a64) av_target(M, AV_AARCH64);
         if (win) av_target(M, AV_X86_64_WIN);
-        if (wasm) av_target(M, AV_WASM32);
+        if (wasm) av_target(M, jvm ? AV_JVM : AV_WASM32);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
         if (!a64 && !wasm) av_cpu(M, cpufeat);
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
@@ -7073,8 +7171,9 @@ int main(int argc, char **argv)
         last = av_new(&aa);
         if (a64) av_target(last, AV_AARCH64);
         if (win) av_target(last, AV_X86_64_WIN);
-        if (wasm) av_target(last, AV_WASM32);
+        if (wasm) av_target(last, jvm ? AV_JVM : AV_WASM32);
     }
+    if (jvm) return jvmlink(&aa, last, objbytes, nob, out, nostart, shared, argv[0]);
     if (wasm) return wasmlink(&aa, last, objbytes, nob, &objs, ncomp, &libs, &ldirs, out, nostart, shared);
     if (win) return winlink(&aa, last, objbytes, nob, &libs, &ldirs, out, shared, sonm);
     if (a64) {   // no C library: the objects alone, anvil's _start unless -nostdlib
