@@ -919,10 +919,46 @@ static char const *linkname(cp_sym *s)
 
 // ---------------------------------------------------------------- attributes
 
+// #pragma weak NAME [= TARGET]: the k-th such pragma of the unit; its
+// name, and its target (empty when it has none). 0 past the last.
+static int pragmaweak(ptrdiff_t k, cp_str *name, cp_str *target)
+{
+    for (ptrdiff_t i = 0; i < U->npragmas; i++) {
+        cp_pragma *p = &U->pragmas[i];
+        char const *c = p->text.data, *e = c + p->text.len;
+        if (p->isop) continue;
+        while (c < e && (*c == ' ' || *c == '\t')) c++;
+        if (e - c < 5 || memcmp(c, "weak", 4) || !(c[4] == ' ' || c[4] == '\t')) continue;
+        c += 4;
+        cp_str w[2] = {{0, 0}, {0, 0}};
+        for (int j = 0; j < 2; j++) {
+            while (c < e && (*c == ' ' || *c == '\t')) c++;
+            if (j && (c == e || *c != '=')) break;
+            if (j) c++;
+            while (c < e && (*c == ' ' || *c == '\t')) c++;
+            char const *b = c;
+            while (c < e && (*c == '_' || *c == '$' || (*c >= '0' && *c <= '9') || ((*c | 32) >= 'a' && (*c | 32) <= 'z'))) c++;
+            w[j] = (cp_str){b, c - b};
+        }
+        if (!w[0].len || k--) continue;
+        *name = w[0];
+        *target = w[1];
+        return 1;
+    }
+    return 0;
+}
+
 // an attribute of entity s from any of its declarations (on a declarator
-// or on its declaration's specifiers)
+// or on its declaration's specifiers); "weak" also from #pragma weak
 static cp_attr *symattr(cp_sym *s, char const *name)
 {
+    if (s && !s->depth && !strcmp(name, "weak")) {
+        static cp_attr pragma;   // only its presence is used
+        cp_str n, t;
+        for (ptrdiff_t k = 0; pragmaweak(k, &n, &t); k++) {
+            if (!t.len && n.len == s->name.len && !memcmp(n.data, s->name.data, (size_t)n.len)) return &pragma;
+        }
+    }
     for (cp_symref *r = s ? s->decls : 0; r; r = r->next) {
         cp_node *n = r->node;
         cp_attr *a = n ? cp_findattr(U, n->attrs, name) : 0;
@@ -6343,6 +6379,10 @@ static int compileunit(void)
         char *t = a ? attrstr(a) : 0;
         if (t) need(findfunc((cp_str){t, (ptrdiff_t)strlen(t)}));
     }
+    {   // and those of #pragma weak a = b
+        cp_str n, t;
+        for (ptrdiff_t k = 0; pragmaweak(k, &n, &t); k++) if (t.len) need(findfunc(t));
+    }
     for (int i = 0; i < nwork; i++) cp_walk(work[i]->a, needwalk, 0);
     usetramp = 0;
     usebig = 0;
@@ -6365,6 +6405,18 @@ static int compileunit(void)
         }
         if (!(s->flags & CP_YF_DEFINED) && symattr(s, "weak")) av_symflags(M, avs(linkname(s)), AV_WEAK);
         if (wasm && s->kind == CP_SYM_FUNC && !mapget(&needed, s)) externfn(s);
+    }
+    {   // #pragma weak a = b: a weak alias of b, unless a is defined here
+        cp_str n, t;
+        for (ptrdiff_t k = 0; pragmaweak(k, &n, &t); k++) {
+            if (!t.len) continue;
+            cp_sym *s = U->syms;
+            while (s && (s->depth || (s->kind != CP_SYM_FUNC && s->kind != CP_SYM_VAR) || s->name.len != n.len || memcmp(s->name.data, n.data, (size_t)n.len))) s = s->next;
+            if (s && ((s->kind == CP_SYM_FUNC && mapget(&needed, s)) || (s->kind == CP_SYM_VAR && (s->flags & CP_YF_DEFINED)))) continue;
+            char *a = xstrdup(n.data, (size_t)n.len), *b = xstrdup(t.data, (size_t)t.len);
+            av_alias(M, avs(a), avs(b));
+            av_symflags(M, avs(a), AV_WEAK);
+        }
     }
     if (wasm) {   // what avcc calls itself
         av_type ps[3] = {AV_PTR, AV_I32, AV_I32};
