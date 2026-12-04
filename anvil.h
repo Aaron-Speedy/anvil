@@ -29458,6 +29458,7 @@ static void av_jbe_(av_module *m, av_buf *b, u64 v, i32 n)
 static void av_jset2_(u8 *p, u32 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
 static void av_jset4_(u8 *p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
 static u32 av_jget2_(u8 const *p) { return (u32)p[0] << 8 | p[1]; }
+static u32 av_jget4_(u8 const *p) { return av_jget2_(p) << 16 | av_jget2_(p + 2); }
 
 // ---- class files: the constant pool, methods
 
@@ -29631,7 +29632,23 @@ typedef struct {
     i32       sp, maxsp;
     b32       far;        // conditional branches as an inverted one over goto_w
     b32       toofar;     // a near branch did not reach: assemble again with far
+    av_buf    lnt;  i32 nlnt, lastline;   // LineNumberTable: (pc, line)
+    av_buf    lvt;  i32 nlvt;             // LocalVariableTable entries
 } av_jasm;
+
+// The source line of what is assembled next (for the LineNumberTable).
+static void av_jline_(av_jasm *a, i32 line)
+{
+    if (line <= 0 || line > 65535 || line == a->lastline) return;
+    a->lastline = line;
+    if (a->nlnt && av_jget2_(a->lnt.data + a->lnt.len - 4) == (u32)a->b.len) {
+        av_jset2_(a->lnt.data + a->lnt.len - 2, (u32)line);   // nothing between: this line instead
+        return;
+    }
+    av_jbe_(a->m, &a->lnt, (u64)a->b.len, 2);
+    av_jbe_(a->m, &a->lnt, (u64)line, 2);
+    a->nlnt++;
+}
 
 static i32 av_jslots_(u8 t) { return t == 'J' || t == 'D' ? 2 : t ? 1 : 0; }
 
@@ -29937,7 +29954,19 @@ static b32 av_jcode_(av_jasm *a, av_buf *out, i32 nargslots, av_buf const *handl
     av_put_(m, out, a->b.data, a->b.len);
     av_jbe_(m, out, (u64)nhandlers, 2);
     if (nhandlers) av_put_(m, out, handlers->data, handlers->len);
-    av_jbe_(m, out, nf ? 1 : 0, 2);
+    av_jbe_(m, out, (u64)((nf ? 1 : 0) + (a->nlnt ? 1 : 0) + (a->nlvt ? 1 : 0)), 2);
+    if (a->nlnt) {
+        av_jbe_(m, out, (u64)av_jutf8_(a->c, S("LineNumberTable"), 1), 2);
+        av_jbe_(m, out, (u64)(a->lnt.len + 2), 4);
+        av_jbe_(m, out, (u64)a->nlnt, 2);
+        av_put_(m, out, a->lnt.data, a->lnt.len);
+    }
+    if (a->nlvt) {
+        av_jbe_(m, out, (u64)av_jutf8_(a->c, S("LocalVariableTable"), 1), 2);
+        av_jbe_(m, out, (u64)(a->lvt.len + 2), 4);
+        av_jbe_(m, out, (u64)a->nlvt, 2);
+        av_put_(m, out, a->lvt.data, a->lvt.len);
+    }
     if (nf) {
         av_jbe_(m, out, (u64)av_jutf8_(a->c, S("StackMapTable"), 1), 2);
         av_jbe_(m, out, (u64)(smt.len + 2), 4);
@@ -30010,6 +30039,7 @@ typedef struct {
     i32      *symcls, *symname;           // object symbol: Class and name Utf8 entries for calls (0 until made)
     i32      *ah; i32 nah, nahent;        // address entries by (sym, add): indices into rel
     av_str    rtname;                     // the main class's name, when known (a link)
+    i32       srcfile;                    // 1 + m->files index: the SourceFile, its lines; 0 if none
 } av_jout;
 
 static i32 av_jaddsym_(av_jout *J, av_str name, u8 kind, u8 flags)
@@ -31007,10 +31037,13 @@ static void av_jblock_(av_jcg *g, i32 k, i32 next)
         av_ins *p = &f->ins[e - 1];
         if (p->op == O_CMP && p->dst == t->a && g->uses[p->dst] == 1 && g->loc[p->dst] >= 0) fuse = p;
     }
+    i32 src = g->J->srcfile;
     for (i32 i = g->bstart[k]; i < e; i++) {
         if (&f->ins[i] == fuse) continue;
+        if (src && f->ins[i].file == src) av_jline_(a, f->ins[i].line);
         av_jins_(g, &f->ins[i]);
     }
+    if (t && src && t->file == src) av_jline_(a, (fuse ? fuse : t)->line);
     if (!t) {
         if (k + 1 < g->nb) { if (k + 1 != next) av_jbr_(a, 0xa7, g->blbl[k + 1]); }
         else av_jret_(g, 0);
@@ -31180,6 +31213,7 @@ static b32 av_jgen_(av_jout *J, av_fn *f, b32 far)
         g->sp0 = av_jlocal_(a, 'I', 0);
     }
     g->mem = av_jlocal_(a, 'L', av_jclass_(&J->c, S("[B")));
+    if (J->srcfile && f->declfile == J->srcfile) av_jline_(a, f->declline);   // the entry: the declaration's line
     // every local assigned: one set of locals for every frame
     for (i32 k = nparamvars; k < a->nlt; k++) {
         i32 slot = 0;
@@ -31224,6 +31258,23 @@ static b32 av_jgen_(av_jout *J, av_fn *f, b32 far)
         av_jblock_(g, k, next < g->nb ? next : -1);
     }
     if (m->errors) return 1;
+    // named scalar variables for debuggers, over the whole method (each
+    // has its own local, set at entry); those in memory (address taken,
+    // aggregates) are not locals and cannot be shown
+    for (i32 v = 1; v < f->nvals && J->srcfile; v++) {
+        av_value *x = &f->vals[v];
+        if (!(x->flags & VF_NAMED) || !x->name.len || x->kind != V_REG || g->loc[v] < 0 || av_isagg_(x->type)) continue;
+        b32 ok = 1;
+        for (iz k = 0; k < x->name.len; k++) ok &= !av_jbadch_(x->name.data[k]);
+        if (!ok) continue;
+        char td[2] = {(char)g->lty[v], 0};
+        av_jbe_(m, &a->lvt, 0, 2);
+        av_jbe_(m, &a->lvt, (u64)a->b.len, 2);
+        av_jbe_(m, &a->lvt, (u64)av_jutf8_(&J->c, x->name, 1), 2);
+        av_jbe_(m, &a->lvt, (u64)av_jutf8_(&J->c, av_cstr_(td), 1), 2);
+        av_jbe_(m, &a->lvt, (u64)g->loc[v], 2);
+        a->nlvt++;
+    }
     av_symbol *s = &m->syms[f->sym];
     i32 before = J->c.nmethods;
     av_jaddmethod_(&J->c, 0x0009, av_jmangle_(m, s->name), desc, a, g->nparamslots, 0, 0);
@@ -31344,6 +31395,17 @@ static b32 av_jcompile_(av_jout *J, av_module *m)
     J->rt = av_jref1_(&J->c, JC_CLASS, rtu);
     J->symcls = NEW(m, J->nsyms + 1, i32);
     J->symname = NEW(m, J->nsyms + 1, i32);
+    if (m->nfiles) {   // a class has one source file: the one most code is from
+        i32 *cnt = NEW(m, m->nfiles + 1, i32), best = 0;
+        av_zero_(cnt, (iz)sizeof(i32) * (m->nfiles + 1));
+        for (av_fn *f = m->fns; f; f = f->next) {
+            for (i32 i = 0; i < f->nins; i++) {
+                i32 x = f->ins[i].file;
+                if (x > 0 && x <= m->nfiles && ++cnt[x] > cnt[best]) best = x;
+            }
+        }
+        J->srcfile = best;
+    }
     for (av_fn *f = m->fns; f && !m->errors; f = f->next) {
         if (!av_jgen_(J, f, 0)) av_jgen_(J, f, 1);
     }
@@ -31407,6 +31469,15 @@ static av_str av_jobject_(av_module *m)
     av_jbe_(m, &J.c.attrs, (u64)at.len, 4);
     av_put_(m, &J.c.attrs, at.data, at.len);
     J.c.nattrs++;
+    if (J.srcfile) {   // SourceFile: the name (debuggers find it on their source path)
+        av_str p = m->files[J.srcfile - 1];
+        iz k = p.len;
+        while (k > 0 && p.data[k - 1] != '/' && p.data[k - 1] != '\\') k--;
+        av_jbe_(m, &J.c.attrs, (u64)av_jutf8_(&J.c, S("SourceFile"), 1), 2);
+        av_jbe_(m, &J.c.attrs, 2, 4);
+        av_jbe_(m, &J.c.attrs, (u64)av_jutf8_(&J.c, (av_str){p.data + k, p.len - k}, 1), 2);
+        J.c.nattrs++;
+    }
     i32 super = av_jclass_(&J.c, S("java/lang/Object"));
     if (m->errors) return none;
     return av_jclassfile_(&J.c, 0x0021, J.self, super);
@@ -31419,6 +31490,7 @@ typedef struct {
     u8 const *p;  iz n;
     iz       *at; i32 ncp;          // constant offsets in p
     iz        cpend, attrs;         // after the constant pool; the class attribute count
+    iz        anvat, end;           // the anvil attribute (its header); the end of the class
     av_josym *syms; i32 nsyms;
     av_jseg  *segs; i32 nsegs;
     av_jrel  *rel;  i32 nrel;
@@ -31501,6 +31573,8 @@ static b32 av_jlread_(av_jld *L, av_jlobj *o)
         r.at += len;
     }
     if (r.bad || r.at > r.n || body < 0) { av_merr_(m, "av_link: %S: a bad JVM object", o->name); return 0; }
+    o->anvat = body - 6;
+    o->end = r.at;
     av_jrd b = {o->p, body + blen, body, 0};
     o->nsyms = (i32)av_jrdn_(&b, 4);
     if (o->nsyms < 0 || o->nsyms > blen) { av_merr_(m, "av_link: %S: a bad JVM object", o->name); return 0; }
@@ -31806,7 +31880,11 @@ static av_str av_jlpatch_(av_jld *L, av_jlobj *o)
         }
     }
     av_put_(m, &b, o->p + o->cpend, o->attrs - o->cpend);
-    av_jbe_(m, &b, 0, 2);
+    // the class's attributes (SourceFile) but anvil's
+    iz alen = 6 + (iz)av_jget4_(o->p + o->anvat + 2);
+    av_jbe_(m, &b, av_jget2_(o->p + o->attrs) - 1u, 2);
+    av_put_(m, &b, o->p + o->attrs + 2, o->anvat - o->attrs - 2);
+    av_put_(m, &b, o->p + o->anvat + alen, o->end - o->anvat - alen);
     return (av_str){(char *)b.data, b.len};
 }
 
