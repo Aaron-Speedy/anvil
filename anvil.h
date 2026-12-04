@@ -5081,6 +5081,14 @@ typedef struct {
     av_module *m;
     av_buf    *b;        // the code
     av_osec   *sec;      // for relocations
+    // Jumps kept off 32-byte boundaries (Intel's JCC erratum: a jump, or a
+    // macro-fused compare and jump, that crosses one or ends at one is not
+    // cached as decoded uops and runs from the legacy decoders): jalign
+    // turns it on; [f0, f1) is the last flag-setting ALU instruction; pin:
+    // code before it may not move (relocations, RIP-relative operands);
+    // mv0, mvn: the last move (code from mv0 on went mvn bytes later).
+    b32 jalign;
+    iz  f0, f1, pin, mv0, mvn;
 } av_asm;
 
 static av_rm av_R_(i32 r)
@@ -5163,6 +5171,7 @@ static void av_modrm_(av_asm *a, i32 r, av_rm x, i32 immlen)
         } else {
             av_e4_(a, x.disp);
         }
+        a->pin = a->b->len + immlen;
     } else if (x.sym >= 0) {
         // [base + sym]: always disp32, with an absolute relocation
         i32 b = x.base & 7;
@@ -5174,6 +5183,7 @@ static void av_modrm_(av_asm *a, i32 r, av_rm x, i32 immlen)
         }
         av_addrel_(a->m, a->sec, a->b->len, x.rtype, x.sym, x.disp);
         av_e4_(a, 0);
+        a->pin = a->b->len + immlen;
     } else if (x.base == NOREG) {
         av_e1_(a, 0x04 | rr);
         i32 sc = x.scale == 8 ? 3 : x.scale == 4 ? 2 : x.scale == 2 ? 1 : 0;
@@ -5259,13 +5269,17 @@ static void av_movi_(av_asm *a, i32 sz, i32 d, i64 v)
 // ALU group: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp.
 static void av_alu_(av_asm *a, i32 op, i32 sz, i32 d, av_rm x)
 {
+    a->f0 = a->b->len;
     av_xop_(a, sz, (u32)op*8 + 2, (u32)op*8 + 3, d, x, 0);
+    a->f1 = a->b->len;
 }
 
 static void av_alui_(av_asm *a, i32 op, i32 sz, av_rm x, i64 v)
 {
+    a->f0 = a->b->len;
     if (op == 7 && !v && x.isreg) {   // cmp r, 0: test r, r (the same flags)
         av_xop_(a, sz, 0x84, 0x85, x.reg, x, 0);
+        a->f1 = a->b->len;
         return;
     }
     if (sz == 1) {
@@ -5285,6 +5299,7 @@ static void av_alui_(av_asm *a, i32 op, i32 sz, av_rm x, i64 v)
         if (sz == 2) av_putle_(a->m, a->b, (u64)v, 2);
         else av_e4_(a, v);
     }
+    a->f1 = a->b->len;
 }
 
 static void av_movmi_(av_asm *a, i32 sz, av_rm x, i64 v)
@@ -5293,7 +5308,12 @@ static void av_movmi_(av_asm *a, i32 sz, av_rm x, i64 v)
     av_putle_(a->m, a->b, (u64)v, sz == 1 ? 1 : sz == 2 ? 2 : 4);
 }
 
-static void av_test_(av_asm *a, i32 sz, av_rm x, i32 r) { av_xop_(a, sz, 0x84, 0x85, r, x, 0); }
+static void av_test_(av_asm *a, i32 sz, av_rm x, i32 r)
+{
+    a->f0 = a->b->len;
+    av_xop_(a, sz, 0x84, 0x85, r, x, 0);
+    a->f1 = a->b->len;
+}
 static void av_imul_(av_asm *a, i32 sz, i32 d, av_rm x)  { av_enc_(a, 0, sz == 8, 0, 0x0faf, d, x, 0); }
 // F7 group: 2 not, 3 neg, 4 mul, 5 imul, 6 div, 7 idiv
 static void av_f7_(av_asm *a, i32 op, i32 sz, av_rm x)   { av_xop_(a, sz, 0xf6, 0xf7, op, x, 0); }
@@ -5308,18 +5328,28 @@ static void av_shi_(av_asm *a, i32 op, i32 sz, av_rm x, i32 n)
     av_xop_(a, sz, 0xc0, 0xc1, op, x, 1);
     av_e1_(a, n);
 }
-// n bytes of nops, the long forms (at most 9 bytes each)
-static void av_nops_(av_asm *a, i32 n)
+// the long nops, k + 1 bytes long at nop[k]
+static const u8 av_nop_[9][9] = {
+    {0x90}, {0x66, 0x90}, {0x0f, 0x1f, 0x00}, {0x0f, 0x1f, 0x40, 0x00}, {0x0f, 0x1f, 0x44, 0x00, 0x00},
+    {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00}, {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
+    {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}};
+
+// n bytes of nops at d (at most 9 bytes each)
+static void av_nopsat_(u8 *d, iz n)
 {
-    static const u8 nop[9][9] = {
-        {0x90}, {0x66, 0x90}, {0x0f, 0x1f, 0x00}, {0x0f, 0x1f, 0x40, 0x00}, {0x0f, 0x1f, 0x44, 0x00, 0x00},
-        {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00}, {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
-        {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}};
     while (n > 0) {
-        i32 k = n > 9 ? 9 : n;
-        for (i32 i = 0; i < k; i++) av_e1_(a, nop[k - 1][i]);
+        i32 k = n > 9 ? 9 : (i32)n;
+        for (i32 i = 0; i < k; i++) d[i] = av_nop_[k - 1][i];
+        d += k;
         n -= k;
     }
+}
+
+// n bytes of nops
+static void av_nops_(av_asm *a, i32 n)
+{
+    for (i32 i = 0; i < n; i++) av_e1_(a, 0);
+    av_nopsat_(a->b->data + a->b->len - n, n);
 }
 
 static void av_setcc_(av_asm *a, i32 cc, i32 r) { av_enc_(a, 0, 0, 2, 0x0f90 + (u32)cc, 0, av_R_(r), 0); }
@@ -5361,9 +5391,35 @@ static void av_movaps_(av_asm *a, i32 d, i32 s)
 static void av_movqx_(av_asm *a, b32 w, i32 x, av_rm r) { av_sse_(a, 0x66, w, 0x0f6e, x, r); }
 static void av_movqr_(av_asm *a, b32 w, av_rm r, i32 x) { av_sse_(a, 0x66, w, 0x0f7e, x, r); }
 
+// With a->jalign, a jump of n bytes about to be emitted (with the ALU
+// instruction just before it, which the CPU may fuse with it) neither
+// crosses nor ends at a 32-byte boundary: nops go before them, and the ALU
+// instruction moves after the nops when nothing pins it. As gcc's
+// -mbranches-within-32B-boundaries (binutils) does.
+static void av_jpad_(av_asm *a, i32 n)
+{
+    if (!a->jalign) return;
+    iz p = a->b->len, s = p;
+    if (n == 6 && a->f1 == p && a->f0 < p && a->f0 >= a->pin && p - a->f0 <= 15) s = a->f0;
+    iz e = p + n;
+    if ((s >> 5) == ((e - 1) >> 5) && (e & 31)) return;
+    i32 pad = 32 - (i32)(s & 31);
+    for (i32 i = 0; i < pad; i++) av_put1_(a->m, a->b, 0);
+    u8 *d = a->b->data;
+    for (iz i = p - 1; i >= s; i--) d[i + pad] = d[i];
+    av_nopsat_(d + s, pad);
+    if (s < p) {
+        a->f0 += pad;
+        a->f1 += pad;
+        if (!a->mvn) a->mv0 = s;
+        a->mvn += pad;
+    }
+}
+
 // Jumps with 32-bit displacement; returns where the displacement is.
 static iz av_jmp32_(av_asm *a)
 {
+    av_jpad_(a, 5);
     av_e1_(a, 0xe9);
     av_e4_(a, 0);
     return a->b->len - 4;
@@ -5371,6 +5427,7 @@ static iz av_jmp32_(av_asm *a)
 
 static iz av_jcc32_(av_asm *a, i32 cc)
 {
+    av_jpad_(a, 6);
     av_e1_(a, 0x0f);
     av_e1_(a, 0x80 + cc);
     av_e4_(a, 0);
@@ -6710,6 +6767,7 @@ static av_rm av_fb_(av_cg *g, i64 off)
 static void av_cfamove_(av_cg *g, i32 delta)
 {
     g->spdelta += delta;
+    g->a.pin = g->a.b->len;   // the row's place: the code before stays
     if (!g->fpo || !g->dfn) return;
     av_dfn *df = g->dfn;
     if (df->ncfa == df->ccfa) {
@@ -7300,7 +7358,11 @@ static b32 av_gencmp_(av_cg *g, av_ins *in)
         }
         if (!left) av_alu_(a, 7, sz, s.x.reg, mx);        // cmp reg, mem
         else if (s.isimm) av_alui_(a, 7, sz, mx, s.imm);   // cmp mem, imm
-        else av_xop_(a, sz, 0x38, 0x39, s.x.reg, mx, 0);   // cmp mem, reg
+        else {   // cmp mem, reg
+            a->f0 = a->b->len;
+            av_xop_(a, sz, 0x38, 0x39, s.x.reg, mx, 0);
+            a->f1 = a->b->len;
+        }
         return 0;
     }
     av_value *xa = &g->f->vals[in->a];
@@ -9660,6 +9722,7 @@ static void av_wgencall_(av_cg *g, av_ins *in, i32 at)
         if (how == WA_FLT && !knownfixed) av_movqr_(a, 1, av_R_(av_wgpargs_[k]), XMM0 + k);   // for varargs
     }
     if (retmem) av_lea_(a, RCX, retbuf >= 0 ? av_M_(RSP, (i32)retbuf) : av_slotrm_(g, in->dst, 0));
+    av_jpad_(a, direct ? 5 : 3);
     if (direct) {
         av_e1_(a, 0xe8);
         av_addrel_(m, a->sec, a->b->len, R_X86_64_PLT32, g->out->symmap[cv->ref], cv->imm - 4);
@@ -9845,15 +9908,18 @@ static void av_gencall0_(av_cg *g, av_ins *in, i32 at)
         av_epilogue_(g);
         if (g->fpo) av_cfamove_(g, -(g->frame + 8));
         if (direct) {
+            av_jpad_(a, 5);
             av_e1_(a, 0xe9);
             av_addrel_(m, a->sec, a->b->len, R_X86_64_PLT32, g->out->symmap[cv->ref], cv->imm - 4);
             av_e4_(a, 0);
         } else {
+            av_jpad_(a, 3);
             av_enc_(a, 0, 0, 0, 0xff, 4, av_R_(R11), 0);   // jmp r11
         }
         if (g->fpo) av_cfamove_(g, g->frame + 8);   // the frame again, for what follows
         return;
     }
+    av_jpad_(a, direct ? 5 : 3);
     if (direct) {
         av_e1_(a, 0xe8);
         av_addrel_(m, a->sec, a->b->len, R_X86_64_PLT32, g->out->symmap[cv->ref], cv->imm - 4);
@@ -11302,8 +11368,10 @@ static void av_genins_(av_cg *g, i32 i)
         } else if (av_andbr_(g, i)) {   // x & c only branched on: test
             i32 sz = in->type == AV_I64 ? 8 : 4;
             av_src s = av_isrc_(g, in->a, RAX, 0);
+            a->f0 = a->b->len;
             av_enc_(a, 0, sz == 8, 0, 0xf7, 0, s.x, 4);   // test r/m, imm32
             av_e4_(a, f->vals[in->b].imm);
+            a->f1 = a->b->len;
             g->fused  = 1;
             g->fop    = AV_NE;
             g->ffloat = 0;
@@ -12518,7 +12586,8 @@ static void av_inline_(av_module *m, av_fn *f)
 // jump chains, 2048 jump threading, 4096 promotion of memory in loops,
 // 65536 division by constants as multiplication (code generator), 262144
 // tail recursion as loops, 524288 loads from stores and loads past writes
-// elsewhere (value numbering).
+// elsewhere (value numbering), 1048576 jumps kept off 32-byte boundaries
+// (code generator).
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
@@ -17356,6 +17425,8 @@ static void av_epilogue_(av_cg *g)
     }
 }
 
+static b32 av_jalign_(av_module *m) { return m->opt >= 2 && !(av_optbits_ & 1048576); }
+
 static void av_genfn_(av_out *out, av_fn *f)
 {
     av_module *m = out->m;
@@ -17412,7 +17483,10 @@ static void av_genfn_(av_out *out, av_fn *f)
     }
     av_frame_(g);
 
-    av_secalign_(m, text, 16);
+    // level 2: jumps kept off 32-byte boundaries (av_jpad_), from the
+    // function's start at one
+    b32 jalign = av_jalign_(m);
+    av_secalign_(m, text, jalign ? 32 : 16);
     iz start = text->b.len;
     if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
@@ -17510,15 +17584,25 @@ static void av_genfn_(av_out *out, av_fn *f)
         if (lhead && lhead[k] && k && (a->b->len & 15) && 16 - (a->b->len & 15) <= 10) av_nops_(a, 16 - (i32)(a->b->len & 15));
         boff[k] = a->b->len;
         i32 fix0 = g->nfix;
+        // jumps off 32-byte boundaries (av_jpad_) outside cold blocks
+        b32 bj = jalign && !(b->first <= b->last && f->ins[b->first].op == O_LABEL && av_iscold_(f, (i32)f->ins[b->first].imm));
+        a->f0 = a->f1 = -1;
         for (i32 i = b->first; i <= b->last; i++) {
             if (g->ioff) g->ioff[i] = a->b->len;
+            a->mvn = 0;
+            a->jalign = bj && f->ins[i].op != O_ASM;   // asm's labels are its own
             av_genins_(g, i);
+            if (a->mvn) {   // a compare moved after nops: so do the places recorded in it
+                for (i32 j = i; j >= b->first && g->ioff && g->ioff[j] > a->mv0; j--) g->ioff[j] += a->mvn;
+                for (i32 j = out->nrows - 1; j >= 0 && out->rows[j].off > a->mv0; j--) out->rows[j].off += a->mvn;
+            }
         }
         if (b->falls && b->next < 0 && k == g->nblk - 1) {
             // falls off the end of a void function: into the epilogue
         } else if (b->falls && k + 1 < g->nblk && g->blk[k].next != k + 1) {
             av_jumpto_(g, k + 1);
         }
+        a->jalign = 0;
         if (a->b->len - boff[k] == 5 && g->nfix == fix0 + 1 && a->b->data[boff[k]] == 0xe9
                 && g->fix[fix0].at == boff[k] + 1 && !g->fix[fix0].base) fwd[k] = g->fix[fix0].blk;
     }
@@ -17531,6 +17615,9 @@ static void av_genfn_(av_out *out, av_fn *f)
     if (g->ymm && !g->yret) av_vzeroupper_(g);
     av_epilogue_(g);
     df->cfi_ret = a->b->len - start;
+    a->jalign = jalign && !win;   // Windows' unwinder reads epilogues: no nops in them
+    av_jpad_(a, 1);
+    a->jalign = 0;
     av_e1_(a, 0xc3);   // ret
     for (i32 i = 0; i < g->nfix; i++) {
         av_cgfix *fx = &g->fix[i];
@@ -20593,7 +20680,10 @@ static void av_tlsstubs_(av_out *out)
 {
     av_module *m = out->m;
     av_osec *text = &out->o.secs[out->stext];
-    av_asm a = {m, &text->b, text};
+    av_asm a = {0};
+    a.m = m;
+    a.b = &text->b;
+    a.sec = text;
     static const u8 save[] = {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11};
     for (i32 r = 0; r < 16; r++) {
         if (!out->tlsstub[r]) continue;
@@ -20755,7 +20845,7 @@ static void av_cgall_(av_out *out, av_module *m)
             i32 idx;
             moved[j] = av_rokonst_(out, m, fr->ro.data + fr->vce[j].off, fr->vce[j].n, &idx) - fr->vce[j].off;
         }
-        av_secalign_(m, text, 16);
+        av_secalign_(m, text, av_jalign_(m) ? 32 : 16);   // as av_genfn_ starts it
         iz base = text->b.len;
         av_put_(m, &text->b, fr->b.data, fr->b.len);
         for (i32 r = 0; r < fr->nrels; r++) {

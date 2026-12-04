@@ -47,6 +47,12 @@ for s in $(seq 1 $seeds); do
     objs=$((objs+1))
     check $T/a.o "progen $s" anvil || fail=1
 done
+# -O2 keeps jumps off 32-byte boundaries (Intel's JCC erratum): none in
+# Core3's kernels, where some are without it (AVCC_OPTBITS 1048576)
+for f in tests/bench/anvil-opt.c tests/bench/ck2.c; do
+    $AVCC -O2 -c -o $T/j.o $f && $T/dis jumps $T/j.o > $T/j.txt || { echo "$f: jumps on 32-byte boundaries"; cat $T/j.txt; fail=1; }
+done
+AVCC_OPTBITS=1048576 $AVCC -O2 -c -o $T/j.o tests/bench/ck2.c && $T/dis jumps $T/j.o > /dev/null && { echo "dis jumps: finds nothing"; fail=1; }
 # corrupted objects and random bytes, under sanitizers when they are there
 cc -std=c99 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -o $T/disz tests/dis.c 2> /dev/null || cp $T/dis $T/disz
 ASAN_OPTIONS=detect_leaks=0 $T/disz fuzz 1 $fuzz $T/a.o > /dev/null || { echo "fuzz: failed"; fail=1; }

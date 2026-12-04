@@ -8,6 +8,9 @@
 //                                 the code sections, end to end in out.bin,
 //                                 and its text (objdump's, for out.bin)
 //   dis fuzz seed count           random objects: errors, never crashes
+//   dis jumps in.o                jumps (with the compare or ALU operation
+//                                 before a jcc, fused with it) that cross or
+//                                 end at a 32-byte boundary: exit 1 if any
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -155,6 +158,51 @@ static int insns(char const *in, char const *bin, char const *txt)
     return 0;
 }
 
+static int prefix(char const *s, char const *p) { return !strncmp(s, p, strlen(p)); }
+
+// Intel's JCC erratum: anvil keeps jumps off 32-byte boundaries at -O2
+static int jumps(char const *in)
+{
+    av_obj o = {0};
+    av_module *m = readobj(in, &o);
+    av_lst L = {0};
+    L.m = m;
+    L.o = &o;
+    i64 *key = NEW(m, o.nsyms + 1, i64);
+    for (i32 i = 0; i < o.nsyms; i++) key[i] = o.syms[i].value;
+    long n = 0, bad = 0;
+    for (i32 i = 1; i < o.nsecs; i++) {
+        av_osec *s = &o.secs[i];
+        if (!(s->flags & SHF_EXECINSTR) || s->type != SHT_PROGBITS) continue;
+        if (!av_lstprep_(&L, i, key)) return 2;
+        av_lstscan_(&L);
+        iz prev = -1, prevend = -1;
+        b32 alu = 0;
+        for (iz pos = 0; pos < s->b.len; pos++) {
+            if ((L.kind[pos] & 3) != LK_INSN) continue;
+            av_dins d;
+            i32 len = av_dis1_(s->b.data + pos, s->b.len - pos, pos, &d);
+            if (len <= 0) break;
+            b32 j = d.mn[0] == 'j', jcc = j && !prefix(d.mn, "jmp");
+            if (j || prefix(d.mn, "call") || prefix(d.mn, "ret")) {
+                iz from = jcc && alu && prevend == pos ? prev : pos, end = pos + len;
+                n++;
+                if ((from >> 5) != ((end - 1) >> 5) || !(end & 31)) {
+                    bad++;
+                    printf("%.*s+%lx: %s\n", (int)s->name.len, s->name.data, (long)pos, d.mn);
+                }
+            }
+            alu = prefix(d.mn, "cmp") || prefix(d.mn, "test") || prefix(d.mn, "add") || prefix(d.mn, "sub")
+               || prefix(d.mn, "and") || prefix(d.mn, "inc") || prefix(d.mn, "dec");
+            prev = pos;
+            prevend = pos + len;
+            pos += len - 1;
+        }
+    }
+    printf("%ld jumps, %ld cross or end at a 32-byte boundary\n", n, bad);
+    return bad != 0;
+}
+
 // random objects: real ones with bytes changed, and random bytes
 static int fuzz(unsigned long long seed, int count, char const *base)
 {
@@ -206,6 +254,7 @@ int main(int argc, char **argv)
     }
     if (argc == 4 && !strcmp(argv[1], "same")) return same(argv[2], argv[3]);
     if (argc == 5 && !strcmp(argv[1], "insns")) return insns(argv[2], argv[3], argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "jumps")) return jumps(argv[2]);
     if (argc == 5 && !strcmp(argv[1], "fuzz")) return fuzz(strtoull(argv[2], 0, 10), atoi(argv[3]), argv[4]);
     fprintf(stderr, "usage: dis list in.o out.s | same a.o b.o | insns in.o out.bin out.txt | fuzz seed count base.o\n");
     return 2;
