@@ -13758,12 +13758,14 @@ static void av_opeep_(av_opt *o)
     i32 *def = av_odefs_(o, &nuse);
     // uses that only test for zero (a branch, == 0, != 0), and the block
     // of each instruction (for divisions a remainder can share)
-    i32 *ztest = NEW(o->m, nv, i32), *iblk = NEW(o->m, f->nins, i32);
+    i32 *ztest = NEW(o->m, nv, i32), *iblk = NEW(o->m, f->nins, i32), *divs = 0, ndiv = 0, cdiv = 0;
     for (i32 k = 0; k < o->nb; k++) {
         av_ob *b = &o->b[k];
         for (i32 j = 0; j < b->n; j++) {
             av_ins *in = &f->ins[b->ins[j]];
             iblk[b->ins[j]] = k;
+            if (in->op == O_BIN && (in->sub == B_DIV || in->sub == B_UDIV) && f->vals[in->b].kind == V_INT)
+                *PUSH(o->m, divs, ndiv, cdiv) = b->ins[j];
             if (in->op == O_BR && in->a < nv) ztest[in->a]++;
             if (in->op == O_CMP && (in->sub == AV_EQ || in->sub == AV_NE) && in->a != in->b) {
                 if (f->vals[in->b].kind == V_INT && !f->vals[in->b].imm && in->a < nv) ztest[in->a]++;
@@ -13771,7 +13773,6 @@ static void av_opeep_(av_opt *o)
             }
         }
     }
-    i32 nins0 = f->nins;
     for (i32 k = 0; k < o->nb; k++) {
         av_ob *b = &o->b[k];
         for (i32 j = 0; j < b->n; j++) {
@@ -13853,7 +13854,8 @@ static void av_opeep_(av_opt *o)
                     if (op != B_DIV && mag >= 2 && !isminv && !(op == B_UREM && k2 >= 0) && in->dst < nv) {
                         u8 dop = op == B_REM ? B_DIV : B_UDIV;
                         i32 q = 0, at = -1;   // the quotient, or where it goes
-                        for (i32 di = 0; di < nins0 && !q; di++) {
+                        for (i32 dj = 0; dj < ndiv && !q; dj++) {
+                            i32 di = divs[dj];
                             av_ins *dv = &f->ins[di];
                             if (dv->op != O_BIN || dv->sub != dop || dv->a != in->a || dv->type != in->type
                                     || f->vals[dv->b].kind != V_INT || f->vals[dv->b].imm != vb->imm
