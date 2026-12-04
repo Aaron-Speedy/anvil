@@ -13687,11 +13687,69 @@ static i32 av_oinvcmp_(av_opt *o, i32 *def, i32 nv, i32 x, av_ins **cp)
     return inv[c->sub];
 }
 
+// Whether x is a multiple of 2^k where block blk starts: on the way to
+// blk from the entry is an edge that a branch takes only when x & m is 0
+// (m = 2^j - 1, j >= k, or x % 2^j), its target having that one edge in.
+static b32 av_oexact_(av_opt *o, i32 *def, i32 nv, i32 x, i32 k, i32 blk)
+{
+    av_fn *f = o->f;
+    for (i32 s = blk, guard = 0; guard < 64; guard++) {
+        av_ob *sb = &o->b[s];
+        if (sb->np == 1 && sb->pred[0] != s) {
+            av_ob *pb = &o->b[sb->pred[0]];
+            av_ins *br = pb->n ? &f->ins[pb->ins[pb->n - 1]] : 0;
+            if (br && br->op == O_BR && br->b != (i32)br->imm) {
+                i32 v = br->a;
+                b32 zside = (i32)br->imm == sb->lbl;   // the false edge: v is 0
+                for (i32 hop = 0; hop < 2 && v < nv && def[v] >= 0; hop++) {
+                    av_ins *ci = &f->ins[def[v]];
+                    if (ci->op == O_CMP && (ci->sub == AV_EQ || ci->sub == AV_NE)
+                            && f->vals[ci->b].kind == V_INT && !f->vals[ci->b].imm && av_isint_(f->vals[ci->a].type)) {
+                        if (ci->sub == AV_EQ) zside = !zside;
+                        v = ci->a;
+                        continue;
+                    }
+                    break;
+                }
+                if (zside && br->b != sb->lbl && v < nv && def[v] >= 0) {
+                    av_ins *mi = &f->ins[def[v]];
+                    av_value *mc = &f->vals[mi->b];
+                    if (mi->op == O_BIN && mi->a == x && mc->kind == V_INT && mi->type == f->vals[x].type) {
+                        u64 m = av_is64_(mi->type) ? (u64)mc->imm : (u64)(u32)mc->imm;
+                        u64 want = ((u64)1 << k) - 1;
+                        if (mi->sub == B_AND && (m & want) == want) return 1;
+                        if ((mi->sub == B_REM || mi->sub == B_UREM) && m && !(m & (m - 1)) && m > want) return 1;
+                    }
+                }
+            }
+        }
+        if (s == 0 || sb->idom == s || sb->idom < 0) break;
+        s = sb->idom;
+    }
+    return 0;
+}
+
 static void av_opeep_(av_opt *o)
 {
     av_fn *f = o->f;
     i32 nv = f->nvals, *nuse;
     i32 *def = av_odefs_(o, &nuse);
+    // uses that only test for zero (a branch, == 0, != 0), and the block
+    // of each instruction (for divisions a remainder can share)
+    i32 *ztest = NEW(o->m, nv, i32), *iblk = NEW(o->m, f->nins, i32);
+    for (i32 k = 0; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        for (i32 j = 0; j < b->n; j++) {
+            av_ins *in = &f->ins[b->ins[j]];
+            iblk[b->ins[j]] = k;
+            if (in->op == O_BR && in->a < nv) ztest[in->a]++;
+            if (in->op == O_CMP && (in->sub == AV_EQ || in->sub == AV_NE) && in->a != in->b) {
+                if (f->vals[in->b].kind == V_INT && !f->vals[in->b].imm && in->a < nv) ztest[in->a]++;
+                else if (f->vals[in->a].kind == V_INT && !f->vals[in->a].imm && in->b < nv) ztest[in->b]++;
+            }
+        }
+    }
+    i32 nins0 = f->nins;
     for (i32 k = 0; k < o->nb; k++) {
         av_ob *b = &o->b[k];
         for (i32 j = 0; j < b->n; j++) {
@@ -13747,6 +13805,84 @@ static void av_opeep_(av_opt *o)
                     c = (i64)(0 - (u64)c);
                     if (!w64) c = (i32)c;
                     in->b = av_intval_(f, in->type == AV_PTR ? AV_I64 : in->type, c);   // the op's type: a u8 26 has no -26
+                }
+                // signed x % 2^k only tested for zero: x & (2^k - 1); x / 2^k
+                // where x is known a multiple of 2^k: x >> k; a remainder
+                // by c next to x / c: x - (x / c) * c, the quotient shared
+                if ((op == B_REM || op == B_DIV || op == B_UREM) && !small && in->a < nv && !av_omulti_(o, in->a)
+                        && f->vals[in->a].type == in->type) {
+                    i64 cc = w64 ? c : (i64)(i32)c;
+                    u64 mag = cc < 0 ? 0 - (u64)cc : (u64)cc;
+                    if (op == B_UREM) mag = w64 ? (u64)c : (u64)(u32)c;
+                    i32 k2 = -1;
+                    if (mag >= 2 && !(mag & (mag - 1))) for (k2 = 0; ((u64)1 << k2) != mag; k2++) ;
+                    b32 isminv = op != B_UREM && mag == (w64 ? (u64)1 << 63 : (u64)1 << 31);
+                    av_type it = w64 ? AV_I64 : AV_I32;
+                    if (op == B_REM && k2 > 0 && !isminv && in->dst < nv && nuse[in->dst] && ztest[in->dst] == nuse[in->dst]) {
+                        in->sub = B_AND;
+                        in->b = av_intval_(f, in->type, (i64)(mag - 1));
+                        continue;
+                    }
+                    if (op == B_DIV && k2 > 0 && cc > 0 && av_oexact_(o, def, nv, in->a, k2, k)) {
+                        in->sub = B_SHR;
+                        in->b = av_intval_(f, it, k2);
+                        continue;
+                    }
+                    if (op != B_DIV && mag >= 2 && !isminv && !(op == B_UREM && k2 >= 0) && in->dst < nv) {
+                        u8 dop = op == B_REM ? B_DIV : B_UDIV;
+                        i32 q = 0, at = -1;   // the quotient, or where it goes
+                        for (i32 di = 0; di < nins0 && !q; di++) {
+                            av_ins *dv = &f->ins[di];
+                            if (dv->op != O_BIN || dv->sub != dop || dv->a != in->a || dv->type != in->type
+                                    || f->vals[dv->b].kind != V_INT || f->vals[dv->b].imm != vb->imm
+                                    || !dv->dst || dv->dst >= nv || av_omulti_(o, dv->dst) || def[dv->dst] != di) continue;
+                            i32 db = iblk[di];
+                            if (o->b[db].rpo < 0) continue;
+                            if (db == k) {
+                                i32 p = 0;
+                                while (p < b->n && b->ins[p] != di) p++;
+                                if (p < j) q = dv->dst;
+                                else at = di;
+                            } else if (av_odominates_(o, db, k)) q = dv->dst;
+                        }
+                        if (q || at >= 0) {
+                            i32 rem = b->ins[j], n = 0, ins3[2];
+                            if (!q) {   // a division of its own here; value numbering merges the later one
+                                i32 d = av_onew_(o, O_BIN);
+                                f->ins[d] = f->ins[at];
+                                f->ins[d].dst = q = av_newval_(f, in->type, V_REG);
+                                f->ins[d].line = f->ins[rem].line;
+                                f->ins[d].file = f->ins[rem].file;
+                                ins3[n++] = d;
+                            }
+                            i32 mi = av_onew_(o, O_BIN);
+                            av_ins *mu = &f->ins[mi];
+                            in = &f->ins[rem];
+                            mu->type = in->type;
+                            mu->dst = av_newval_(f, in->type, V_REG);
+                            mu->a = q;
+                            mu = &f->ins[mi];
+                            in = &f->ins[rem];
+                            if (op == B_REM && cc > 0 && k2 > 0) {
+                                mu->sub = B_SHL;
+                                mu->b = av_intval_(f, it, k2);
+                            } else {
+                                mu->sub = B_MUL;
+                                mu->b = in->b;
+                            }
+                            mu->line = in->line;
+                            mu->file = in->file;
+                            ins3[n++] = mi;
+                            in->sub = B_SUB;
+                            in->b = mu->dst;
+                            GROW(o->m, b->ins, b->n, b->c, b->n + n);
+                            for (i32 q2 = b->n - 1 + n; q2 >= j + n; q2--) b->ins[q2] = b->ins[q2 - n];
+                            for (i32 q2 = 0; q2 < n; q2++) b->ins[j + q2] = ins3[q2];
+                            b->n += n;
+                            j += n;
+                            continue;
+                        }
+                    }
                 }
                 // (u8) y & c, c within the small type: y & c (the cast only
                 // clears bits the mask clears too)
@@ -16078,6 +16214,8 @@ static void av_optimize_(av_module *m, av_fn *f)
         if (!(av_optbits_ & 128)) av_obits_(&o);
         av_ocopies_(&o);
         av_ocompact_(&o);
+        // again: arms the algebra made cheap (a division now a shift)
+        if (!(av_optbits_ & 64) && av_oifround_(&o)) { av_orecfg_(&o); av_ocopies_(&o); av_ocompact_(&o); }
     }
     if (av_optstop_ > 3 && !(av_optbits_ & 16)) {
         av_ognn_(&o);
