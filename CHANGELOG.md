@@ -8,6 +8,16 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- `AV_JVM`, the Java virtual machine: `av_object` writes a class file
+  (public static methods over a `long[]` memory, wasm32's C ABI),
+  `av_link` a jar of such objects with a main class (memory, stack,
+  helpers, dispatchers for calls through pointers, `main`, exports and
+  memory accessors in libraries); `av_wasmimport` names Java static
+  methods, `av_wasmexport` exports. Debug information as
+  `LineNumberTable` and `LocalVariableTable`. `av_linkopts.jvmclass`
+  and `jvmversion` (class file version, default 50).
+- avcc `-target jvm`: glibc's 32-bit headers and `cc/jvm/libc.c`, a small
+  C library for the JVM; `java -jar` runs the result.
 - wasm32 `av_link` links relocatable wasm objects and ar archives of them
   (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
   does: symbols resolved across them, data, the function table, globals
@@ -34,6 +44,8 @@ Added:
 
 Fixed:
 
+- avcc on wasm32: `_Block_copy` read the block's size at a 64-bit
+  offset; `_Complex long double` constants were written as `AV_F80`.
 - avcc: a struct from a non-struct (an undeclared function's int) is an
   "incompatible types" error, not an anvil crash.
 - avcc on wasm32: `__builtin_` names other than `__builtin_wasm_` lost

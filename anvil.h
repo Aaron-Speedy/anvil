@@ -311,12 +311,13 @@ void av_pic(av_module *, int32_t on);
 //
 // AV_JVM is the Java virtual machine: wasm32's C ABI (PTR 4 bytes, the
 // same sizes, alignment and passing of aggregates and variadic
-// arguments) over one byte[] of memory. av_object writes a class file of
+// arguments) over one long[] of memory. av_object writes a class file of
 // the module's functions (public static methods), av_link a jar of it and
 // other such objects with a main class (av_linkopts.jvmclass, default
-// Main) holding the memory (public static byte[] mem, little-endian,
-// addresses are ints), the stack pointer (sp), main(String[]), and
-// av_wasmexport's names as public static methods. An undefined function is
+// Main) holding the memory (public static long[] mem: byte address p is
+// bits (p & 7) * 8 of mem[p >> 3]; addresses are ints), the stack pointer
+// (sp), main(String[]), and av_wasmexport's names as public static
+// methods (libraries: with getInt(address), putInt and the like). An undefined function is
 // a Java static method when av_wasmimport names one (module: the class,
 // as java/lang/Math; field: the method; the descriptor from the C types:
 // int for I8 to I32 and pointers, long, float, double), else one of the
@@ -30269,14 +30270,14 @@ static void av_jld_(av_jcg *g, av_type t)
 {
     av_jasm *a = &g->a;
     switch (t) {
-    case AV_I8: av_jo_(a, 0x33); break;
-    case AV_U8: av_jo_(a, 0x33); av_jiconst_(a, 255); av_jo_(a, 0x7e); break;
-    case AV_I16: av_jrt_(g, "l16", "([BI)I"); break;
-    case AV_U16: av_jrt_(g, "l16", "([BI)I"); av_jo_(a, 0x92); break;
-    case AV_I64: av_jrt_(g, "l64", "([BI)J"); break;
-    case AV_F32: av_jrt_(g, "l32", "([BI)I"); av_jstatic_(a, "java/lang/Float", "intBitsToFloat", "(I)F"); break;
-    case AV_F64: av_jrt_(g, "l64", "([BI)J"); av_jstatic_(a, "java/lang/Double", "longBitsToDouble", "(J)D"); break;
-    default: av_jrt_(g, "l32", "([BI)I"); break;
+    case AV_I8: av_jrt_(g, "l8", "([JI)I"); av_jo_(a, 0x91); break;
+    case AV_U8: av_jrt_(g, "l8", "([JI)I"); break;
+    case AV_I16: av_jrt_(g, "l16", "([JI)I"); av_jo_(a, 0x93); break;
+    case AV_U16: av_jrt_(g, "l16", "([JI)I"); break;
+    case AV_I64: av_jrt_(g, "l64", "([JI)J"); break;
+    case AV_F32: av_jrt_(g, "l32", "([JI)I"); av_jstatic_(a, "java/lang/Float", "intBitsToFloat", "(I)F"); break;
+    case AV_F64: av_jrt_(g, "l64", "([JI)J"); av_jstatic_(a, "java/lang/Double", "longBitsToDouble", "(J)D"); break;
+    default: av_jrt_(g, "l32", "([JI)I"); break;
     }
 }
 
@@ -30284,12 +30285,12 @@ static void av_jst_(av_jcg *g, av_type t)
 {
     av_jasm *a = &g->a;
     switch (t) {
-    case AV_I8: case AV_U8: av_jo_(a, 0x54); break;
-    case AV_I16: case AV_U16: av_jrt_(g, "s16", "([BII)V"); break;
-    case AV_I64: av_jrt_(g, "s64", "([BIJ)V"); break;
-    case AV_F32: av_jstatic_(a, "java/lang/Float", "floatToRawIntBits", "(F)I"); av_jrt_(g, "s32", "([BII)V"); break;
-    case AV_F64: av_jstatic_(a, "java/lang/Double", "doubleToRawLongBits", "(D)J"); av_jrt_(g, "s64", "([BIJ)V"); break;
-    default: av_jrt_(g, "s32", "([BII)V"); break;
+    case AV_I8: case AV_U8: av_jrt_(g, "s8", "([JII)V"); break;
+    case AV_I16: case AV_U16: av_jrt_(g, "s16", "([JII)V"); break;
+    case AV_I64: av_jrt_(g, "s64", "([JIJ)V"); break;
+    case AV_F32: av_jstatic_(a, "java/lang/Float", "floatToRawIntBits", "(F)I"); av_jrt_(g, "s32", "([JII)V"); break;
+    case AV_F64: av_jstatic_(a, "java/lang/Double", "doubleToRawLongBits", "(D)J"); av_jrt_(g, "s64", "([JIJ)V"); break;
+    default: av_jrt_(g, "s32", "([JII)V"); break;
     }
 }
 
@@ -30306,15 +30307,26 @@ static void av_jaddr_(av_jcg *g, av_ins *in)
     if ((i32)in->imm) { av_jiconst_(a, in->imm); av_jo_(a, 0x60); }
 }
 
-// Copy size bytes: the destination address in t32, the source's in t32b.
+// Copy size bytes: the destination address in t32, the source's in t32b
+// (small copies: 8 bytes at a time, larger ones: the main class's mv$)
 static void av_jcopy_(av_jcg *g, i64 size)
 {
     av_jasm *a = &g->a;
     if (size <= 0) return;
-    av_jmem_(g); av_jload_(a, 'I', g->t32b);
-    av_jmem_(g); av_jload_(a, 'I', g->t32);
-    av_jiconst_(a, size);
-    av_jstatic_(a, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V");
+    if (size > 64) {
+        av_jload_(a, 'I', g->t32); av_jload_(a, 'I', g->t32b); av_jiconst_(a, size);
+        av_jrt_(g, "mv$", "(III)V");
+        return;
+    }
+    for (i64 off = 0; off < size; ) {
+        i64 n = size - off >= 8 ? 8 : size - off >= 4 ? 4 : size - off >= 2 ? 2 : 1;
+        av_type t = n == 8 ? AV_I64 : n == 4 ? AV_I32 : n == 2 ? AV_U16 : AV_U8;
+        av_jmem_(g); av_jload_(a, 'I', g->t32); if (off) { av_jiconst_(a, off); av_jo_(a, 0x60); }
+        av_jmem_(g); av_jload_(a, 'I', g->t32b); if (off) { av_jiconst_(a, off); av_jo_(a, 0x60); }
+        av_jld_(g, t);
+        av_jst_(g, t);
+        off += n;
+    }
 }
 // copy from value src to value dst (addresses)
 static void av_jcopyv_(av_jcg *g, i32 dst, i32 src, i64 size)
@@ -30633,7 +30645,7 @@ static void av_jcall_ins_(av_jcg *g, av_ins *in)
         }
         if (bi == 2) { av_jval_(g, (i32)f->pool[in->b + 1], 'I'); av_jrt_(g, "grow$", "(I)I"); }
         else av_jrt_(g, "size$", "()I");
-        av_jrtfield_(g, 0xb2, "mem", "[B");
+        av_jrtfield_(g, 0xb2, "mem", "[J");
         av_jstore_(a, 'L', g->mem);
         if (!in->dst) { av_jo_(a, 0x57); return; }
         av_type rt = f->vals[in->dst].type;
@@ -30739,7 +30751,7 @@ static void av_jcall_ins_(av_jcg *g, av_ins *in)
         av_str dd = av_bufstr_(m, &db);
         av_jcall_(a, 0xb8, av_jmref_(&g->J->c, g->J->rt, av_bufstr_(m, &nb), dd), dd);
     }
-    av_jrtfield_(g, 0xb2, "mem", "[B");   // memory may have grown
+    av_jrtfield_(g, 0xb2, "mem", "[J");   // memory may have grown
     av_jstore_(a, 'L', g->mem);
     if (rp == 0 && in->dst && !av_isagg_(rt)) {   // declared void, used: any value
         av_jzero_(a, av_jt_(rt));
@@ -31212,13 +31224,13 @@ static b32 av_jgen_(av_jout *J, av_fn *f, b32 far)
         g->fb = av_jlocal_(a, 'I', 0);
         g->sp0 = av_jlocal_(a, 'I', 0);
     }
-    g->mem = av_jlocal_(a, 'L', av_jclass_(&J->c, S("[B")));
+    g->mem = av_jlocal_(a, 'L', av_jclass_(&J->c, S("[J")));
     if (J->srcfile && f->declfile == J->srcfile) av_jline_(a, f->declline);   // the entry: the declaration's line
     // every local assigned: one set of locals for every frame
     for (i32 k = nparamvars; k < a->nlt; k++) {
         i32 slot = 0;
         for (i32 j = 0; j < k; j++) slot += av_jslots_(a->lt[j]);
-        if (a->lt[k] == 'L') { av_jrtfield_(g, 0xb2, "mem", "[B"); av_jstore_(a, 'L', slot); continue; }
+        if (a->lt[k] == 'L') { av_jrtfield_(g, 0xb2, "mem", "[J"); av_jstore_(a, 'L', slot); continue; }
         av_jzero_(a, a->lt[k]);
         av_jstore_(a, a->lt[k], slot);
     }
@@ -31513,6 +31525,7 @@ typedef struct {
     av_str     main;                  // the main class
     av_str    *need; av_str *needd; i32 nneed, cneed, cneed2;   // main class methods code calls: name, descriptor
     av_str    *stubs; av_str *stubd; i32 nstub, cstub, cstub2;   // undefined weak functions called
+    b32        shared;                // a library: memory's accessors for Java
 } av_jld;
 
 typedef struct { u8 const *p; iz n, at; b32 bad; } av_jrd;
@@ -31897,6 +31910,7 @@ static void av_jmbegin_(av_jasm *a, av_jcls *c, char const *params)
     a->c = c;
     for (char const *p = params; *p; p++) {
         if (*p == 'B') av_jlocal_(a, 'L', av_jclass_(c, S("[B")));
+        else if (*p == 'M') av_jlocal_(a, 'L', av_jclass_(c, S("[J")));
         else if (*p == 'S') av_jlocal_(a, 'L', av_jclass_(c, S("[Ljava/lang/String;")));
         else if (*p == 's') av_jlocal_(a, 'L', av_jclass_(c, S("java/lang/String")));
         else av_jlocal_(a, (u8)*p, 0);
@@ -31924,60 +31938,133 @@ static void av_jmhelpers_(av_jmc *M)
     av_jld *L = M->L;
     av_jcls *c = M->c;
     av_jasm A, *a = &A;
-    b32 l64 = av_jlneeds_(L, "l64") || av_jlneeds_(L, "s64");
-    if (av_jlneeds_(L, "l16")) {   // little-endian loads and stores of byte[]
-        av_jmbegin_(a, c, "BI");
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jo_(a, 0x33); av_jiconst_(a, 255); av_jo_(a, 0x7e);
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jo_(a, 0x04); av_jo_(a, 0x60); av_jo_(a, 0x33);
-        av_jiconst_(a, 8); av_jo_(a, 0x78); av_jo_(a, 0x80); av_jo_(a, 0xac);
-        av_jmend_(c, a, "l16", "([BI)I", 2);
-    }
-    if (av_jlneeds_(L, "l32") || l64 || av_jlneeds_(L, "l64")) {
-        av_jmbegin_(a, c, "BI");
-        for (i32 k = 0; k < 4; k++) {
-            av_jload_(a, 'L', 0); av_jload_(a, 'I', 1);
-            if (k) { av_jiconst_(a, k); av_jo_(a, 0x60); }
-            av_jo_(a, 0x33);
-            if (k < 3) { av_jiconst_(a, 255); av_jo_(a, 0x7e); }
-            if (k) { av_jiconst_(a, 8 * k); av_jo_(a, 0x78); av_jo_(a, 0x80); }
+    // Memory is a long[], little-endian: byte p is bits (p & 7) * 8 of
+    // word p >> 3. lN(m, p) loads N bits (zero-extended), sN(m, p, v)
+    // stores them; an access across two words takes both. l8, s8, l32,
+    // s32 are always here (the runtime's own use them).
+    static char const *const ln[4] = {"l8", "l16", "l32", "l64"}, *const sn[4] = {"s8", "s16", "s32", "s64"};
+    static char const *const ld[4] = {"([JI)I", "([JI)I", "([JI)I", "([JI)J"};
+    static char const *const sd[4] = {"([JII)V", "([JII)V", "([JII)V", "([JIJ)V"};
+    for (i32 k = 0; k < 4; k++) {
+        i32 n = 8 << k;
+        if ((k == 1 || k == 3) && !av_jlneeds_(L, ln[k]) && !L->shared) continue;
+        av_jmbegin_(a, c, "MIIIJ");   // m, p; i, s, w
+        av_jload_(a, 'I', 1); av_jo_(a, 0x06); av_jo_(a, 0x7a); av_jstore_(a, 'I', 2);
+        av_jload_(a, 'I', 1); av_jiconst_(a, 7); av_jo_(a, 0x7e); av_jo_(a, 0x06); av_jo_(a, 0x78); av_jstore_(a, 'I', 3);
+        av_jload_(a, 'L', 0); av_jload_(a, 'I', 2); av_jo_(a, 0x2f); av_jload_(a, 'I', 3); av_jo_(a, 0x7d); av_jstore_(a, 'J', 4);
+        if (n > 8) {   // across: the next word's low bits above
+            i32 done = av_jnewlbl_(a, 0, 0);
+            av_jload_(a, 'I', 3);
+            if (n == 64) av_jbr_(a, 0x99, done);
+            else { av_jiconst_(a, 64 - n); av_jbr_(a, 0xa4, done); }
+            av_jload_(a, 'L', 0); av_jload_(a, 'I', 2); av_jo_(a, 0x04); av_jo_(a, 0x60); av_jo_(a, 0x2f);
+            av_jiconst_(a, 64); av_jload_(a, 'I', 3); av_jo_(a, 0x64); av_jo_(a, 0x79);
+            av_jload_(a, 'J', 4); av_jo_(a, 0x81); av_jstore_(a, 'J', 4);
+            av_jplace_(a, done);
         }
-        av_jo_(a, 0xac);
-        av_jmend_(c, a, "l32", "([BI)I", 2);
+        av_jload_(a, 'J', 4);
+        if (n < 64) {
+            av_jo_(a, 0x88);
+            if (n < 32) { av_jiconst_(a, (1 << n) - 1); av_jo_(a, 0x7e); }
+            av_jo_(a, 0xac);
+        } else av_jo_(a, 0xad);
+        av_jmend_(c, a, ln[k], ld[k], 2);
     }
-    if (av_jlneeds_(L, "l64")) {
-        av_jmbegin_(a, c, "BI");
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jmcall_(M, a, "l32", "([BI)I");
-        av_jo_(a, 0x85); av_jlconst_(a, 0xffffffff); av_jo_(a, 0x7f);
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jo_(a, 0x07); av_jo_(a, 0x60); av_jmcall_(M, a, "l32", "([BI)I");
-        av_jo_(a, 0x85); av_jiconst_(a, 32); av_jo_(a, 0x79); av_jo_(a, 0x81); av_jo_(a, 0xad);
-        av_jmend_(c, a, "l64", "([BI)J", 2);
-    }
-    if (av_jlneeds_(L, "s16")) {
-        av_jmbegin_(a, c, "BII");
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jload_(a, 'I', 2); av_jo_(a, 0x54);
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jo_(a, 0x04); av_jo_(a, 0x60); av_jload_(a, 'I', 2);
-        av_jiconst_(a, 8); av_jo_(a, 0x7a); av_jo_(a, 0x54); av_jo_(a, 0xb1);
-        av_jmend_(c, a, "s16", "([BII)V", 3);
-    }
-    if (av_jlneeds_(L, "s32") || av_jlneeds_(L, "s64") || L->nobjs) {   // s32: main's argv too
-        av_jmbegin_(a, c, "BII");
-        for (i32 k = 0; k < 4; k++) {
-            av_jload_(a, 'L', 0); av_jload_(a, 'I', 1);
-            if (k) { av_jiconst_(a, k); av_jo_(a, 0x60); }
-            av_jload_(a, 'I', 2);
-            if (k) { av_jiconst_(a, 8 * k); av_jo_(a, 0x7a); }
-            av_jo_(a, 0x54);
+    for (i32 k = 0; k < 4; k++) {
+        i32 n = 8 << k;
+        if ((k == 1 || k == 3) && !av_jlneeds_(L, sn[k]) && !L->shared) continue;
+        b32 w = n == 64;
+        av_jmbegin_(a, c, w ? "MIJIIJ" : "MIIIIJ");   // m, p, v; i, s, x (v as a long, masked)
+        i32 vi = 2, ii = w ? 4 : 3, si = ii + 1, xi = si + 1;
+        i64 mask = w ? -1 : (i64)(((u64)1 << n) - 1);
+        av_jload_(a, 'I', 1); av_jo_(a, 0x06); av_jo_(a, 0x7a); av_jstore_(a, 'I', ii);
+        av_jload_(a, 'I', 1); av_jiconst_(a, 7); av_jo_(a, 0x7e); av_jo_(a, 0x06); av_jo_(a, 0x78); av_jstore_(a, 'I', si);
+        if (w) av_jload_(a, 'J', vi);
+        else { av_jload_(a, 'I', vi); av_jo_(a, 0x85); av_jlconst_(a, mask); av_jo_(a, 0x7f); }
+        av_jstore_(a, 'J', xi);
+        // m[i] = m[i] & ~(mask << s) | x << s
+        av_jload_(a, 'L', 0); av_jload_(a, 'I', ii); av_jo_(a, 0x5c); av_jo_(a, 0x2f);
+        av_jlconst_(a, mask); av_jload_(a, 'I', si); av_jo_(a, 0x79); av_jlconst_(a, -1); av_jo_(a, 0x83); av_jo_(a, 0x7f);
+        av_jload_(a, 'J', xi); av_jload_(a, 'I', si); av_jo_(a, 0x79); av_jo_(a, 0x81); av_jo_(a, 0x50);
+        if (n > 8) {   // across: m[i+1] = m[i+1] & -1 << (s - (64 - n)) | x >>> (64 - s)
+            i32 done = av_jnewlbl_(a, 0, 0);
+            av_jload_(a, 'I', si);
+            if (w) av_jbr_(a, 0x99, done);
+            else { av_jiconst_(a, 64 - n); av_jbr_(a, 0xa4, done); }
+            av_jload_(a, 'L', 0); av_jload_(a, 'I', ii); av_jo_(a, 0x04); av_jo_(a, 0x60); av_jo_(a, 0x5c); av_jo_(a, 0x2f);
+            av_jlconst_(a, -1); av_jload_(a, 'I', si); if (!w) { av_jiconst_(a, 64 - n); av_jo_(a, 0x64); } av_jo_(a, 0x79); av_jo_(a, 0x7f);
+            av_jload_(a, 'J', xi); av_jiconst_(a, 64); av_jload_(a, 'I', si); av_jo_(a, 0x64); av_jo_(a, 0x7d); av_jo_(a, 0x81); av_jo_(a, 0x50);
+            av_jplace_(a, done);
         }
         av_jo_(a, 0xb1);
-        av_jmend_(c, a, "s32", "([BII)V", 3);
+        av_jmend_(c, a, sn[k], sd[k], w ? 4 : 3);
     }
-    if (av_jlneeds_(L, "s64")) {
-        av_jmbegin_(a, c, "BIJ");
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jload_(a, 'J', 2); av_jo_(a, 0x88); av_jmcall_(M, a, "s32", "([BII)V");
-        av_jload_(a, 'L', 0); av_jload_(a, 'I', 1); av_jo_(a, 0x07); av_jo_(a, 0x60);
-        av_jload_(a, 'J', 2); av_jiconst_(a, 32); av_jo_(a, 0x7b); av_jo_(a, 0x88); av_jmcall_(M, a, "s32", "([BII)V");
+    {   // mv$(d, s, n): memmove; whole words by System.arraycopy, else bytes
+        av_jmbegin_(a, c, "IIIMI");
+        i32 bytes = av_jnewlbl_(a, 0, 0), back = av_jnewlbl_(a, 0, 0), fl = av_jnewlbl_(a, 0, 0), bl = av_jnewlbl_(a, 0, 0), end = av_jnewlbl_(a, 0, 0);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jstore_(a, 'L', 3);
+        av_jo_(a, 0x03); av_jstore_(a, 'I', 4);
+        av_jload_(a, 'I', 0); av_jload_(a, 'I', 1); av_jo_(a, 0x80); av_jload_(a, 'I', 2); av_jo_(a, 0x80); av_jiconst_(a, 7); av_jo_(a, 0x7e);
+        av_jbr_(a, 0x9a, bytes);
+        av_jload_(a, 'L', 3); av_jload_(a, 'I', 1); av_jo_(a, 0x06); av_jo_(a, 0x7a);
+        av_jload_(a, 'L', 3); av_jload_(a, 'I', 0); av_jo_(a, 0x06); av_jo_(a, 0x7a);
+        av_jload_(a, 'I', 2); av_jo_(a, 0x06); av_jo_(a, 0x7a);
+        av_jstatic_(a, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V");
         av_jo_(a, 0xb1);
-        av_jmend_(c, a, "s64", "([BIJ)V", 4);
+        av_jplace_(a, bytes);
+        av_jload_(a, 'I', 0); av_jload_(a, 'I', 1); av_jbr_(a, 0xa3, back);
+        av_jplace_(a, fl);   // forward
+        av_jload_(a, 'I', 4); av_jload_(a, 'I', 2); av_jbr_(a, 0xa2, end);
+        av_jload_(a, 'L', 3); av_jload_(a, 'I', 0); av_jload_(a, 'I', 4); av_jo_(a, 0x60);
+        av_jload_(a, 'L', 3); av_jload_(a, 'I', 1); av_jload_(a, 'I', 4); av_jo_(a, 0x60); av_jmcall_(M, a, "l8", "([JI)I");
+        av_jmcall_(M, a, "s8", "([JII)V");
+        av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 4); av_put1_(c->m, &a->b, 1);
+        av_jbr_(a, 0xa7, fl);
+        av_jplace_(a, back);
+        av_jload_(a, 'I', 2); av_jstore_(a, 'I', 4);
+        av_jplace_(a, bl);   // backward
+        av_jload_(a, 'I', 4); av_jbr_(a, 0x9e, end);
+        av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 4); av_put1_(c->m, &a->b, 0xff);
+        av_jload_(a, 'L', 3); av_jload_(a, 'I', 0); av_jload_(a, 'I', 4); av_jo_(a, 0x60);
+        av_jload_(a, 'L', 3); av_jload_(a, 'I', 1); av_jload_(a, 'I', 4); av_jo_(a, 0x60); av_jmcall_(M, a, "l8", "([JI)I");
+        av_jmcall_(M, a, "s8", "([JII)V");
+        av_jbr_(a, 0xa7, bl);
+        av_jplace_(a, end);
+        av_jo_(a, 0xb1);
+        av_jmend_(c, a, "mv$", "(III)V", 3);
+    }
+    {   // rd$(p, n): a byte[] of memory's bytes
+        av_jmbegin_(a, c, "IIBIM");
+        i32 loop = av_jnewlbl_(a, 0, 0), end = av_jnewlbl_(a, 0, 0);
+        av_jload_(a, 'I', 1); av_jo1_(a, 0xbc, 8); av_jstore_(a, 'L', 2);
+        av_jo_(a, 0x03); av_jstore_(a, 'I', 3);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jstore_(a, 'L', 4);
+        av_jplace_(a, loop);
+        av_jload_(a, 'I', 3); av_jload_(a, 'I', 1); av_jbr_(a, 0xa2, end);
+        av_jload_(a, 'L', 2); av_jload_(a, 'I', 3);
+        av_jload_(a, 'L', 4); av_jload_(a, 'I', 0); av_jload_(a, 'I', 3); av_jo_(a, 0x60); av_jmcall_(M, a, "l8", "([JI)I");
+        av_jo_(a, 0x91); av_jo_(a, 0x54);
+        av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 3); av_put1_(c->m, &a->b, 1);
+        av_jbr_(a, 0xa7, loop);
+        av_jplace_(a, end);
+        av_jload_(a, 'L', 2); av_jo_(a, 0xb0);
+        av_jmend_(c, a, "rd$", "(II)[B", 2);
+    }
+    {   // wr$(b, p, n): n bytes of b into memory at p
+        av_jmbegin_(a, c, "BIIIM");
+        i32 loop = av_jnewlbl_(a, 0, 0), end = av_jnewlbl_(a, 0, 0);
+        av_jo_(a, 0x03); av_jstore_(a, 'I', 3);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jstore_(a, 'L', 4);
+        av_jplace_(a, loop);
+        av_jload_(a, 'I', 3); av_jload_(a, 'I', 2); av_jbr_(a, 0xa2, end);
+        av_jload_(a, 'L', 4); av_jload_(a, 'I', 1); av_jload_(a, 'I', 3); av_jo_(a, 0x60);
+        av_jload_(a, 'L', 0); av_jload_(a, 'I', 3); av_jo_(a, 0x33);
+        av_jmcall_(M, a, "s8", "([JII)V");
+        av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 3); av_put1_(c->m, &a->b, 1);
+        av_jbr_(a, 0xa7, loop);
+        av_jplace_(a, end);
+        av_jo_(a, 0xb1);
+        av_jmend_(c, a, "wr$", "([BII)V", 3);
     }
     for (i32 i = 0; i < L->nneed; i++) {
         av_str n = L->need[i], d = L->needd[i];
@@ -32109,27 +32196,89 @@ static void av_jmhelpers_(av_jmc *M)
         av_jmend_(c, a, n.data[2] == 'i' ? "fmin" : "fmax", d ? "(DD)D" : "(FF)F", 2);
     }
     if (av_jlneeds_(L, "grow$")) {   // memory.grow: pages more, the old size, or -1
-        av_jmbegin_(a, c, "IIB");
+        av_jmbegin_(a, c, "IIM");
         av_jo_(a, 0x01); av_jstore_(a, 'L', 2);
         i32 ok = av_jnewlbl_(a, 0, 0);
-        av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jo_(a, 0xbe); av_jiconst_(a, 16); av_jo_(a, 0x7c); av_jstore_(a, 'I', 1);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jo_(a, 0xbe); av_jiconst_(a, 13); av_jo_(a, 0x7c); av_jstore_(a, 'I', 1);
         av_jload_(a, 'I', 1); av_jload_(a, 'I', 0); av_jo_(a, 0x60); av_jiconst_(a, 32767); av_jbr_(a, 0xa4, ok);
         av_jo_(a, 0x02); av_jo_(a, 0xac);
         av_jplace_(a, ok);
-        av_jload_(a, 'I', 1); av_jload_(a, 'I', 0); av_jo_(a, 0x60); av_jiconst_(a, 16); av_jo_(a, 0x78);
-        av_jo1_(a, 0xbc, 8); av_jstore_(a, 'L', 2);
-        av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jo_(a, 0x03); av_jload_(a, 'L', 2); av_jo_(a, 0x03);
-        av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jo_(a, 0xbe);
+        av_jload_(a, 'I', 1); av_jload_(a, 'I', 0); av_jo_(a, 0x60); av_jiconst_(a, 13); av_jo_(a, 0x78);
+        av_jo1_(a, 0xbc, 11); av_jstore_(a, 'L', 2);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jo_(a, 0x03); av_jload_(a, 'L', 2); av_jo_(a, 0x03);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jo_(a, 0xbe);
         av_jstatic_(a, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V");
-        av_jload_(a, 'L', 2); av_jmfield_(M, a, 0xb3, "mem", "[B");
+        av_jload_(a, 'L', 2); av_jmfield_(M, a, 0xb3, "mem", "[J");
         av_jload_(a, 'I', 1); av_jo_(a, 0xac);
         av_jmend_(c, a, "grow$", "(I)I", 1);
     }
     if (av_jlneeds_(L, "size$")) {
         av_jmbegin_(a, c, "");
-        av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jo_(a, 0xbe); av_jiconst_(a, 16); av_jo_(a, 0x7c); av_jo_(a, 0xac);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jo_(a, 0xbe); av_jiconst_(a, 13); av_jo_(a, 0x7c); av_jo_(a, 0xac);
         av_jmend_(c, a, "size$", "()I", 0);
     }
+}
+
+// A library's memory for Java: getInt(address), putInt(address, v) and
+// the like, getString (UTF-8 up to a 0), getBytes, putBytes.
+static void av_jmaccess_(av_jmc *M)
+{
+    av_jcls *c = M->c;
+    av_jasm A, *a = &A;
+    static char const *const acc[6][5] = {   // type, helper suffix, conversion to Java and from
+        {"Byte", "B", "8", "\x91", ""}, {"Short", "S", "16", "\x93", ""}, {"Int", "I", "32", "", ""},
+        {"Long", "J", "64", "", ""}, {"Float", "F", "32", "f", "F"}, {"Double", "D", "64", "d", "D"},
+    };
+    for (i32 k = 0; k < 6; k++) {
+        char nm[16] = "get", d[16] = "(I)", h[8] = "l";
+        av_cpy_(nm + 3, acc[k][0], (iz)av_cstr_(acc[k][0]).len + 1);
+        d[3] = acc[k][1][0];
+        av_cpy_(h + 1, acc[k][2], (iz)av_cstr_(acc[k][2]).len + 1);
+        b32 wide = acc[k][2][0] == '6';
+        u8 jt = (u8)acc[k][1][0], t = jt == 'B' || jt == 'S' ? 'I' : jt;
+        av_jmbegin_(a, c, "I");
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jload_(a, 'I', 0);
+        av_jmcall_(M, a, h, wide ? "([JI)J" : "([JI)I");
+        if (acc[k][3][0] == 'f') av_jstatic_(a, "java/lang/Float", "intBitsToFloat", "(I)F");
+        else if (acc[k][3][0] == 'd') av_jstatic_(a, "java/lang/Double", "longBitsToDouble", "(J)D");
+        else if (acc[k][3][0]) av_jo_(a, (u8)acc[k][3][0]);
+        av_jo_(a, t == 'I' ? 0xac : t == 'J' ? 0xad : t == 'F' ? 0xae : 0xaf);
+        av_jmend_(c, a, nm, d, 1);
+        nm[0] = 'p'; nm[1] = 'u'; nm[2] = 't';
+        char pd[16] = "(I?)V", ps[4] = "I?";
+        pd[2] = (char)jt;
+        ps[1] = (char)t;
+        h[0] = 's';
+        av_jmbegin_(a, c, ps);
+        av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jload_(a, 'I', 0); av_jload_(a, t, 1);
+        if (acc[k][4][0] == 'F') av_jstatic_(a, "java/lang/Float", "floatToRawIntBits", "(F)I");
+        else if (acc[k][4][0] == 'D') av_jstatic_(a, "java/lang/Double", "doubleToRawLongBits", "(D)J");
+        av_jmcall_(M, a, h, wide ? "([JIJ)V" : "([JII)V");
+        av_jo_(a, 0xb1);
+        av_jmend_(c, a, nm, pd, 1 + av_jslots_(t));
+    }
+    av_jmbegin_(a, c, "II");
+    av_jload_(a, 'I', 0); av_jload_(a, 'I', 1); av_jmcall_(M, a, "rd$", "(II)[B"); av_jo_(a, 0xb0);
+    av_jmend_(c, a, "getBytes", "(II)[B", 2);
+    av_jmbegin_(a, c, "IB");
+    av_jload_(a, 'L', 1); av_jload_(a, 'I', 0); av_jload_(a, 'L', 1); av_jo_(a, 0xbe); av_jmcall_(M, a, "wr$", "([BII)V"); av_jo_(a, 0xb1);
+    av_jmend_(c, a, "putBytes", "(I[B)V", 2);
+    av_jmbegin_(a, c, "II");   // getString(p): n = 0; while (l8(mem, p + n) != 0) n++
+    i32 loop = av_jnewlbl_(a, 0, 0), end = av_jnewlbl_(a, 0, 0), sc = av_jclass_(c, S("java/lang/String"));
+    av_jo_(a, 0x03); av_jstore_(a, 'I', 1);
+    av_jplace_(a, loop);
+    av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jload_(a, 'I', 0); av_jload_(a, 'I', 1); av_jo_(a, 0x60);
+    av_jmcall_(M, a, "l8", "([JI)I"); av_jbr_(a, 0x99, end);
+    av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 1); av_put1_(c->m, &a->b, 1);
+    av_jbr_(a, 0xa7, loop);
+    av_jplace_(a, end);
+    av_jo2_(a, 0xbb, sc); av_jo_(a, 0x59);
+    av_jload_(a, 'I', 0); av_jload_(a, 'I', 1); av_jmcall_(M, a, "rd$", "(II)[B");
+    av_jo2_(a, 0x13, av_jref1_(c, JC_STRING, av_jutf8_(c, S("UTF-8"), 1)));
+    av_jcall_(a, 0xb7, av_jmref_(c, sc, S("<init>"), S("([BLjava/lang/String;)V")), S("([BLjava/lang/String;)V"));
+    av_jstack_(a, -1);
+    av_jo_(a, 0xb0);
+    av_jmend_(c, a, "getString", "(I)Ljava/lang/String;", 1);
 }
 
 // The default host imports and fmod, as the code calls them.
@@ -32152,21 +32301,25 @@ static void av_jmrtfns_(av_jmc *M)
             av_jfield_(a, 0xb2, av_jfref_(c, av_jclass_(c, S("java/lang/System")), S("out"), S("Ljava/io/PrintStream;")), 'L');
             av_jplace_(a, w);
             av_jo_(a, 0x59);
-            av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jload_(a, 'I', 1); av_jload_(a, 'I', 2);
+            av_jload_(a, 'I', 1); av_jload_(a, 'I', 2); av_jmcall_(M, a, "rd$", "(II)[B");
+            av_jo_(a, 0x03); av_jload_(a, 'I', 2);
             av_jvirtual_(a, "java/io/PrintStream", "write", "([BII)V");
             av_jvirtual_(a, "java/io/PrintStream", "flush", "()V");
             av_jload_(a, 'I', 2); av_jo_(a, 0xac);
             av_jmend_(c, a, "__jvm_write", "(III)I", 3);
         } else if (av_eq_(n, S("__jvm_read"))) {   // (fd, p, n): System.in, 0 at its end
-            av_jmbegin_(a, c, "III");
-            i32 ok = av_jnewlbl_(a, 'I', 0);
+            av_jmbegin_(a, c, "IIIBI");   // fd, p, n; b, k
+            i32 ok = av_jnewlbl_(a, 0, 0);
+            av_jload_(a, 'I', 2); av_jo1_(a, 0xbc, 8); av_jstore_(a, 'L', 3);
             av_jfield_(a, 0xb2, av_jfref_(c, av_jclass_(c, S("java/lang/System")), S("in"), S("Ljava/io/InputStream;")), 'L');
-            av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jload_(a, 'I', 1); av_jload_(a, 'I', 2);
+            av_jload_(a, 'L', 3); av_jo_(a, 0x03); av_jload_(a, 'I', 2);
             av_jvirtual_(a, "java/io/InputStream", "read", "([BII)I");
-            av_jo_(a, 0x59); av_jbr_(a, 0x9c, ok);
-            av_jo_(a, 0x57); av_jo_(a, 0x03);
+            av_jstore_(a, 'I', 4);
+            av_jload_(a, 'I', 4); av_jbr_(a, 0x9d, ok);
+            av_jo_(a, 0x03); av_jo_(a, 0xac);
             av_jplace_(a, ok);
-            av_jo_(a, 0xac);
+            av_jload_(a, 'L', 3); av_jload_(a, 'I', 1); av_jload_(a, 'I', 4); av_jmcall_(M, a, "wr$", "([BII)V");
+            av_jload_(a, 'I', 4); av_jo_(a, 0xac);
             av_jmend_(c, a, "__jvm_read", "(III)I", 3);
         } else if (av_eq_(n, S("__jvm_exit"))) {   // throws the main class's Exit
             av_buf xb = {0};
@@ -32189,18 +32342,17 @@ static void av_jmrtfns_(av_jmc *M)
             av_jmbegin_(a, c, "II");
             i32 sc = av_jclass_(c, S("java/lang/String"));
             av_jo2_(a, 0xbb, sc); av_jo_(a, 0x59);
-            av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jload_(a, 'I', 0); av_jload_(a, 'I', 1);
+            av_jload_(a, 'I', 0); av_jload_(a, 'I', 1); av_jmcall_(M, a, "rd$", "(II)[B");
+            av_jo_(a, 0x03); av_jload_(a, 'I', 1);
             av_jo2_(a, 0x13, av_jref1_(c, JC_STRING, av_jutf8_(c, S("ISO-8859-1"), 1)));
             av_jcall_(a, 0xb7, av_jmref_(c, sc, S("<init>"), S("([BIILjava/lang/String;)V")), S("([BIILjava/lang/String;)V"));
             av_jstack_(a, -1);
             av_jstatic_(a, "java/lang/Double", "parseDouble", "(Ljava/lang/String;)D");
             av_jo_(a, 0xaf);
             av_jmend_(c, a, "__jvm_strtod", "(II)D", 2);
-        } else if (av_eq_(n, S("__jvm_memmove"))) {   // (d, s, n): System.arraycopy
+        } else if (av_eq_(n, S("__jvm_memmove"))) {   // (d, s, n): mv$
             av_jmbegin_(a, c, "III");
-            av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jload_(a, 'I', 1); av_jmfield_(M, a, 0xb2, "mem", "[B");
-            av_jload_(a, 'I', 0); av_jload_(a, 'I', 2);
-            av_jstatic_(a, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V");
+            av_jload_(a, 'I', 0); av_jload_(a, 'I', 1); av_jload_(a, 'I', 2); av_jmcall_(M, a, "mv$", "(III)V");
             av_jo_(a, 0xb1);
             av_jmend_(c, a, "__jvm_memmove", "(III)V", 3);
         } else if (av_eq_(n, S("fmod")) || av_eq_(n, S("fmodf"))) {   // drem is C's fmod
@@ -32332,18 +32484,17 @@ static void av_jmargv_(av_jmc *M)
     av_jstore_(a, 'L', 4);
     av_jmfield_(M, a, 0xb2, "sp", "I"); av_jload_(a, 'L', 4); av_jo_(a, 0xbe); av_jo_(a, 0x04); av_jo_(a, 0x60); av_jo_(a, 0x64);
     av_jmfield_(M, a, 0xb3, "sp", "I");
-    av_jload_(a, 'L', 4); av_jo_(a, 0x03); av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jmfield_(M, a, 0xb2, "sp", "I");
-    av_jload_(a, 'L', 4); av_jo_(a, 0xbe);
-    av_jstatic_(a, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V");
-    av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jmfield_(M, a, 0xb2, "sp", "I"); av_jload_(a, 'L', 4); av_jo_(a, 0xbe); av_jo_(a, 0x60);
-    av_jo_(a, 0x03); av_jo_(a, 0x54);
-    av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jload_(a, 'I', 3); av_jload_(a, 'I', 2); av_jo_(a, 0x07); av_jo_(a, 0x68); av_jo_(a, 0x60);
-    av_jmfield_(M, a, 0xb2, "sp", "I"); av_jmcall_(M, a, "s32", "([BII)V");
+    av_jload_(a, 'L', 4); av_jmfield_(M, a, 0xb2, "sp", "I"); av_jload_(a, 'L', 4); av_jo_(a, 0xbe);
+    av_jmcall_(M, a, "wr$", "([BII)V");
+    av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jmfield_(M, a, 0xb2, "sp", "I"); av_jload_(a, 'L', 4); av_jo_(a, 0xbe); av_jo_(a, 0x60);
+    av_jo_(a, 0x03); av_jmcall_(M, a, "s8", "([JII)V");
+    av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jload_(a, 'I', 3); av_jload_(a, 'I', 2); av_jo_(a, 0x07); av_jo_(a, 0x68); av_jo_(a, 0x60);
+    av_jmfield_(M, a, 0xb2, "sp", "I"); av_jmcall_(M, a, "s32", "([JII)V");
     av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 2); av_put1_(c->m, &a->b, 1);   // iinc i 1
     av_jbr_(a, 0xa7, loop);
     av_jplace_(a, end);
-    av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jload_(a, 'I', 3); av_jload_(a, 'I', 1); av_jo_(a, 0x04); av_jo_(a, 0x60);
-    av_jo_(a, 0x07); av_jo_(a, 0x68); av_jo_(a, 0x60); av_jo_(a, 0x03); av_jmcall_(M, a, "s32", "([BII)V");
+    av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jload_(a, 'I', 3); av_jload_(a, 'I', 1); av_jo_(a, 0x04); av_jo_(a, 0x60);
+    av_jo_(a, 0x07); av_jo_(a, 0x68); av_jo_(a, 0x60); av_jo_(a, 0x03); av_jmcall_(M, a, "s32", "([JII)V");
     av_jmfield_(M, a, 0xb2, "sp", "I"); av_jiconst_(a, -16); av_jo_(a, 0x7e); av_jmfield_(M, a, 0xb3, "sp", "I");
     av_jload_(a, 'I', 3); av_jo_(a, 0xac);
     av_jaddmethod_(c, 0x0008, S("argv$"), S("([Ljava/lang/String;)I"), a, 1, 0, 0);
@@ -32360,9 +32511,9 @@ static void av_jmunpack_(av_jmc *M)
     i32 loop = av_jnewlbl_(a, 0, 0), end = av_jnewlbl_(a, 0, 0);
     av_jplace_(a, loop);
     av_jload_(a, 'I', 2); av_jload_(a, 'I', 3); av_jbr_(a, 0xa2, end);
-    av_jmfield_(M, a, 0xb2, "mem", "[B"); av_jload_(a, 'I', 1); av_jload_(a, 'I', 2); av_jo_(a, 0x60);
+    av_jmfield_(M, a, 0xb2, "mem", "[J"); av_jload_(a, 'I', 1); av_jload_(a, 'I', 2); av_jo_(a, 0x60);
     av_jload_(a, 'L', 0); av_jload_(a, 'I', 2); av_jvirtual_(a, "java/lang/String", "charAt", "(I)C");
-    av_jo_(a, 0x91); av_jo_(a, 0x54);
+    av_jmcall_(M, a, "s8", "([JII)V");
     av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 2); av_put1_(c->m, &a->b, 1);
     av_jbr_(a, 0xa7, loop);
     av_jplace_(a, end);
@@ -32577,16 +32728,18 @@ static av_str av_jlink_(av_module *m, av_linkopts const *opt)
     C.m = m;
     C.version = version;
     av_jmc M = {&L, &C, av_jclass_(&C, L.main)};
-    av_jfieldadd_(&C, 0x0009, S("mem"), S("[B"));
+    av_jfieldadd_(&C, 0x0009, S("mem"), S("[J"));
     av_jfieldadd_(&C, 0x0009, S("sp"), S("I"));
+    L.shared = opt->shared;
     av_jmhelpers_(&M);
+    if (opt->shared) av_jmaccess_(&M);
     av_jmrtfns_(&M);
     av_jmdispatch_(&M);
     av_jasm A, *a = &A;
     av_jmunpack_(&M);
     {   // <clinit>: memory, the stack pointer, the data image in string constants
         av_jmbegin_(a, &C, "");
-        av_jiconst_(a, L.memsize); av_jo1_(a, 0xbc, 8); av_jmfield_(&M, a, 0xb3, "mem", "[B");
+        av_jiconst_(a, L.memsize >> 3); av_jo1_(a, 0xbc, 11); av_jmfield_(&M, a, 0xb3, "mem", "[J");
         av_jiconst_(a, L.stacktop); av_jmfield_(&M, a, 0xb3, "sp", "I");
         for (i64 p = 0; p < L.dataend; ) {
             while (p < L.dataend && !img[p]) p++;

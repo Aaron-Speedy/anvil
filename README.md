@@ -9,7 +9,8 @@ source locations and gdb can step through the result. It also makes
 AArch64 code (AAPCS64), as objects and static executables, and Windows
 x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
-modules, linked with wasm objects and archives.
+modules, linked with wasm objects and archives, and the Java virtual
+machine, as class files and jars that `java -jar` runs.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -299,6 +300,12 @@ and leaves out the frame pointer where nothing needs it. See
   the module, and (through `tests/wasmld.c`, a wasm-ld on it) the
   language tests, ABI tests, random programs and anvil itself with
   wasi-libc in place of wasm-ld.
+- The JVM (`tests/jvm.sh`, with OpenJDK's java, javac and javap): the
+  API's jars (a library Java code calls, its memory read and written
+  through the accessors, a program as class file version 49, the error
+  for a method too large), avcc `-target jvm` on the language tests at
+  -O0 and -O2 against gcc `-m32`, every class under `java
+  -Xverify:all`, and `-g`'s line and local variable tables.
 
 ## A C compiler
 
@@ -347,6 +354,70 @@ They run under node, wasmtime or a browser's WASI shim:
 
     ./avcc -target wasm32-wasi --sysroot=$WASI_SYSROOT -O2 -o prog.wasm prog.c
 
+With `-target jvm` it makes class files (`-c`) and jars for the Java
+virtual machine, with glibc's headers in 32-bit mode (gcc `-m32`'s
+macros less x86's, `long double` as `double`) and a small C library of
+its own, `cc/jvm/libc.c` (stdio on stdin, stdout and stderr, printf
+exact as musl's, malloc, strings, qsort, glibc's `rand`, the math
+`java.lang.Math` lacks, complex and `__int128` helpers; no files,
+setjmp, signals or threads). The jar's main class is named after the
+output; `-g` adds line numbers and local variables, so jdb and IDE
+debuggers step through the C source:
+
+    ./avcc -target jvm -O2 -o hello.jar hello.c && java -jar hello.jar
+    ./avcc -g -target jvm -o prog.jar prog.c && jdb -classpath prog.jar -sourcepath . prog
+
+## The JVM target
+
+`AV_JVM` compiles with wasm32's C ABI (32-bit pointers, the same sizes,
+alignment and passing of structs and variadic arguments) into class
+files that use only `java.lang` (and `java.io`'s standard streams in
+the default host functions): no invokedynamic, reflection, `Unsafe`,
+`java.nio`, native code or class loading at run time. Class files are
+version 50 (Java 6) with stack map frames by default
+(`av_linkopts.jvmversion`: 49 to 65; strictfp up to 60), which d8/R8
+(Android) and GraalVM's native-image take. What a program is, in Java:
+
+- Memory is one `long[]`, `public static long[] mem` of the main class,
+  little-endian: byte address p is bits `(p & 7) * 8` of `mem[p >> 3]`,
+  so an aligned `double` or `long` is one array element. Addresses are
+  `int`s; the first KiB is unused (null faults show as wrong values, not
+  exceptions), then data, a 1 MiB stack (`av_linkopts.wasmstack`), the
+  heap, grown by `__builtin_wasm_memory_grow` (a bigger array, copied).
+  Measured against `byte[]` (OpenJDK 21's C2 does not merge byte loads):
+  `double` kernels 2.4 to 2.7 times faster, byte stores about 1.8 times
+  slower (read, mask, write a word), byte loads and `int`s alike.
+- A function is a `public static` method of its object's class
+  (`Main$0`, `Main$1`, ...) whose descriptor follows the C types: `int`
+  for 8 to 32 bit integers and pointers, `long`, `float`, `double`;
+  structs by address, as on wasm32; values live in JVM locals, memory
+  only for what has its address taken. A call through a pointer goes to
+  a dispatcher of the main class per descriptor (a `tableswitch` on the
+  function's table index). Data is in string constants, unpacked by the
+  main class's static initializer (no resources, under the 64 KiB
+  `<clinit>` limit).
+- The main class (`av_linkopts.jvmclass`, default `Main`) has `mem`,
+  `sp` (the stack pointer), the helpers (unsigned division and
+  comparison, loads and stores, float conversions C needs and Java lacks,
+  all in its own bytecode), `main(String[])` running constructors and C's
+  `main`, and in a library (`shared`) the exports (`av_wasmexport`'s
+  names) as `public static` methods with the accessors `getByte`,
+  `getShort`, `getInt`, `getLong`, `getFloat`, `getDouble`, their `put`
+  pairs, `getString` (UTF-8 up to a 0), `getBytes` and `putBytes`.
+- An undefined function is a Java static method where `av_wasmimport`
+  names one (module: the class in internal form, field: the method; its
+  descriptor from the C prototype), else one of the main class's host
+  functions (`__jvm_write`, `__jvm_read`, `__jvm_exit`, the clocks,
+  `__jvm_strtod`, `__jvm_memmove`) or a `java.lang.Math` method of the
+  same name (`sin`, `pow` and the like). The C library's I/O goes only
+  through those, so a host (Android, a server, a sandbox) that maps them
+  to its own static methods by `av_wasmimport` runs it unchanged.
+- `exit` throws `Main$Exit` (a `RuntimeException`), caught by `main`.
+- Debug information: `SourceFile`, `LineNumberTable` from the source
+  locations (`av_srcfile`, `av_loc`), and `LocalVariableTable` for named
+  scalar variables in JVM locals; variables in memory (address taken,
+  arrays, structs) are not shown.
+
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
@@ -356,8 +427,9 @@ They run under node, wasmtime or a browser's WASI shim:
 
 ## Limits
 
-- Four targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
-  x86-64 Windows (Win64) and WebAssembly (wasm32, clang's C ABI). On
+- Five targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
+  x86-64 Windows (Win64), WebAssembly (wasm32, clang's C ABI) and the
+  JVM (wasm32's C ABI). On
   AArch64: no
   JIT (it runs on the host, x86-64), static executables only (no dynamic
   linking or shared libraries), no inline assembly, no `long double`
@@ -376,6 +448,13 @@ They run under node, wasmtime or a browser's WASI shim:
   wasi-libc's libsetjmp; a struct holding only an `__int128`
   is not passed as clang passes it (an error); no JIT, `AV_F80`, inline
   assembly, vector values or threads.
+- On the JVM: no `AV_F80`, inline assembly, vector values, setjmp and
+  longjmp, threads (atomics are plain memory operations), trampolines
+  (nested functions whose address escapes) or JIT; a function over
+  65535 bytes of bytecode is an error (no splitting); the stack and
+  memory bounds are the array's (an access past it throws
+  `ArrayIndexOutOfBoundsException`); fma is not fused. Untested on
+  Android and GraalVM.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by

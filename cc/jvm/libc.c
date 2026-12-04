@@ -46,15 +46,38 @@ int *__errno_location(void) { return &errno_; }
 
 // ---------------------------------------------------------------- string
 
-void *memmove(void *d, void const *s, size_t n) { if (n) __jvm_memmove(d, s, (int)n); return d; }
-void *memcpy(void *d, void const *s, size_t n) { if (n) __jvm_memmove(d, s, (int)n); return d; }
-void *mempcpy(void *d, void const *s, size_t n) { if (n) __jvm_memmove(d, s, (int)n); return (char *)d + n; }
+// Memory is the main class's long[]: whole aligned words move with
+// System.arraycopy (__jvm_memmove), so copies align both ends when they can.
+void *memcpy(void *d, void const *s, size_t n)
+{
+    char *p = d;
+    char const *q = s;
+    if (n >= 16 && !(((uintptr_t)p ^ (uintptr_t)q) & 7)) {
+        while ((uintptr_t)p & 7) { *p++ = *q++; n--; }
+        size_t w = n & ~(size_t)7;
+        __jvm_memmove(p, q, (int)w);
+        p += w;
+        q += w;
+        n -= w;
+    }
+    while (n >= 8) { uint64_t x; __builtin_memcpy(&x, q, 8); __builtin_memcpy(p, &x, 8); p += 8; q += 8; n -= 8; }
+    if (n >= 4) { uint32_t x; __builtin_memcpy(&x, q, 4); __builtin_memcpy(p, &x, 4); p += 4; q += 4; n -= 4; }
+    while (n--) *p++ = *q++;
+    return d;
+}
+void *memmove(void *d, void const *s, size_t n)
+{
+    if ((char *)d + n <= (char const *)s || (char const *)s + n <= (char *)d) return memcpy(d, s, n);
+    if (n) __jvm_memmove(d, s, (int)n);
+    return d;
+}
+void *mempcpy(void *d, void const *s, size_t n) { return (char *)memcpy(d, s, n) + n; }
 void *memset(void *d, int c, size_t n)
 {
     unsigned char *p = d;
-    while (n && ((uintptr_t)p & 3)) { *p++ = (unsigned char)c; n--; }
-    unsigned w = (unsigned char)c * 0x01010101u;
-    for (; n >= 4; n -= 4, p += 4) *(unsigned *)p = w;
+    while (n && ((uintptr_t)p & 7)) { *p++ = (unsigned char)c; n--; }
+    uint64_t w = (unsigned char)c * 0x0101010101010101ull;
+    for (; n >= 8; n -= 8, p += 8) *(uint64_t *)p = w;
     while (n--) *p++ = (unsigned char)c;
     return d;
 }

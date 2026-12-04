@@ -1,7 +1,7 @@
 #!/bin/sh
 # The JVM (AV_JVM): tests/jvm.sh [AVCC]
 # tests/jvmapi.c's jars (a library whose exports Java code calls, with an
-# import of java.lang.Math, and memory read from Java; a program as class
+# import of java.lang.Math, and memory read and written from Java; a program as class
 # file version 49; the error for a method over 64 KiB); avcc's language
 # tests that are not about x86, threads, setjmp, long double or LP64,
 # built by avcc -target jvm at -O0 and -O2 and run by java -Xverify:all,
@@ -26,20 +26,22 @@ note() { echo "$1"; fail=$((fail+1)); }
 cat > $T/Use.java <<'JAVA'
 public class Use {
     public static void main(String[] a) {
-        int p = Lib.greeting(), n = 0;
-        while (Lib.mem[p + n] != 0) n++;
+        int p = Lib.greeting();
+        Lib.putDouble(64, -2.5);
+        Lib.putShort(71, (short)-3);   // across two words
         System.out.println(Lib.fact(20) + " " + Lib.indirect(1) + " " + Lib.indirect(3) + " " + Lib.indirect(9) + " "
-            + Lib.dist(3, 4) + " " + Lib.bump() + " " + Lib.bump() + " " + new String(Lib.mem, p, n));
+            + Lib.dist(3, 4) + " " + Lib.bump() + " " + Lib.bump() + " " + Lib.getString(p) + " " + Lib.getShort(71)
+            + " " + Lib.getByte(72) + " " + Lib.getInt(p + 3));
     }
 }
 JAVA
 if cc -std=c99 -w -I. -o $T/api tests/jvmapi.c -lm && (cd $T && ./api) > $T/err 2>&1 && grep -q "too large for the JVM" $T/err; then
     (cd $T && for o in 0 2; do javac -cp lib$o.jar -d u$o Use.java && $J -cp lib$o.jar:u$o Use; $J -jar prog$o.jar; echo "exit $?"; done) > $T/got 2>&1
     cat > $T/want <<'OUT'
-2432902008176640000 10 20 -1 5.0 42 43 hi from C
+2432902008176640000 10 20 -1 5.0 42 43 hi from C -3 -1 1836020326
 hello from anvil
 exit 41
-2432902008176640000 10 20 -1 5.0 42 43 hi from C
+2432902008176640000 10 20 -1 5.0 42 43 hi from C -3 -1 1836020326
 hello from anvil
 exit 41
 OUT
