@@ -6094,7 +6094,7 @@ static b32 av_usesrdx_(av_cg *g, av_ins *in)
         return 1;
     case O_BIN:
         if (in->sub == B_DIV || in->sub == B_UDIV || in->sub == B_REM || in->sub == B_UREM || in->sub == B_UMULH) return 1;
-        if (in->sub == B_MUL && in + 1 < f->ins + f->nins && in[1].op == O_CMP && in[1].sub == CO_UMULO) return 1;   // see av_ovfpair_
+        if (in + 1 < f->ins + f->nins && in[1].op == O_CMP && in[1].sub == CO_UMULO) return 1;   // see av_ovfpair_
         break;
     case O_CMP:
         if (in->sub == CO_UMULO) return 1;   // mul: rdx:rax
@@ -7077,7 +7077,43 @@ static void av_x87st_(av_cg *g, i32 v)
 // An add, subtract or multiply of I32 or I64 followed by the overflow
 // check of the same operands (av_addo and friends; an unsigned subtraction
 // and its a < b): the operation sets the flags the check reads, so it is
-// done once, and the check emits nothing.
+// done once, and the check emits nothing. The operation may be in the
+// optimizer's form: x - c as x + -c, x * 2^k as x << k; the pair then
+// does the check's operation (*op on *x and *y), the same value.
+static b32 av_ovfop_(av_fn *f, av_ins *in, av_ins *c, u8 *op, i32 *x, i32 *y)
+{
+    u8 o;
+    switch (c->sub) {
+    case CO_ADDO: case CO_UADDO: o = B_ADD; break;
+    case CO_SUBO: case AV_ULT:   o = B_SUB; break;
+    case CO_MULO: case CO_UMULO: o = B_MUL; break;
+    default: return 0;
+    }
+    b32 w = in->type == AV_I64;
+    av_value *ib = &f->vals[in->b];
+    *op = o;
+    if (in->sub == o) {
+        *x = in->a;
+        *y = in->b;
+        return (c->a == in->a && c->b == in->b) || (o != B_SUB && c->a == in->b && c->b == in->a);
+    }
+    if (o == B_SUB && in->sub == B_ADD && in->a == c->a && ib->kind == V_INT && f->vals[c->b].kind == V_INT) {
+        u64 s = (u64)ib->imm + (u64)f->vals[c->b].imm;
+        *x = c->a;
+        *y = c->b;
+        return w ? !s : !(u32)s;
+    }
+    if (o == B_MUL && in->sub == B_SHL && ib->kind == V_INT && ib->imm >= 0 && ib->imm < (w ? 64 : 32)) {
+        u64 p = (u64)1 << ib->imm;
+        i32 k = c->a == in->a ? c->b : c->b == in->a ? c->a : 0;
+        if (!k || f->vals[k].kind != V_INT) return 0;
+        *x = in->a;
+        *y = k;
+        return w ? (u64)f->vals[k].imm == p : (u32)f->vals[k].imm == (u32)p;
+    }
+    return 0;
+}
+
 static b32 av_ovfpair_(av_cg *g, i32 i)
 {
     av_fn *f = g->f;
@@ -7087,13 +7123,32 @@ static b32 av_ovfpair_(av_cg *g, i32 i)
     if (!in->dst || f->vals[in->dst].kind != V_REG || in->dst == in->a || in->dst == in->b) return 0;
     if ((g->dead && (g->dead[i] || g->dead[i + 1])) || (g->foldld && (g->foldld[i] || g->foldld[i + 1]))) return 0;
     if (f->vals[in->a].type != in->type || f->vals[in->b].type != in->type) return 0;
-    b32 same = c->a == in->a && c->b == in->b, swap = c->a == in->b && c->b == in->a;
-    switch (c->sub) {
-    case CO_ADDO: case CO_UADDO: return in->sub == B_ADD && (same || swap);
-    case CO_MULO: case CO_UMULO: return in->sub == B_MUL && (same || swap);
-    case CO_SUBO: case AV_ULT:   return in->sub == B_SUB && same;
+    if (f->vals[c->a].type != in->type || f->vals[c->b].type != in->type) return 0;
+    u8 op;
+    i32 x, y;
+    return av_ovfop_(f, in, c, &op, &x, &y);
+}
+
+static b32 av_abitmask_(u64 v, b32 sf, u32 *enc);
+
+// x & c (c a constant) whose one use is the branch next: the branch tests
+// x against c (x86 test, AArch64 tst when c is a bitmask immediate).
+static b32 av_andbr_(av_cg *g, i32 i)
+{
+    av_fn *f = g->f;
+    if (i + 1 >= f->nins) return 0;
+    av_ins *in = &f->ins[i], *nx = &f->ins[i + 1];
+    if (in->op != O_BIN || in->sub != B_AND || (in->type != AV_I32 && in->type != AV_I64)) return 0;
+    if (nx->op != O_BR || nx->a != in->dst || !in->dst || f->vals[in->dst].kind != V_REG) return 0;
+    if (g->nuse[in->dst] != 1 || g->ndef[in->dst] != 1) return 0;
+    if ((g->dead && (g->dead[i] || g->dead[i + 1])) || (g->foldld && g->foldld[i])) return 0;
+    av_value *x = &f->vals[in->a], *c = &f->vals[in->b];
+    if (x->kind != V_REG || x->type != in->type || c->kind != V_INT) return 0;
+    if (g->m->target == AV_AARCH64) {
+        u32 enc;
+        return av_abitmask_(in->type == AV_I64 ? (u64)c->imm : (u64)(u32)c->imm, in->type == AV_I64, &enc);
     }
-    return 0;
+    return in->type == AV_I64 ? av_fits32_(c->imm) : 1;
 }
 
 // The operation of such a pair, its flags left for the check (c).
@@ -7101,7 +7156,9 @@ static void av_genovf_(av_cg *g, av_ins *in, av_ins *c)
 {
     av_asm *a = &g->a;
     av_fn *f = g->f;
-    i32 sz = in->type == AV_I64 ? 8 : 4, x = in->a, y = in->b;
+    i32 sz = in->type == AV_I64 ? 8 : 4, x, y;
+    u8 op;
+    av_ovfop_(f, in, c, &op, &x, &y);
     if (c->sub == CO_UMULO) {   // mul: rdx:rax = rax * src
         av_ldi_(g, RAX, x);
         av_src s = av_isrc_(g, y, RCX, 0);
@@ -7109,15 +7166,16 @@ static void av_genovf_(av_cg *g, av_ins *in, av_ins *c)
         av_sti_(g, in->dst, RAX);
         return;
     }
-    if (in->sub != B_SUB) {   // commutative: a constant second, or the result where y is
+    if (op != B_SUB) {   // commutative: a constant second, or the result where y is
         if ((f->vals[x].kind == V_INT && f->vals[y].kind != V_INT)
                 || (f->vals[y].kind == V_REG && g->reg[in->dst] >= 0 && g->reg[y] == g->reg[in->dst])) {
-            x = in->b;
-            y = in->a;
+            i32 t = x;
+            x = y;
+            y = t;
         }
     }
     av_value *yv = &f->vals[y];
-    if (in->sub == B_MUL && yv->kind == V_INT && av_fits32_(yv->imm)) {
+    if (op == B_MUL && yv->kind == V_INT && av_fits32_(yv->imm)) {
         i32 r = av_dreg_(g, in->dst, 0, RAX);
         av_src s = av_isrc_(g, x, RCX, 0);
         av_enc_(a, 0, sz == 8, 0, av_fits8_(yv->imm) ? 0x6b : 0x69, r, s.x,
@@ -7129,14 +7187,14 @@ static void av_genovf_(av_cg *g, av_ins *in, av_ins *c)
     }
     i32 r = av_dreg_(g, in->dst, y, RAX);
     av_ldi_(g, r, x);
-    if (in->sub == B_MUL) {
+    if (op == B_MUL) {
         av_src s = av_isrc_(g, y, RCX, 0);
         av_imul_(a, sz, r, s.x);
     } else {
-        i32 op = in->sub == B_SUB ? 5 : 0;
+        i32 aop = op == B_SUB ? 5 : 0;
         av_src s = av_isrc_(g, y, RCX, 1);
-        if (s.isimm) av_alui_(a, op, sz, av_R_(r), s.imm);
-        else av_alu_(a, op, sz, r, s.x);
+        if (s.isimm) av_alui_(a, aop, sz, av_R_(r), s.imm);
+        else av_alu_(a, aop, sz, r, s.x);
     }
     av_sti_(g, in->dst, r);
 }
@@ -7504,13 +7562,25 @@ static b32 av_gendivk_(av_cg *g, av_ins *in)
         if (!rem) av_shi_(a, 5, 8, av_R_(RDX), k);
         else if (k < 32) av_alui_(a, 4, 8, av_R_(RDX), (i64)(ud - 1));
         else { av_movi_(a, 8, RAX, (i64)(ud - 1)); av_alu_(a, 4, 8, RDX, av_R_(RAX)); }
-    } else if (pow2) {   // round toward zero: add 2^k - 1 to a negative dividend
+    } else if (pow2) {   // round toward zero: t = 2^k - 1 for a negative dividend, else 0
         av_mov_rr_(a, 8, RDX, RCX);
-        av_shi_(a, 7, 8, av_R_(RDX), 63);
+        if (k > 1) av_shi_(a, 7, 8, av_R_(RDX), 63);
         av_shi_(a, 5, 8, av_R_(RDX), 64 - k);
-        av_alu_(a, 0, 8, RDX, av_R_(RCX));
-        av_shi_(a, 7, 8, av_R_(RDX), k);
-        if (d < 0 && !rem) av_f7_(a, 3, 8, av_R_(RDX));   // neg
+        if (!rem) {   // (x + t) >> k
+            av_alu_(a, 0, 8, RDX, av_R_(RCX));
+            av_shi_(a, 7, 8, av_R_(RDX), k);
+            if (d < 0) av_f7_(a, 3, 8, av_R_(RDX));   // neg
+        } else {   // ((x + t) & (2^k - 1)) - t, the sign of x as with |d|
+            av_mov_rr_(a, 8, RAX, RCX);
+            av_alu_(a, 0, 8, RAX, av_R_(RDX));
+            if (k < 32) av_alui_(a, 4, 8, av_R_(RAX), (i64)(ud - 1));
+            else {
+                av_shi_(a, 4, 8, av_R_(RAX), 64 - k);
+                av_shi_(a, 5, 8, av_R_(RAX), 64 - k);
+            }
+            av_alu_(a, 5, 8, RAX, av_R_(RDX));
+            av_mov_rr_(a, 8, RDX, RAX);
+        }
     } else if (sign) {
         i64 mg;
         i32 sh;
@@ -7541,8 +7611,8 @@ static b32 av_gendivk_(av_cg *g, av_ins *in)
             av_mov_rr_(a, 8, RDX, RAX);
         }
     }
-    if (rem && !(pow2 && !sign)) {   // x - q * d (by |d| for a power of two: q was taken for |d|)
-        i64 m = sign && !pow2 ? d : (i64)ud;
+    if (rem && !pow2) {   // x - q * d
+        i64 m = sign ? d : (i64)ud;
         if (av_fits32_(m)) {
             av_enc_(a, 0, 1, 0, 0x69, RDX, av_R_(RDX), 4);   // imul rdx, rdx, imm32
             av_e4_(a, m);
@@ -8772,6 +8842,17 @@ static void av_genbin_(av_cg *g, av_ins *in)
             y = in->a;
         }
         av_value *yv = &g->f->vals[y];
+        i32 rx = g->f->vals[x].kind == V_REG ? g->reg[x] : -1;
+        if (in->sub == B_MUL && yv->kind == V_INT && (yv->imm == 3 || yv->imm == 5 || yv->imm == 9)
+                && t != AV_I8 && t != AV_U8 && t != AV_I16 && t != AV_U16 && rx >= 0 && rx < 16 && rx != RSP) {
+            i32 r = av_dreg_(g, in->dst, 0, RAX);   // x * 3, 5, 9: lea r, [x + x * 2, 4, 8]
+            av_rm m = av_M_(rx, 0);
+            m.index = (i8)rx;
+            m.scale = (u8)(yv->imm - 1);
+            av_enc_(a, 0, sz == 8, 0, 0x8d, r, m, 0);
+            av_sti_(g, in->dst, r);
+            break;
+        }
         if (in->sub == B_MUL && yv->kind == V_INT && av_fits32_(yv->imm)) {
             i32 r = av_dreg_(g, in->dst, 0, RAX);
             av_src s = av_isrc_(g, x, RCX, 0);
@@ -11180,6 +11261,14 @@ static void av_genins_(av_cg *g, i32 i)
         if (av_ovfpair_(g, i)) {   // the overflow check next reads its flags
             av_genovf_(g, in, &f->ins[i + 1]);
             g->ovfat = i + 2;
+        } else if (av_andbr_(g, i)) {   // x & c only branched on: test
+            i32 sz = in->type == AV_I64 ? 8 : 4;
+            av_src s = av_isrc_(g, in->a, RAX, 0);
+            av_enc_(a, 0, sz == 8, 0, 0xf7, 0, s.x, 4);   // test r/m, imm32
+            av_e4_(a, f->vals[in->b].imm);
+            g->fused  = 1;
+            g->fop    = AV_NE;
+            g->ffloat = 0;
         } else {
             av_genbin_(g, in);
         }
@@ -17798,12 +17887,15 @@ static void av_agenovf_(av_cg *g, av_ins *in, av_ins *c)
 {
     av_fn *f = g->f;
     b32 sf = in->type == AV_I64;
-    i32 x = in->a, y = in->b;
-    if (in->sub != B_SUB && f->vals[x].kind == V_INT && f->vals[y].kind != V_INT) {
-        x = in->b;
-        y = in->a;
+    i32 x, y;
+    u8 op;
+    av_ovfop_(f, in, c, &op, &x, &y);
+    if (op != B_SUB && f->vals[x].kind == V_INT && f->vals[y].kind != V_INT) {
+        i32 t = x;
+        x = y;
+        y = t;
     }
-    if (in->sub == B_MUL) {
+    if (op == B_MUL) {
         b32 uns = c->sub == CO_UMULO;
         i32 ra = av_asrc_(g, x, A_T0), rb = av_asrc_(g, y, A_T1);
         if (sf) {
@@ -17823,7 +17915,7 @@ static void av_agenovf_(av_cg *g, av_ins *in, av_ins *c)
         }
         return;
     }
-    b32 sub = in->sub == B_SUB;
+    b32 sub = op == B_SUB;
     i32 r = av_adreg_(g, in->dst, A_T0);
     i32 ra = av_asrc_(g, x, A_T0);
     av_value *yb = &f->vals[y];
@@ -17921,11 +18013,14 @@ static b32 av_agendivk_(av_cg *g, av_ins *in)
         else if (av_abitmask_(ud - 1, 1, &enc)) av_alogi_(g, 1, 0, A_T0, x, enc);
         else { av_amovi_(g, A_T1, ud - 1, 1); av_alogr_(g, 1, 0, 0, A_T0, x, A_T1, 0, 0); }
     } else if (pow2) {   // round toward zero: add 2^k - 1 to a negative dividend
-        av_alsri_(g, 1, 1, A_T0, x, 63);
-        av_alsri_(g, 1, 0, A_T0, A_T0, (u32)(64 - k));
-        av_aaddr_(g, 1, 0, 0, A_T0, A_T0, x, 0, 0);
+        if (k == 1) av_aaddr_(g, 1, 0, 0, A_T0, x, x, 1, 63);   // x + (x >> 63, logical)
+        else {
+            av_alsri_(g, 1, 1, A_T0, x, 63);
+            av_aaddr_(g, 1, 0, 0, A_T0, x, A_T0, 1, (u32)(64 - k));
+        }
         av_alsri_(g, 1, 1, A_T0, A_T0, (u32)k);
-        if (d < 0 && !rem) av_aaddr_(g, 1, 1, 0, A_T0, A_ZR, A_T0, 0, 0);
+        if (rem) av_aaddr_(g, 1, 1, 0, A_T0, x, A_T0, 0, (u32)k);   // x - (q << k)
+        else if (d < 0) av_aaddr_(g, 1, 1, 0, A_T0, A_ZR, A_T0, 0, 0);
     } else if (sign) {
         i64 mg;
         i32 sh;
@@ -17951,8 +18046,8 @@ static b32 av_agendivk_(av_cg *g, av_ins *in)
             av_alsri_(g, 1, 0, A_T0, A_T1, (u32)(sh - 1));
         }
     }
-    if (rem && !(pow2 && !sign)) {   // x - q * d (by |d| for a power of two)
-        i64 m = sign && !pow2 ? d : (i64)ud;
+    if (rem && !pow2) {   // x - q * d
+        i64 m = sign ? d : (i64)ud;
         av_amovi_(g, A_T1, (u64)m, 1);
         av_amadd_(g, 1, 1, A_T0, A_T0, A_T1, x);
     }
@@ -18880,6 +18975,15 @@ static void av_agenins_(av_cg *g, i32 i)
         if (!g->A->mul && av_ovfpair_(g, i)) {   // the overflow check next reads its flags
             av_agenovf_(g, in, nx);
             g->ovfat = i + 2;
+            break;
+        }
+        if (av_andbr_(g, i)) {   // x & c only branched on: tst
+            b32 sf = in->type == AV_I64;
+            u32 enc;
+            av_abitmask_(sf ? (u64)f->vals[in->b].imm : (u64)(u32)f->vals[in->b].imm, sf, &enc);
+            av_alogi_(g, sf, 3, A_ZR, av_asrc_(g, in->a, A_T0), enc);   // ands zr
+            g->fused = 1;
+            g->fop = av_acc_(AV_NE, 0);
             break;
         }
         if (in->sub == B_MUL && av_isint_(in->type) && in->type != AV_I128 && nx && nx->op == O_BIN

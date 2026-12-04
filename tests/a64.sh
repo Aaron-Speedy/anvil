@@ -76,7 +76,7 @@ done
 # than tests/a64rt.c has (and no constructors: anvil's _start runs none)
 if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
     for n in agginline bigcopy bitfield_assign bitint bitint_big bitops bitpromote cold ctmask deadconst \
-             divconst frameaddr gotomany initrange msvc overflow rangecheck switch x87union; do
+             divconst frameaddr gotomany initrange msvc overflow ovfconst rangecheck switch x87union; do
         f=cc/tests/lang/$n.c
         if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
         else gcc -std=gnu23 -w -o $T/g $f -lm && $T/g > $T/want 2>&1 || { note "avcc $n: gcc failed"; continue; }; fi
