@@ -15308,6 +15308,15 @@ static void av_olayout_(av_opt *o)
     u8 *cold = NEW(m, o->nb, u8);
     b32 anycold = 0;
     for (i32 k = 1; k < o->nb; k++) anycold |= cold[k] = (u8)av_iscold_(f, o->b[k].lbl);
+    // and blocks that end unreachable (a trap, a call that does not
+    // return): a failed check jumps out, the code that goes on falls through
+    for (i32 k = 1; k < o->nb; k++) {
+        av_ob *b = &o->b[k];
+        if (cold[k] || b->rpo < 0 || !b->n || f->ins[b->ins[b->n - 1]].op != O_UNREACH) continue;
+        cold[k] = 1;
+        av_setcold_(f, b->lbl);
+        anycold = 1;
+    }
     if (anycold) av_oedges_(o);   // merging left the edges stale
     for (b32 more = anycold; more;) {
         more = 0;
