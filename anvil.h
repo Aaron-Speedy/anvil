@@ -6877,6 +6877,19 @@ static void av_sti_(av_cg *g, i32 v, i32 r)
     else if (g->spill[v]) av_store_(&g->a, 8, av_spillrm_(g, v), r);
 }
 
+static av_rm av_rodata_(av_cg *g, u8 const *bytes, i32 n);
+
+// Float constant v (F32, F64) in .rodata: one load or a memory operand,
+// not mov rax and movq
+static av_rm av_fkonst_(av_cg *g, i32 v)
+{
+    av_value *x = &g->f->vals[v];
+    u8 b[8];
+    i32 n = x->type == AV_F64 ? 8 : 4;
+    for (i32 i = 0; i < n; i++) b[i] = (u8)((u64)x->imm >> 8*i);
+    return av_rodata_(g, b, n);
+}
+
 // Load float value v into xmm register x.
 static void av_ldf_(av_cg *g, i32 xr, i32 v)
 {
@@ -6889,6 +6902,8 @@ static void av_ldf_(av_cg *g, i32 xr, i32 v)
         else if (g->spill[v]) av_movf_(a, dbl, xr, av_spillrm_(g, v));
     } else if (x->kind == V_FLT && x->imm == 0) {
         av_sse_(a, 0, 0, 0x0f57, xr, av_R_(xr));   // xorps
+    } else if (x->kind == V_FLT && (x->type == AV_F64 || x->type == AV_F32)) {
+        av_movf_(a, dbl, xr, av_fkonst_(g, v));
     } else {
         av_ldi_(g, RAX, v);
         av_movqx_(a, 1, xr, av_R_(RAX));
@@ -6900,6 +6915,7 @@ static av_rm av_fsrc_(av_cg *g, i32 v, i32 scratch)
     av_value *x = &g->f->vals[v];
     if (x->kind == V_REG && g->reg[v] >= XMM0) return av_R_(g->reg[v]);
     if (x->kind == V_REG && g->reg[v] < 0 && g->spill[v]) return av_spillrm_(g, v);
+    if (x->kind == V_FLT && x->imm && (x->type == AV_F64 || x->type == AV_F32)) return av_fkonst_(g, v);
     av_ldf_(g, scratch, v);
     return av_R_(scratch);
 }
@@ -8973,11 +8989,12 @@ static void av_genun_(av_cg *g, av_ins *in)
             av_enc_(a, 0x66, 0, 0, dbl ? 0x0f3a0b : 0x0f3a0a, xr & 15, s, 1);   // roundsd
             av_e1_(a, mode[in->sub - U_FLOOR]);
         } break;
-        default:   // neg
+        default: {   // neg: xorps with the sign bits (.rodata)
+            static const u8 sd[16] = {0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x80};
+            static const u8 ss[16] = {0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0x80};
             av_ldf_(g, xr, in->a);
-            av_movi_(a, 8, RAX, dbl ? (i64)((u64)1 << 63) : 0x80000000);
-            av_movqx_(a, 1, XMM14, av_R_(RAX));
-            av_sse_(a, 0, 0, 0x0f57, xr, av_R_(XMM14));   // xorps
+            av_sse_(a, 0, 0, 0x0f57, xr, av_rodata_(g, dbl ? sd : ss, 16));   // xorps
+        }
         }
         av_stfv_(g, in->dst, xr);
         return;
