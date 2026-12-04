@@ -8,6 +8,18 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- `AV_C`, the C target: `av_object` writes the module as one C file in
+  the common subset of C99 and C++11, warning-free at `-Wall -Wextra`
+  under gcc, clang and tcc (C99, C11) and g++ and clang++ (C++11 to
+  C++20), with anvil's integer semantics and the x86-64 System V data
+  layout. With source locations it has `#line` directives and the
+  variables' `av_name` names, so gdb and lldb show the original source
+  (`av_clines` turns the directives off). `ANVIL_HAS_C`.
+- avcc `-target c` (`-c`: the C; else built by `$AVCC_CCC`, default
+  `cc -O2`); `-g` carries the source's lines and names,
+  `-fno-c-lines` leaves the lines out.
+- tests/c.sh (in tests/run.sh): the language tests and random programs
+  through the C target, by every C and C++ compiler found.
 - wasm32 `av_link` links relocatable wasm objects and ar archives of them
   (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
   does: symbols resolved across them, data, the function table, globals
