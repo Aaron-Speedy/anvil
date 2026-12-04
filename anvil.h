@@ -12587,7 +12587,7 @@ static void av_inline_(av_module *m, av_fn *f)
 // 65536 division by constants as multiplication (code generator), 262144
 // tail recursion as loops, 524288 loads from stores and loads past writes
 // elsewhere (value numbering), 1048576 jumps kept off 32-byte boundaries
-// (code generator).
+// (code generator), 2097152 if-conversion of arms with overflow checks.
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
@@ -13823,7 +13823,7 @@ static b32 av_oexact_(av_opt *o, i32 *def, i32 nv, i32 x, i32 k, i32 blk)
                     }
                     break;
                 }
-                if (zside && br->b != sb->lbl && v < nv && def[v] >= 0) {
+                if (zside && v < nv && def[v] >= 0) {   // (x % 2 == 0 takes the true edge)
                     av_ins *mi = &f->ins[def[v]];
                     av_value *mc = &f->vals[mi->b];
                     if (mi->op == O_BIN && mi->a == x && mc->kind == V_INT && mi->type == f->vals[x].type) {
@@ -14376,6 +14376,191 @@ static b32 av_oifround_(av_opt *o)
         av_obpush_(m, &hb->ins, &hb->n, &hb->c, term);
         done[h] = done[t] = done[e] = done[j] = 1;
         changed = 1;
+    }
+    return changed;
+}
+
+// If-conversion of an arm with overflow checks (Core3's checked
+// arithmetic: n = n % 2 == 0 ? n / 2 : 3 * n + 1): the arm is a chain of
+// blocks, each but the last ending in a branch on an overflow check to a
+// block that ends unreachable (the fault). The chain then runs whichever
+// side is taken, and a failed check goes to a new cold block that faults
+// only where the arm was taken (else back into the chain: its values are
+// not used). The other arm's few instructions go before the chain, and the
+// join's phis become selects at its end. A branch that goes either way at
+// random becomes cmovs; the checks stay one jo each, off the values'
+// dependency chain.
+static b32 av_ochkspec_(av_ins *in)   // one of the chain's instructions
+{
+    if (!av_isint_(in->type) || in->type == AV_I128 || !in->dst) return 0;
+    if (in->op == O_BIN) return in->sub != B_DIV && in->sub != B_UDIV && in->sub != B_REM && in->sub != B_UREM;
+    return in->op == O_COPY || in->op == O_UN || in->op == O_CMP || in->op == O_CAST;
+}
+
+// the chain from block c to the join j: its blocks into ch (at most 8,
+// with blocks that only jump); 0 if it is not one or has no check
+static i32 av_ochain_(av_opt *o, i32 c, i32 j, i32 *ch, i32 *nops)
+{
+    av_fn *f = o->f;
+    i32 n = 0, nck = 0;
+    for (i32 k = c; n < 8; ) {
+        av_ob *b = &o->b[k];
+        if (b->rpo < 0 || b->np != 1 || !b->n || b->n > 12) return 0;
+        ch[n++] = k;
+        for (i32 q = 0; q < b->n - 1; q++) {
+            av_ins *in = &f->ins[b->ins[q]];
+            if (in->op == O_NOP) continue;
+            if (!av_ochkspec_(in) || av_omulti_(o, in->dst)) return 0;
+            if (in->op == O_CMP && in->sub >= CO_ADDO) continue;   // with its operation: one instruction
+            if (in->op != O_COPY && in->op != O_CAST && ++*nops > 4) return 0;
+        }
+        av_ins *tm = &f->ins[b->ins[b->n - 1]];
+        if (tm->op == O_JMP) {
+            i32 to = o->lblk[tm->imm];
+            if (to == j) return nck ? n : 0;
+            k = to;
+            continue;
+        }
+        if (tm->op != O_BR || f->vals[tm->a].kind != V_REG) return 0;
+        // on an overflow check made here, to a fault
+        av_ins *ck = 0;
+        for (i32 q = b->n - 2; q >= 0 && !ck; q--) if (f->ins[b->ins[q]].dst == tm->a) ck = &f->ins[b->ins[q]];
+        if (!ck || ck->op != O_CMP || ck->sub < CO_ADDO) return 0;
+        i32 bt = o->lblk[tm->b], bf = o->lblk[(i32)tm->imm], fault = -1;
+        for (i32 s = 0; s < 2; s++) {
+            av_ob *fb = &o->b[s ? bf : bt];
+            if (fb->n && f->ins[fb->ins[fb->n - 1]].op == O_UNREACH) fault = s;
+        }
+        if (fault < 0) return 0;
+        nck++;
+        k = fault ? bt : bf;
+        if (k == j) return n;
+    }
+    return 0;
+}
+
+static b32 av_oifchkround_(av_opt *o)
+{
+    av_fn *f = o->f;
+    av_module *m = o->m;
+    i32 nb0 = o->nb;   // blocks made here are left alone this round
+    u8 *done = NEW(m, nb0, u8);
+    b32 changed = 0;
+    for (i32 h = 0; h < nb0; h++) {
+        av_ob *hb = &o->b[h];
+        if (hb->rpo < 0 || !hb->n || done[h]) continue;
+        av_ins *br = &f->ins[hb->ins[hb->n - 1]];
+        if (br->op != O_BR || f->vals[br->a].kind != V_REG || !av_isint_(f->vals[br->a].type)
+                || f->vals[br->a].type == AV_I128) continue;
+        i32 t = o->lblk[br->b], e = o->lblk[(i32)br->imm];
+        if (t == e || t == h || e == h) continue;
+        for (i32 side = 0; side < 2; side++) {   // side 0: the chain is the true arm
+            i32 c = side ? e : t, s = side ? t : e;
+            av_ob *sb = &o->b[s];
+            // the other arm: a block of a few instructions, or none
+            i32 j = sb->np == 1 && sb->ns == 1 ? sb->succ[0] : s;
+            b32 sarm = j != s;
+            i32 nops = 0, ch[8];
+            if (sarm && !av_ospec_(o, sb, &nops)) continue;
+            if (j <= 0 || j == h || j >= nb0 || s >= nb0 || c >= nb0 || o->b[j].np != 2 || done[s] || done[j] || done[c]) continue;
+            nops = 0;
+            i32 nch = av_ochain_(o, c, j, ch, &nops);
+            if (!nch) continue;
+            b32 bad = 0;
+            for (i32 q = 0; q < nch; q++) bad |= ch[q] >= nb0 || done[ch[q]] || ch[q] == h || ch[q] == s;
+            av_ob *jb = &o->b[j];
+            i32 pk = ch[nch - 1], ps = sarm ? s : h, qk = -1, qs = -1;
+            for (i32 q = 0; q < 2; q++) {
+                if (jb->pred[q] == pk && qk < 0) qk = q;
+                else if (jb->pred[q] == ps && qs < 0) qs = q;
+            }
+            if (bad || qk < 0 || qs < 0) continue;
+            i32 nphi = 0;
+            for (i32 k = 0; k < jb->n && !bad; k++) {
+                av_ins *in = &f->ins[jb->ins[k]];
+                if (in->op != O_PHI) break;
+                i32 v1 = (i32)f->pool[in->imm + 1 + qk], v2 = (i32)f->pool[in->imm + 1 + qs];
+                bad = ++nphi > 4 || !av_isint_(in->type) || in->type == AV_I128 || !v1 || !v2
+                   || (f->vals[v1].kind != V_REG && f->vals[v1].kind != V_INT)
+                   || (f->vals[v2].kind != V_REG && f->vals[v2].kind != V_INT);
+            }
+            if (bad) continue;
+            // H: the other arm's instructions, whether the chain's arm is
+            // taken (0 or 1), then on into the chain
+            i32 cond = br->a, term = hb->ins[--hb->n];
+            if (sarm) {
+                for (i32 k = 0; k < sb->n - 1; k++) {
+                    av_obpush_(m, &hb->ins, &hb->n, &hb->c, sb->ins[k]);
+                    hb = &o->b[h];
+                }
+                sb->n = 0;
+                sb->rpo = -1;
+            }
+            br = &f->ins[term];
+            br->op = O_JMP;
+            br->imm = o->b[c].lbl;
+            br->a = br->b = 0;
+            av_obpush_(m, &hb->ins, &hb->n, &hb->c, term);
+            // each failed check: to a new cold block, which faults where
+            // the arm is taken and goes on in the chain where it is not
+            for (i32 q = 0; q < nch; q++) {
+                av_ins *cb = &f->ins[o->b[ch[q]].ins[o->b[ch[q]].n - 1]];
+                if (cb->op != O_BR) continue;
+                av_ob *fb = &o->b[o->lblk[cb->b]];
+                b32 ftrue = fb->n && f->ins[fb->ins[fb->n - 1]].op == O_UNREACH;
+                i32 fl = ftrue ? cb->b : (i32)cb->imm, nl = ftrue ? (i32)cb->imm : cb->b;
+                if (o->nb == o->cb) {
+                    av_ob *nbs = NEW(m, o->cb * 2, av_ob);
+                    av_cpy_(nbs, o->b, (iz)o->nb * (iz)sizeof(av_ob));
+                    o->b = nbs;
+                    o->cb *= 2;
+                }
+                i32 x = o->nb++;
+                av_ob *xb = &o->b[x];
+                av_zero_(xb, (iz)sizeof(*xb));
+                xb->lbl = av_newlbl_(f);
+                xb->rpo = 0;
+                i32 *nlk = NEW(m, f->nlbls, i32);
+                for (i32 l = 0; l < f->nlbls - 1; l++) nlk[l] = o->lblk[l];
+                nlk[f->nlbls - 1] = x;
+                o->lblk = nlk;
+                av_setcold_(f, xb->lbl);
+                i32 xi = av_onew_(o, O_BR);
+                av_ins *xbr = &f->ins[xi];
+                xbr->a = cond;
+                xbr->b = side ? nl : fl;
+                xbr->imm = side ? fl : nl;
+                av_obpush_(m, &xb->ins, &xb->n, &xb->c, xi);
+                cb = &f->ins[o->b[ch[q]].ins[o->b[ch[q]].n - 1]];
+                if (ftrue) cb->b = xb->lbl;
+                else cb->imm = xb->lbl;
+            }
+            // the join's phis: selects at the chain's end
+            jb = &o->b[j];
+            av_ob *kb = &o->b[pk];
+            i32 kterm = kb->ins[--kb->n];
+            for (i32 k = 0; k < jb->n; k++) {
+                av_ins *in = &f->ins[jb->ins[k]];
+                if (in->op != O_PHI) break;
+                i32 v1 = (i32)f->pool[in->imm + 1 + qk], v2 = (i32)f->pool[in->imm + 1 + qs];
+                in->op = O_SELECT;
+                in->idx = cond;
+                in->a = side ? v2 : v1;
+                in->b = side ? v1 : v2;
+                in->imm = 0;
+                av_obpush_(m, &kb->ins, &kb->n, &kb->c, jb->ins[k]);
+                kb = &o->b[pk];
+                jb->ins[k] = -1;
+            }
+            av_obpush_(m, &kb->ins, &kb->n, &kb->c, kterm);
+            i32 w = 0;
+            for (i32 k = 0; k < jb->n; k++) if (jb->ins[k] >= 0) jb->ins[w++] = jb->ins[k];
+            jb->n = w;
+            done[h] = done[s] = done[j] = 1;
+            for (i32 q = 0; q < nch; q++) done[ch[q]] = 1;
+            changed = 1;
+            break;
+        }
     }
     return changed;
 }
@@ -16640,12 +16825,16 @@ static void av_optimize_(av_module *m, av_fn *f)
         av_ocompact_(&o);
         // again: arms the algebra made cheap (a division now a shift)
         if (!(av_optbits_ & 64) && av_oifround_(&o)) { av_orecfg_(&o); av_ocopies_(&o); av_ocompact_(&o); }
+        if (!(av_optbits_ & 2097152) && av_oifchkround_(&o)) { av_orecfg_(&o); av_ocopies_(&o); av_ocompact_(&o); }
     }
     if (av_optstop_ > 3 && !(av_optbits_ & 16)) {
         av_ognn_(&o);
         if (!(av_optbits_ & 32)) av_opeep_(&o);   // again, on merged values
         av_ocopies_(&o);
         av_ocompact_(&o);
+        // arms with overflow checks, now that the algebra had its second
+        // look (an exact division after a test of x % 2 is a shift now)
+        if (!(av_optbits_ & 2097152) && av_oifchkround_(&o)) { av_orecfg_(&o); av_ocopies_(&o); av_ocompact_(&o); }
     }
     if (av_optstop_ > 4 && !(av_optbits_ & 8)) av_olicm_(&o);
     if (av_optstop_ > 4 && !(av_optbits_ & 4096)) av_opromem_(&o);
