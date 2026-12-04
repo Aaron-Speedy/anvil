@@ -12514,11 +12514,11 @@ static void av_inline_(av_module *m, av_fn *f)
 // generator, which never sees SSA. av_optbits_ leaves passes out, for
 // bisecting: 1 copies, 2 trivial phis, 4 inlining, 8 code motion, 16
 // value numbering, 32 algebra, 64 if-conversion, 128 known bits, 256
-// address folding, 512 promotion of stack slots, 1024 loop rotation and
-// jump chains, 2048 jump threading, 4096 promotion of memory in loops,
-// 65536 division by constants as multiplication (code generator), 262144
-// tail recursion as loops, 524288 loads from stores and loads past writes
-// elsewhere (value numbering).
+// address folding, 512 promotion of stack slots, 1024 loop rotation,
+// jump chains and loop head alignment, 2048 jump threading, 4096
+// promotion of memory in loops, 65536 division by constants as
+// multiplication (code generator), 262144 tail recursion as loops, 524288
+// loads from stores and loads past writes elsewhere (value numbering).
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 

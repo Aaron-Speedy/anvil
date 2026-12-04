@@ -62,6 +62,51 @@ quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 
+### 2026-12-04 (optimizer for Core3's benchmarks, branch opt-core3)
+
+Core3's run-speed table (core3 design/BENCH.md) puts three gaps on anvil:
+collatz's n % 2 == 0 and n / 2, checked arithmetic done twice, fib.
+The paused WIP d591fee was split into 988b77b (codegen: checked ops in
+the optimizer's forms, signed pow2 div/rem, test/tst, lea) and d3c4a99
+(algebra: rem by 2^k tested for zero is a mask, exact div after a branch
+is a shift, rem shares a div's quotient, if-conversion again); then:
+- 541261e, f1036ee: self tail recursion as a loop, with an accumulator
+  for x op f(..) (+ * & | ^ on integers), before SSA, only when no frame
+  object is in use (slots left, alloca, frame addresses, asm, setjmp).
+- dfa865e: value numbering forwards a store's or load's value to a later
+  load of the same root + offset past stores that cannot overlap.
+- 7d4d55a: x86-64 float constants from .rodata (memory operands), neg
+  by one xorps; 6199383 setcc into the result's register; 357f667
+  checked x * 2 as add; f1833f7 blocks ending unreachable laid out last
+  (failed checks jump forward); ab51dc0 loop heads 16-byte aligned.
+- The suites found nothing wrong with the WIP itself (its run.sh and
+  deep check matched d591fee's parent); tests that changed meaning:
+  unwind.c (its recursion is now a loop: a volatile read keeps the
+  frames), tailrec.c's depth (mingw -O0 and wasm32 clang -O0 stacks).
+
+Core-customs, best of 7, ms (gcc -O2 in brackets). Core3's kernels.c by
+avcc -O2, 64b848b -> ab51dc0: fib 11.1 -> 6.3..8.2 [3.3] (the same code
+moves 6.3 to 8.2 with where the function lands), collatz 302.3 -> 136.3
+[152.3], struct 14.9 -> 14.9 [14.9], strings 55.7 -> 56.9 [50.6],
+listmap 46.2 -> 37..46 [32..38] (noisy run to run), floats 72.7 -> 72.8
+[68.6], particles 37.8 -> 36.9 [27.5]. tests/bench repros: collatz 85.4
+-> 37.6 [44.7], dec 173.8 -> 148.9 [124.2], fib(30) 4.24 -> 2.09 [1.31],
+cloop 198.6 -> 149.9 [248.4], cthru 142.6 -> 82.4 [83.2].
+
+Left: fib is still 2x gcc (gcc also inlines the recursion into itself
+several levels; one level of anvil's inliner on the unoptimized body made
+it slower, a TRE'd body would be needed); particles 1.3x (gcc keeps the
+constants in registers, walks a pointer and adds x, y as one vector);
+strings (gcc vectorizes the byte count); function placement noise.
+
+Results at ab51dc0 (core-customs, tests/run.sh): lang 54/0, ASan lang
+54/0, QBE 49 passed 1 skipped, c-testsuite 220/0, tcc tests2 115 passed 24
+failed 8 skipped, csmith 28 passed 2 skipped, wasm32 350/0, disassembler
+ok; driver 23/4 and aarch64/windows there fail for missing qemu, mingw
+and stubs-32.h, as on 64b848b. Local (vigor): a64.sh 40/0, win.sh 40/0.
+Deep check: prog.sh O2 400 seeds 0 failed, O1 200 seeds 0 failed, csmith
+-O2 135 passed 0 failed 15 skipped. avcc -O2 compiling avcc.c, best of 7:
+476 -> 489 ms (+2.7%).
 ### 2026-12-03 (avcc links wasm with av_link; Core3 fixes, branch wasm-avld)
 
 - avcc's wasm32 path links through av_link (crt1-command.o, the objects,

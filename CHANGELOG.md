@@ -32,6 +32,28 @@ Added:
   cparse marks transparent (`CP_TF_TRANSPARENT`); a plain union is an
   error, as with gcc.
 
+Changed (faster code, from Core3's benchmarks):
+
+- Checked add, subtract and multiply (`av_addo` and friends) stay one
+  instruction and a jo when the optimizer has rewritten them (x - c as
+  x + -c, x * 2^k as x << k).
+- Signed x % 2^k only tested for zero is a mask; x / 2^k after a branch
+  that showed x a multiple of 2^k is a shift; x % c next to x / c
+  shares the quotient; signed division and remainder by 2^k are shifts
+  and a mask (x86-64, AArch64). x & c only branched on is test/tst;
+  x * 3, 5, 9 is one lea.
+- Self-recursive tail calls are loops, with an accumulator for
+  `return x op f(..)` (+ * & | ^ on integers): fib's second call.
+- Value numbering forwards a stored or loaded value to a later load of
+  the same place past stores to other fields of the object.
+- x86-64: float constants are loaded from .rodata (or are the memory
+  operand), not built in rax; float negation is one xorps.
+- Blocks that end unreachable (traps, calls that do not return) are laid
+  out last: a failed check is a forward jump, the rest falls through.
+- x86-64: a signed checked x * 2 is add x, x; a comparison's 0/1 value is
+  set in its own register; at level 2 loop heads are 16-byte aligned
+  (at most 10 bytes of nops), as gcc does.
+
 Fixed:
 
 - avcc: a struct from a non-struct (an undeclared function's int) is an
