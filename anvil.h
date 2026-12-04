@@ -812,6 +812,33 @@ void     av_dt_value(av_fn *, av_val, av_dtype);   // for a value given av_name
 void     av_dt_return(av_fn *, av_dtype);
 void     av_dt_global(av_module *, av_str sym, av_dtype);   // a global variable
 
+// More of the debugger's view (ANVIL_DEBUG_API 2 and later).
+// A scalar printed by an encoding of its own (av_dt_scalar picks one from
+// the type: signed, unsigned char for U8, float): a C char is
+// AV_ENC_SCHAR, unsigned int AV_ENC_UNSIGNED, _Bool AV_ENC_BOOL.
+#define ANVIL_DEBUG_API 2
+enum { AV_ENC_BOOL = 2, AV_ENC_FLOAT = 4, AV_ENC_SIGNED = 5, AV_ENC_SCHAR = 6,
+       AV_ENC_UNSIGNED = 7, AV_ENC_UCHAR = 8 };
+av_dtype av_dt_base(av_module *, av_str name, av_type, int32_t enc);
+// An enumeration stored as the integer type t, its constants added after.
+av_dtype av_dt_enum(av_module *, av_str name, av_type t);
+void     av_dt_enumval(av_module *, av_dtype en, av_str name, int64_t value);
+// A qualified type (AV_DQ_CONST | AV_DQ_VOLATILE); type 0 is void.
+enum { AV_DQ_CONST = 1, AV_DQ_VOLATILE = 2 };
+av_dtype av_dt_qual(av_module *, av_dtype, int32_t quals);
+// A function type, for pointers to functions: its result (0: void),
+// its parameters' types, and whether more may follow (...).
+av_dtype av_dt_func(av_module *, av_dtype ret, int32_t nparams,
+                    av_dtype const *params, int32_t variadic);
+// The function's name in the debugger (its symbol is then the linkage
+// name): Core's square for the symbol core.square.1f2e.
+void     av_dt_name(av_fn *, av_str name);
+// Lexical blocks: values named between av_scope and its av_endscope are
+// visible in the code made between them (shadowed names, C's blocks).
+// Scopes nest; av_ret and the function's end close any left open.
+void     av_scope(av_fn *);
+void     av_endscope(av_fn *);
+
 // ----------------------------------------------------------------------
 // Output
 // ----------------------------------------------------------------------
@@ -1241,10 +1268,13 @@ typedef struct {
     i64     imm;      // V_INT value, V_FLT bits, V_SYM addend
     av_str  name;
     av_dtype dt;      // debug type
+    i32     scope;    // named: its lexical block or inlined call (av_fscope), 0 the function's
 } av_value;
 
 enum { V_NONE, V_REG, V_INT, V_FLT, V_SYM, V_SLOT, V_VEC };   // V_VEC: imm is the offset in m->vbytes
-enum { VF_PARAM = 1, VF_NAMED = 2, VF_CHAIN = 4, VF_DBG = 8 };   // DBG: a renamed copy of a named value
+enum { VF_PARAM = 1, VF_NAMED = 2, VF_CHAIN = 4, VF_DBG = 8, VF_IPARAM = 16, VF_CONST = 32 };
+// DBG: a renamed copy of a named value, or an inlined function's (IPARAM: its parameter);
+// CONST: a named value optimized into the constant value ref (V_INT, V_SYM), for the debugger
 
 typedef struct {
     u8      op;
@@ -1258,6 +1288,7 @@ typedef struct {
     i32     line;
     i16     col;
     i16     file;
+    i32     scope;     // debug info: its lexical block or inlined call, 0 the function's
 } av_ins;
 
 typedef struct {
@@ -1325,6 +1356,19 @@ struct av_fn {
     b32        rotated;    // loops rotated, after all inlining
     av_ins     scratch;                      // target for unreachable code
     av_dtype   retdt;
+    av_str     dname;      // av_dt_name: the debugger's name, if not the symbol
+    struct av_fscope *scopes; i32 nscopes, cscopes;   // [0] unused: scope 0 is the function's
+    i32        curscope;   // scope of what is emitted now
+};
+
+// A lexical block (origin 0), or the code of a function inlined at a call
+// (line, col, file the call's; name, declline, declfile the callee's).
+struct av_fscope {
+    i32    parent;
+    b32    inlined;
+    i32    line, col, file;
+    av_str name;
+    i32    declline, declfile;
 };
 
 struct av_module {
@@ -1369,16 +1413,17 @@ struct av_module {
     struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
 };
 
-enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
+enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF, DT_ENUM, DT_QUAL, DT_FUNC };
 typedef struct { av_str name; av_dtype dt; i64 off; i32 boff, bits; } av_dtfield;
 struct av_dt {
     u8         kind;
     av_str     name;
-    av_type    type;      // DT_SCALAR
-    av_dtype   target;    // pointer, array element, typedef
-    i64        count;     // array length, record size
-    b32        isunion;
-    av_dtfield *fields; i32 nfields, cfields;
+    av_type    type;      // DT_SCALAR, DT_ENUM
+    av_dtype   target;    // pointer, array element, typedef, qualified, function result
+    i64        count;     // array length, record size, qualifiers
+    b32        isunion;   // function: variadic
+    i32        enc;       // DT_SCALAR: AV_ENC_*, 0 by its type
+    av_dtfield *fields; i32 nfields, cfields;   // enum: constants (off the value); function: parameters
     i32        die;
 };
 struct av_dglobal { i32 sym; av_dtype dt; };
@@ -2292,6 +2337,80 @@ void av_dt_global(av_module *m, av_str sym, av_dtype t)
     g->dt  = t;
 }
 
+av_dtype av_dt_base(av_module *m, av_str name, av_type t, int32_t enc)
+{
+    GUARD(m, 0);
+    if (enc != AV_ENC_BOOL && (enc < AV_ENC_FLOAT || enc > AV_ENC_UCHAR)) {
+        av_merr_(m, "av_dt_base: bad encoding %d", enc);
+        return 0;
+    }
+    av_dtype d = av_dt_scalar(m, name, t);
+    if (d) m->dts[d].enc = enc;
+    return d;
+}
+
+av_dtype av_dt_enum(av_module *m, av_str name, av_type t)
+{
+    GUARD(m, 0);
+    if (!av_validtype_(m, t) || !av_isint_(t)) {
+        av_merr_(m, "av_dt_enum: %T is not an integer type", t);
+        return 0;
+    }
+    av_dtype d = av_newdt_(m, DT_ENUM, name);
+    m->dts[d].type = t;
+    return d;
+}
+
+void av_dt_enumval(av_module *m, av_dtype en, av_str name, int64_t value)
+{
+    GUARD(m, );
+    if (!av_gooddt_(m, en) || m->dts[en].kind != DT_ENUM) {
+        av_merr_(m, "av_dt_enumval: not an enumeration");
+        return;
+    }
+    struct av_dt *e = &m->dts[en];
+    av_dtfield *fl = PUSH(m, e->fields, e->nfields, e->cfields);
+    av_zero_(fl, (iz)sizeof(*fl));
+    fl->name = av_strdup_(m, name);
+    fl->off  = value;
+}
+
+av_dtype av_dt_qual(av_module *m, av_dtype t, int32_t quals)
+{
+    GUARD(m, 0);
+    if ((t && !av_gooddt_(m, t)) || quals & ~(AV_DQ_CONST | AV_DQ_VOLATILE)) {
+        av_merr_(m, "av_dt_qual: bad type or qualifiers");
+        return 0;
+    }
+    if (!quals) return t;
+    av_dtype d = av_newdt_(m, DT_QUAL, av_nostr_());
+    m->dts[d].target = t;
+    m->dts[d].count = quals;
+    return d;
+}
+
+av_dtype av_dt_func(av_module *m, av_dtype ret, int32_t nparams, av_dtype const *params, int32_t variadic)
+{
+    GUARD(m, 0);
+    b32 ok = (!ret || av_gooddt_(m, ret)) && nparams >= 0 && (params || !nparams);
+    for (i32 k = 0; k < nparams && ok; k++) ok = av_gooddt_(m, params[k]);
+    if (!ok) {
+        av_merr_(m, "av_dt_func: bad result or parameter type");
+        return 0;
+    }
+    av_dtype d = av_newdt_(m, DT_FUNC, av_nostr_());
+    struct av_dt *x = &m->dts[d];
+    x->target = ret;
+    x->isunion = variadic != 0;
+    for (i32 k = 0; k < nparams; k++) {
+        av_dtfield *fl = PUSH(m, x->fields, x->nfields, x->cfields);
+        av_zero_(fl, (iz)sizeof(*fl));
+        fl->dt = params[k];
+        x = &m->dts[d];
+    }
+    return d;
+}
+
 static b32 av_define_(av_module *m, av_str name, u8 kind, i32 *sym)
 {
     if (!av_goodname_(name)) {
@@ -2647,6 +2766,7 @@ static av_ins *av_emit_(av_fn *f, u8 op)
     in->line = f->line;
     in->col  = (i16)(f->col > 32767 ? 32767 : f->col < 0 ? 0 : f->col);
     in->file = (i16)f->file;
+    in->scope = f->curscope;
     if (av_isterm_(op)) f->dead = 1;
     return in;
 }
@@ -3011,6 +3131,7 @@ void av_name(av_fn *f, av_val v, av_str name)
     if (!i) return;
     f->vals[i].name   = av_strdup_(f->m, name);
     f->vals[i].flags |= VF_NAMED;
+    f->vals[i].scope  = f->curscope;
     if (f->vals[i].kind == V_SLOT && !f->vals[i].imm) {
         f->slots[f->vals[i].ref].name = f->vals[i].name;
     }
@@ -4630,6 +4751,28 @@ void av_continueif(av_fn *f, av_val cond)
     av_condjump_(f, cond, 1, "av_continueif");
 }
 
+void av_dt_name(av_fn *f, av_str name)
+{
+    FGUARD(f, );
+    f->dname = av_strdup_(f->m, name);
+}
+
+void av_scope(av_fn *f)
+{
+    FGUARD(f, );
+    if (!f->nscopes) PUSH(f->m, f->scopes, f->nscopes, f->cscopes);   // [0]: the function's
+    struct av_fscope *s = PUSH(f->m, f->scopes, f->nscopes, f->cscopes);
+    av_zero_(s, (iz)sizeof(*s));
+    s->parent = f->curscope;
+    f->curscope = f->nscopes - 1;
+}
+
+void av_endscope(av_fn *f)
+{
+    FGUARD(f, );
+    if (f->curscope) f->curscope = f->scopes[f->curscope].parent;
+}
+
 void av_loc(av_fn *f, int32_t line, int32_t col)
 {
     if (!f) return;
@@ -5591,11 +5734,20 @@ typedef struct {
     b32     param;
     av_dloc *locs;    // optimized code: where it is when (a location list)
     i32     nlocs;
+    i32     scope;    // its lexical block or inlined call (av_fscope), 0 the function's
+    b32     gone;     // optimized out everywhere: no location, or
+    i32     cval;     // 1 the constant imm, 2 the address of object symbol fboff + imm
+    i64     imm;
 } av_dvar;
+typedef struct { iz lo, hi; i32 scope; } av_drange;   // code of a scope, from the function's start
 
 typedef struct {
     i32      sym;       // object symbol
     av_str   name;
+    av_str   dname;     // av_dt_name: the debugger's name (name is then the linkage name)
+    struct av_fscope *scopes; i32 nscopes;   // lexical blocks and inlined calls
+    av_drange *rng; i32 nrng, crng;   // their code: made in order, then by scope (each with its inner ones)
+    i32     *srng;      // scope s's ranges: rng[srng[s] .. srng[s + 1])
     iz       start, end;
     i32      line, file;
     av_type  ret;
@@ -12244,11 +12396,41 @@ static void av_inline_(av_module *m, av_fn *f)
             sl->param = 0;
             smap[s2] = f->nslots - 1;
         }
+        // debug info: the callee's code is an inlined call's scope, its
+        // own scopes inside it; its named values the scope's variables
+        i32 *scmap = 0;
+        if (m->nfiles) {
+            if (!f->nscopes) PUSH(m, f->scopes, f->nscopes, f->cscopes);
+            i32 ng = g->nscopes ? g->nscopes : 1;
+            scmap = NEW(m, ng, i32);
+            for (i32 k = 0; k < ng; k++) {
+                struct av_fscope *sc = PUSH(m, f->scopes, f->nscopes, f->cscopes);
+                scmap[k] = f->nscopes - 1;
+                if (k) {
+                    *sc = g->scopes[k];
+                    sc->parent = scmap[g->scopes[k].parent];   // parents come first
+                    continue;
+                }
+                av_zero_(sc, (iz)sizeof(*sc));
+                sc->parent = call.scope < f->nscopes ? call.scope : 0;
+                sc->inlined = 1;
+                sc->line = call.line;
+                sc->col = call.col;
+                sc->file = call.file;
+                sc->name = g->dname.len ? g->dname : m->syms[g->sym].name;
+                sc->declline = g->declline;
+                sc->declfile = g->declfile;
+            }
+        }
         for (i32 v = 1; v < g->nvals; v++) {
             av_value x = g->vals[v];
             i32 nv = av_newval_(f, x.type, x.kind);
             f->vals[nv] = x;
-            f->vals[nv].flags &= (u8)~(VF_PARAM | VF_NAMED | VF_DBG);
+            f->vals[nv].flags &= (u8)~(VF_PARAM | VF_NAMED | VF_DBG | VF_IPARAM);
+            if (scmap && x.flags & (VF_NAMED | VF_DBG) && x.name.len) {
+                f->vals[nv].flags |= (u8)(VF_DBG | (x.flags & (VF_PARAM | VF_IPARAM) ? VF_IPARAM : 0));
+                f->vals[nv].scope = scmap[x.scope < g->nscopes ? x.scope : 0];
+            }
             if (x.kind == V_SLOT) f->vals[nv].ref = smap[x.ref];
             vmap[v] = nv;
         }
@@ -12267,6 +12449,7 @@ static void av_inline_(av_module *m, av_fn *f)
             c->type = f->vals[c->dst].type;
             c->line = base.line;
             c->file = base.file;
+            c->scope = scmap ? scmap[0] : call.scope;
             if (av_isagg_(c->type)) {   // an aggregate: its bytes into the callee's slot
                 i32 da = av_slotaddr_(f, c->dst), sa = av_slotaddr_(f, (i32)f->pool[call.b + p]);
                 c = &ni[nn - 1];
@@ -12279,6 +12462,7 @@ static void av_inline_(av_module *m, av_fn *f)
         // the entry block of the callee has no label: it follows directly
         for (i32 k = 0; k < g->nins; k++) {
             av_ins in = g->ins[k];
+            in.scope = scmap ? scmap[in.scope < g->nscopes ? in.scope : 0] : call.scope;
             if (in.dst) in.dst = vmap[in.dst];
             if (in.a && in.op != O_LABEL && in.op != O_JMP) in.a = vmap[in.a];
             if (in.idx) in.idx = vmap[in.idx];
@@ -12331,6 +12515,7 @@ static void av_inline_(av_module *m, av_fn *f)
                     c->type = f->vals[call.dst].type;
                     c->line = in.line;
                     c->file = in.file;
+                    c->scope = in.scope;
                     if (av_isagg_(c->type)) {   // an aggregate result: its bytes
                         i32 da = av_slotaddr_(f, call.dst), sa = av_slotaddr_(f, in.a);
                         c = &ni[nn - 1];
@@ -12340,9 +12525,11 @@ static void av_inline_(av_module *m, av_fn *f)
                         c->dst = 0;
                     }
                 }
+                i32 rsc = in.scope;
                 av_zero_(&in, (iz)sizeof(in));
                 in.op = O_JMP;
                 in.imm = cont;
+                in.scope = rsc;
                 break;
             }
             }
@@ -12825,6 +13012,7 @@ static void av_ossa_(av_opt *o)
                 if (f->vals[d].flags & (VF_NAMED | VF_DBG)) {   // still the variable, for the debugger
                     f->vals[nvv].name = f->vals[d].name;
                     f->vals[nvv].dt = f->vals[d].dt;
+                    f->vals[nvv].scope = f->vals[d].scope;
                     f->vals[nvv].flags |= VF_DBG;
                 }
                 in = &f->ins[b->ins[j]];
@@ -13147,6 +13335,7 @@ static b32 av_fold_(av_fn *f, av_ins *in, i64 *out)
 enum { LAT_TOP, LAT_CONST, LAT_BOT };
 
 // Sparse conditional constant propagation.
+static void av_dbgname_(av_module *m, av_fn *f, i32 from, i32 to);
 static void av_osccp_(av_opt *o)
 {
     av_fn *f = o->f;
@@ -13333,6 +13522,7 @@ static void av_osccp_(av_opt *o)
         i32 c = av_isflt_(t) ? av_newval_(f, t, V_FLT) : av_newval_(f, t, V_INT);
         f->vals[c].imm = cv[v];
         repl[v] = c;
+        av_dbgname_(m, f, v, c);
     }
     for (i32 k = 0; k < o->nb; k++) {
         av_ob *b = &o->b[k];
@@ -13426,6 +13616,24 @@ static i32 av_oresolve_(i32 *map, i32 v)
 }
 
 // Copies and trivial phis: uses take the copied value directly.
+// A named value replaced by another: the other carries the name for the
+// debugger, when it has none (debug info only).
+static void av_dbgname_(av_module *m, av_fn *f, i32 from, i32 to)
+{
+    av_value *x = &f->vals[from], *y = &f->vals[to];
+    if (!m->nfiles || !(x->flags & (VF_NAMED | VF_DBG)) || !x->name.len) return;
+    if ((y->kind == V_INT || (y->kind == V_SYM && !m->pic)) && x->kind == V_REG) {   // a constant: remembered
+        x->flags |= VF_CONST;
+        x->ref = to;
+        return;
+    }
+    if (y->kind != V_REG || y->flags & (VF_NAMED | VF_DBG | VF_PARAM)) return;
+    y->name = x->name;
+    y->dt = x->dt;
+    y->scope = x->scope;
+    y->flags |= VF_DBG;
+}
+
 static void av_ocopies_(av_opt *o)
 {
     av_fn *f = o->f;
@@ -13456,7 +13664,12 @@ static void av_ocopies_(av_opt *o)
                 if (in->op == O_COPY && !(av_optbits_ & 1) && f->vals[in->dst].kind == V_REG && !map[in->dst]
                         && !av_omulti_(o, in->dst) && !av_omulti_(o, in->a) && same && ts != AV_F80) {
                     i32 src = av_oresolve_(map, in->a);
-                    if (src != in->dst) { map[in->dst] = src; in->op = O_NOP; ch = 1; }
+                    if (src != in->dst) {
+                        map[in->dst] = src;
+                        in->op = O_NOP;
+                        ch = 1;
+                        av_dbgname_(m, f, in->dst, src);
+                    }
                 } else if (in->op == O_PHI && !(av_optbits_ & 2) && !map[in->dst] && !av_omulti_(o, in->dst)) {
                     i64 n = f->pool[in->imm];
                     i32 same = 0;
@@ -13475,7 +13688,7 @@ static void av_ocopies_(av_opt *o)
                     if (ok && same && undef && dblk[same] != -1) {
                         ok = dblk[same] >= 0 && dblk[same] != o->rpo[i] && av_odominates_(o, dblk[same], o->rpo[i]);
                     }
-                    if (ok && same) { map[in->dst] = same; in->op = O_NOP; ch = 1; }
+                    if (ok && same) { map[in->dst] = same; in->op = O_NOP; ch = 1; av_dbgname_(m, f, in->dst, same); }
                 }
             }
         }
@@ -13570,6 +13783,7 @@ static b32 av_orange_(av_opt *o, av_ob *b, i32 pos, i32 *def, i32 *nuse, i32 nv)
     si->b = av_intval_(f, t, lo);
     si->line = in->line;
     si->file = in->file;
+    si->scope = in->scope;
     in = &f->ins[b->ins[pos]];
     in->op = O_CMP;
     in->sub = AV_ULE;
@@ -15738,6 +15952,7 @@ static void av_osplitagg_(av_module *m, av_fn *f)
             c->line = in.line;
             c->col = in.col;
             c->file = in.file;
+            c->scope = in.scope;
             if (q < np) c->dst = r[q] = av_newval_(f, p->t, V_REG);
             else c->b = r[q - np];
         }
@@ -15872,7 +16087,7 @@ static void av_opromote_(av_module *m, av_fn *f)
     av_ins *old = f->ins;
     i32 nold = f->nins;
     b32 dead = f->dead;
-    i32 line = f->line, col = f->col, file = f->file;
+    i32 line = f->line, col = f->col, file = f->file, cursc = f->curscope;
     f->ins = 0;
     f->nins = f->cins = 0;
     f->dead = 0;
@@ -15887,6 +16102,7 @@ static void av_opromote_(av_module *m, av_fn *f)
         f->line = in.line;
         f->col = in.col;
         f->file = in.file;
+        f->curscope = in.scope;
         av_type t = in.type, vt = g->vt, it = av_intofsize_(m->types[t].size);
         i64 sh = (pa->off - g->lo) * 8;
         b32 whole = pa->off == g->lo && m->types[t].size == m->types[vt].size;
@@ -15967,6 +16183,7 @@ static void av_opromote_(av_module *m, av_fn *f)
     f->line = line;
     f->col = col;
     f->file = file;
+    f->curscope = cursc;
     for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
 }
 
@@ -16617,6 +16834,7 @@ static void av_splitloops_(av_cg *g, av_module *m, av_fn *f)
                 c->type = f->vals[pr[k].v].type;
                 c->line = f->ins[i].line;
                 c->file = f->ins[i].file;
+                c->scope = f->ins[i].scope;
             }
         }
         ni[nn++] = f->ins[i];
@@ -16692,6 +16910,7 @@ static void av_sinkcmps_(av_module *m, av_fn *f)
 }
 
 static void av_dbgvars_(av_cg *g, iz start);
+static void av_dbgrange_(av_cg *g, i32 scope, iz lo, iz hi);
 
 // Win64 prologue: push rbp; rbp set 16*fo above rsp, as the unwinder
 // reads it, with the saved registers between; saves; the rest of the
@@ -16835,6 +17054,7 @@ static void av_genfn_(av_out *out, av_fn *f)
     if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
     df->name  = m->syms[f->sym].name;
+    df->dname = f->dname;
     df->start = start;
     df->line  = f->declline;
     df->file  = f->declfile;
@@ -16842,7 +17062,7 @@ static void av_genfn_(av_out *out, av_fn *f)
     df->retdt = f->retdt;
     df->global = !(m->syms[f->sym].flags & AV_STATIC);
     av_asm *a = &g->a;
-    if (out->debug && f->declline) {
+    if (out->debug) {   // line 0 for a function without locations
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
         r->off  = start;
         r->file = f->declfile;
@@ -16915,8 +17135,10 @@ static void av_genfn_(av_out *out, av_fn *f)
         boff[k] = a->b->len;
         i32 fix0 = g->nfix;
         for (i32 i = b->first; i <= b->last; i++) {
-            if (g->ioff) g->ioff[i] = a->b->len;
+            iz at = a->b->len;
+            if (g->ioff) g->ioff[i] = at;
             av_genins_(g, i);
+            if (f->ins[i].scope && out->debug) av_dbgrange_(g, f->ins[i].scope, at - start, a->b->len - start);
         }
         if (b->falls && b->next < 0 && k == g->nblk - 1) {
             // falls off the end of a void function: into the epilogue
@@ -16947,6 +17169,61 @@ static void av_genfn_(av_out *out, av_fn *f)
     av_dbgvars_(g, start);
 }
 
+// Code made for an instruction of a lexical block or inlined call
+// (lo, hi from the function's start), joined to the last when it goes on.
+static void av_dbgrange_(av_cg *g, i32 scope, iz lo, iz hi)
+{
+    av_dfn *df = g->dfn;
+    if (hi <= lo || scope <= 0 || scope >= g->f->nscopes) return;
+    if (df->nrng && df->rng[df->nrng - 1].scope == scope && df->rng[df->nrng - 1].hi == lo) {
+        df->rng[df->nrng - 1].hi = hi;
+        return;
+    }
+    av_drange *r = PUSH(g->m, df->rng, df->nrng, df->crng);
+    r->lo = lo;
+    r->hi = hi;
+    r->scope = scope;
+}
+
+// Each scope's code: its own and its inner scopes', sorted and joined.
+static void av_dbgscopes_(av_cg *g)
+{
+    av_module *m = g->m;
+    av_fn *f = g->f;
+    av_dfn *df = g->dfn;
+    if (f->nscopes <= 1) return;
+    df->nscopes = f->nscopes;
+    df->scopes = NEW(m, f->nscopes, struct av_fscope);
+    av_cpy_(df->scopes, f->scopes, (iz)f->nscopes * (iz)sizeof(struct av_fscope));
+    // made in order of address: placed by scope (counting), each scope's stay in order
+    i32 *at = NEW(m, f->nscopes + 1, i32);
+    for (i32 k = 0; k < df->nrng; k++) {
+        for (i32 s = df->rng[k].scope; s > 0 && s < f->nscopes; s = f->scopes[s].parent) at[s + 1]++;
+    }
+    for (i32 s = 0; s < f->nscopes; s++) at[s + 1] += at[s];
+    i32 n = at[f->nscopes];
+    av_drange *r = NEW(m, n + 1, av_drange);
+    for (i32 k = 0; k < df->nrng; k++) {
+        for (i32 s = df->rng[k].scope; s > 0 && s < f->nscopes; s = f->scopes[s].parent) {
+            r[at[s]] = df->rng[k];
+            r[at[s]++].scope = s;
+        }
+    }
+    i32 w = 0;
+    for (i32 k = 0; k < n; k++) {
+        if (w && r[w - 1].scope == r[k].scope && r[k].lo <= r[w - 1].hi) {
+            if (r[k].hi > r[w - 1].hi) r[w - 1].hi = r[k].hi;
+        } else r[w++] = r[k];
+    }
+    df->rng = r;
+    df->nrng = df->crng = w;
+    df->srng = NEW(m, f->nscopes + 1, i32);
+    for (i32 s = 0, k = 0; s <= f->nscopes; s++) {
+        while (k < w && r[k].scope < s) k++;
+        df->srng[s] = k;
+    }
+}
+
 // The function's variables for the debugger.
 static void av_dbgvars_(av_cg *g, iz start)
 {
@@ -16957,10 +17234,11 @@ static void av_dbgvars_(av_cg *g, iz start)
     // debug variables (copied out before the arena is reset)
     av_dvar *vars = 0;
     i32 nvars = 0, cvars = 0;
+    if (out->debug) av_dbgscopes_(g);
     if (out->debug) {
         for (i32 v = 0; v < f->nvals; v++) {
             av_value *x = &f->vals[v];
-            if (!(x->flags & VF_NAMED)) continue;
+            if (!(x->flags & VF_NAMED) && !(x->flags & VF_DBG && x->kind == V_SLOT)) continue;
             i32 off;
             av_type t = x->type;
             // a spill slot holds the value only while it is live: none
@@ -16970,14 +17248,15 @@ static void av_dbgvars_(av_cg *g, iz start)
                 off = f->slots[x->ref].off;
                 t = f->slots[x->ref].type;
             } else continue;
-            av_dvar dv;
+            av_dvar dv = {0};
             dv.name  = x->name;
             dv.type  = t;
             dv.dt    = x->dt;
             dv.fboff = off - 16;
-            dv.param = (x->flags & VF_PARAM) != 0;
+            dv.param = (x->flags & (VF_PARAM | VF_IPARAM)) != 0;
             dv.locs = 0;
             dv.nlocs = 0;
+            dv.scope = x->scope < f->nscopes ? x->scope : 0;
             *PUSH(m, vars, nvars, cvars) = dv;
         }
     }
@@ -16991,22 +17270,25 @@ static void av_dbgvars_(av_cg *g, iz start)
             i32 d = v < g->nvals0 ? g->dense[v] : -1;
             if (d < 0 || (g->reg[v] < 0 && !g->spill[v])) continue;
             i32 k = 0;
-            for (; k < nvars; k++) if (vars[k].name.data == x->name.data && vars[k].nlocs >= 0 && vars[k].locs) break;
+            i32 sc = x->scope < f->nscopes ? x->scope : 0;
+            for (; k < nvars; k++) if (vars[k].name.data == x->name.data && vars[k].scope == sc && vars[k].locs) break;
             if (k == nvars) {
                 av_dvar dv = {0};
                 dv.name = x->name;
                 dv.type = x->type;
                 dv.dt = x->dt;
+                dv.scope = sc;
                 dv.locs = NEW(m, 1, av_dloc);
                 *PUSH(m, vars, nvars, cvars) = dv;
             }
             av_dvar *dv = &vars[k];
-            if (x->flags & VF_PARAM) dv->param = 1;
+            if (x->flags & (VF_PARAM | VF_IPARAM)) dv->param = 1;
             i32 reg = g->reg[v] < 0 ? -1 : g->regs->a64 ? (g->reg[v] < 32 ? g->reg[v] : 64 + g->reg[v] - 32)
                     : g->reg[v] >= XMM0 ? 17 + g->reg[v] - XMM0 : av_dwreg_[g->reg[v]];
             for (i32 q = g->ro[d]; q < g->ro[d + 1]; q++) {
                 i32 i0 = (g->rs[q] - 1) / 2, i1 = g->re[q] / 2;   // positions 2i+2: instruction i
                 if (i0 < 0) i0 = 0;
+                if (i0 < f->nins && f->ins[i0].dst == v) i0++;   // there once its instruction is done
                 if (i1 > f->nins) i1 = f->nins;
                 if (i1 <= i0) continue;
                 iz lo = g->ioff[i0] - start, hi = g->ioff[i1] - start;
@@ -17019,6 +17301,33 @@ static void av_dbgvars_(av_cg *g, iz start)
                 nl[dv->nlocs].fboff = reg < 0 ? g->spill[v] - 16 : 0;
                 dv->locs = nl;
                 dv->nlocs++;
+            }
+        }
+    }
+    // the rest of the names: in the debugger as optimized out, not unknown
+    if (out->debug && m->opt) {
+        for (i32 v = 0; v < f->nvals; v++) {
+            av_value *x = &f->vals[v];
+            if (!(x->flags & (VF_NAMED | VF_DBG)) || !x->name.len || x->type == AV_F80) continue;
+            i32 sc = x->scope < f->nscopes ? x->scope : 0, k = 0;
+            for (; k < nvars; k++) if (vars[k].name.data == x->name.data && vars[k].scope == sc) break;
+            if (k < nvars && (x->flags & (VF_PARAM | VF_IPARAM))) vars[k].param = 1;
+            if (k < nvars && !(vars[k].gone && !vars[k].cval && x->flags & VF_CONST)) continue;
+            if (k == nvars) {
+                av_dvar dv = {0};
+                dv.name = x->name;
+                dv.type = x->type;
+                dv.dt = x->dt;
+                dv.scope = sc;
+                dv.param = (x->flags & (VF_PARAM | VF_IPARAM)) != 0;
+                dv.gone = 1;
+                *PUSH(m, vars, nvars, cvars) = dv;
+            }
+            av_dvar *dv = &vars[k];
+            if (x->flags & VF_CONST && x->ref > 0 && x->ref < f->nvals) {
+                av_value *c = &f->vals[x->ref];
+                if (c->kind == V_INT) dv->cval = 1, dv->fboff = 0, dv->imm = c->imm;
+                else if (c->kind == V_SYM && out->symmap[c->ref] >= 0) dv->cval = 2, dv->fboff = out->symmap[c->ref], dv->imm = c->imm;
             }
         }
     }
@@ -19206,6 +19515,7 @@ static void av_aepilogue_(av_cg *g)
 }
 
 static void av_dbgvars_(av_cg *g, iz start);
+static void av_dbgrange_(av_cg *g, i32 scope, iz lo, iz hi);
 
 static void av_agenfn_(av_out *out, av_fn *f)
 {
@@ -19258,13 +19568,14 @@ static void av_agenfn_(av_out *out, av_fn *f)
     if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
     df->name  = m->syms[f->sym].name;
+    df->dname = f->dname;
     df->start = start;
     df->line  = f->declline;
     df->file  = f->declfile;
     df->ret   = f->ret;
     df->retdt = f->retdt;
     df->global = !(m->syms[f->sym].flags & AV_STATIC);
-    if (out->debug && f->declline) {
+    if (out->debug) {   // line 0 for a function without locations
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
         r->off  = start;
         r->file = f->declfile;
@@ -19323,8 +19634,10 @@ static void av_agenfn_(av_out *out, av_fn *f)
         boff[k] = av_apc_(g);
         i32 fix0 = g->nfix;
         for (i32 i = b->first; i <= b->last; i++) {
-            if (g->ioff) g->ioff[i] = av_apc_(g);
+            iz at = av_apc_(g);
+            if (g->ioff) g->ioff[i] = at;
             av_agenins_(g, i);
+            if (f->ins[i].scope && out->debug) av_dbgrange_(g, f->ins[i].scope, at - start, av_apc_(g) - start);
         }
         if (b->falls && b->next < 0 && k == g->nblk - 1) {
             // falls off the end of a void function: into the epilogue
@@ -19577,6 +19890,8 @@ enum {
     AB_CU = 1, AB_FN, AB_FNVOID, AB_PARAM, AB_VAR, AB_BASE, AB_PTR, AB_STRUCT,
     AB_MEMBER, AB_UNION, AB_ARRAY, AB_RANGE, AB_OPAQUE, AB_PTRT, AB_DSTRUCT, AB_DUNION,
     AB_DMEMBER, AB_BMEMBER, AB_TYPEDEF, AB_RANGE0, AB_GVAR, AB_PARAML, AB_VARL,
+    AB_BLOCK, AB_INL, AB_ABSFN, AB_ENUM, AB_ENUMR, AB_CONSTT, AB_CONSTV,
+    AB_VOLT, AB_VOLV, AB_FUNCT, AB_FUNCTV, AB_FPARAMT, AB_UNSPEC, AB_PARAMN, AB_VARN,
 };
 
 static void av_abbrev_(av_module *m, av_buf *b, i32 code, i32 tag, b32 children, ...)
@@ -19670,7 +19985,117 @@ static void av_dwtype_(av_out *out, av_buf *b, av_type t)
     }
 }
 
-static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sloc)
+// An inlined function's abstract entry (DW_AT_abstract_origin), by name and line.
+typedef struct { char const *name; i32 line, die; } av_absfn;
+static i32 av_absfind_(av_absfn *t, i32 cap, struct av_fscope const *sc)
+{
+    u64 h = (u64)(uintptr_t)sc->name.data * 0x9e3779b97f4a7c15u ^ (u64)sc->declline;
+    i32 k = (i32)((h >> 32) & (u64)(cap - 1));
+    while (t[k].name && (t[k].name != sc->name.data || t[k].line != sc->declline)) k = (k + 1) & (cap - 1);
+    return k;
+}
+
+// A function's scope s (a lexical block or an inlined call) and what is
+// in it: its variables, then its inner scopes. Scopes without code are left out.
+typedef struct {
+    av_out  *out;
+    av_dfn  *df;
+    av_osec *is;
+    i32      sranges, sloc;
+    i32     *child, *next;     // first inner scope, next sibling (-1 none)
+    i32     *vfirst, *vnext;   // a scope's variables
+    u8      *keep;             // a block with variables in it, or an inlined call
+    av_absfn *abs; i32 abscap;
+} av_dwscope;
+static void av_dwvar_(av_dwscope *S, av_dvar *dv);
+static void av_dwscope_(av_dwscope *S, i32 s)
+{
+    av_module *m = S->out->m;
+    av_obj *o = &S->out->o;
+    av_dfn *df = S->df;
+    av_buf *b = &S->is->b;
+    if (s) {
+        if (df->srng[s + 1] == df->srng[s] || !S->keep[s]) return;
+        struct av_fscope *sc = &df->scopes[s];
+        av_buf *rb = &o->secs[S->sranges].b;
+        av_putuleb_(m, b, sc->inlined ? AB_INL : AB_BLOCK);
+        if (sc->inlined) av_putle_(m, b, (u64)S->abs[av_absfind_(S->abs, S->abscap, sc)].die, 4);
+        av_addrel_(m, S->is, b->len, av_rabs32_(m), o->secs[S->sranges].sym, rb->len);
+        av_putle_(m, b, 0, 4);
+        for (i32 k = df->srng[s]; k < df->srng[s + 1]; k++) {
+            av_putle_(m, rb, (u64)(df->start + df->rng[k].lo), 8);
+            av_putle_(m, rb, (u64)(df->start + df->rng[k].hi), 8);
+        }
+        av_putz_(m, rb, 16);
+        if (sc->inlined) {
+            av_putuleb_(m, b, (u64)(sc->file ? sc->file : 1));
+            av_putuleb_(m, b, (u64)sc->line);
+            av_putuleb_(m, b, (u64)sc->col);
+        }
+    }
+    for (i32 k = S->vfirst[s]; k >= 0; k = S->vnext[k]) av_dwvar_(S, &df->vars[k]);
+    if (s < df->nscopes) for (i32 c = S->child[s]; c >= 0; c = S->next[c]) av_dwscope_(S, c);
+    if (s) av_put1_(m, b, 0);
+}
+
+static void av_dwvar_(av_dwscope *S, av_dvar *dv)
+{
+    av_module *m = S->out->m;
+    av_obj *o = &S->out->o;
+    av_dfn *df = S->df;
+    av_osec *is = S->is;
+    av_buf *b = &is->b;
+    i32 sloc = S->sloc;
+    if (dv->type == AV_VOID && !dv->dt) return;
+    av_putuleb_(m, b, dv->gone && !dv->cval ? (dv->param ? AB_PARAMN : AB_VARN)
+                      : dv->locs ? (dv->param ? AB_PARAML : AB_VARL) : dv->param ? AB_PARAM : AB_VAR);
+    av_putstr_(m, b, dv->name);
+    av_put1_(m, b, 0);
+    av_putle_(m, b, (u64)(dv->dt ? m->dts[dv->dt].die : m->types[dv->type].dwarf), 4);
+    if (dv->gone && !dv->cval) return;
+    if (dv->cval) {   // a constant: its value on the expression stack
+        av_buf e = {0};
+        if (dv->cval == 1) {
+            av_put1_(m, &e, 0x11);   // DW_OP_consts
+            av_putsleb_(m, &e, dv->imm);
+            av_put1_(m, &e, 0x9f);   // DW_OP_stack_value
+            av_putuleb_(m, b, (u64)e.len);
+            av_put_(m, b, e.data, e.len);
+        } else {
+            av_putuleb_(m, b, 10);
+            av_put1_(m, b, 0x03);   // DW_OP_addr
+            av_addrel_(m, is, b->len, av_rabs64_(m), dv->fboff, dv->imm);
+            av_putle_(m, b, 0, 8);
+            av_put1_(m, b, 0x9f);
+        }
+        return;
+    }
+    if (dv->locs) {   // a location list: offsets from the unit's base (.text)
+        av_buf *lb = &o->secs[sloc].b;
+        av_addrel_(m, is, b->len, av_rabs32_(m), o->secs[sloc].sym, lb->len);
+        av_putle_(m, b, 0, 4);
+        for (i32 q = 0; q < dv->nlocs; q++) {
+            av_dloc *l = &dv->locs[q];
+            av_putle_(m, lb, (u64)(df->start + l->lo), 8);
+            av_putle_(m, lb, (u64)(df->start + l->hi), 8);
+            av_buf e = {0};
+            if (l->reg >= 0 && l->reg < 32) av_put1_(m, &e, 0x50 + l->reg);   // DW_OP_reg<n>
+            else if (l->reg >= 0) { av_put1_(m, &e, 0x90); av_putuleb_(m, &e, (u64)l->reg); }
+            else { av_put1_(m, &e, 0x91); av_putsleb_(m, &e, l->fboff); }
+            av_putle_(m, lb, (u64)e.len, 2);
+            av_put_(m, lb, e.data, e.len);
+        }
+        av_putz_(m, lb, 16);
+        return;
+    }
+    av_buf loc = {0};
+    av_put1_(m, &loc, 0x91);   // DW_OP_fbreg
+    av_putsleb_(m, &loc, dv->fboff);
+    av_putuleb_(m, b, (u64)loc.len);
+    av_put_(m, b, loc.data, loc.len);
+}
+
+static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sloc, i32 sranges)
 {
     av_module *m = out->m;
     av_obj *o = &out->o;
@@ -19723,6 +20148,24 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
     av_abbrev_(m, ab, AB_GVAR, DW_TAG_variable, 0, DW_AT_name, DW_FORM_string,
                DW_AT_type, DW_FORM_ref4, DW_AT_external, DW_FORM_flag,
                DW_AT_location, DW_FORM_exprloc, 0);
+    av_abbrev_(m, ab, AB_BLOCK, 0x0b, 1, 0x55, DW_FORM_sec_offset, 0);   // lexical block: ranges
+    av_abbrev_(m, ab, AB_INL, 0x1d, 1, 0x31, DW_FORM_ref4, 0x55, DW_FORM_sec_offset,   // inlined: origin, ranges
+               0x58, DW_FORM_udata, 0x59, DW_FORM_udata, 0x57, DW_FORM_udata, 0);   // call file, line, column
+    av_abbrev_(m, ab, AB_ABSFN, DW_TAG_subprogram, 0, DW_AT_name, DW_FORM_string,
+               DW_AT_decl_file, DW_FORM_udata, DW_AT_decl_line, DW_FORM_udata, 0x20, DW_FORM_data1, 0);
+    av_abbrev_(m, ab, AB_ENUM, 0x04, 1, DW_AT_name, DW_FORM_string, DW_AT_byte_size, DW_FORM_data1,
+               DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_ENUMR, 0x28, 0, DW_AT_name, DW_FORM_string, 0x1c, 0x0d, 0);   // const_value, sdata
+    av_abbrev_(m, ab, AB_CONSTT, 0x26, 0, DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_CONSTV, 0x26, 0, 0);
+    av_abbrev_(m, ab, AB_VOLT, 0x35, 0, DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_VOLV, 0x35, 0, 0);
+    av_abbrev_(m, ab, AB_FUNCT, 0x15, 1, 0x27, DW_FORM_flag, DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_FUNCTV, 0x15, 1, 0x27, DW_FORM_flag, 0);
+    av_abbrev_(m, ab, AB_FPARAMT, DW_TAG_formal_parameter, 0, DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_UNSPEC, 0x18, 0, 0);
+    av_abbrev_(m, ab, AB_PARAMN, DW_TAG_formal_parameter, 0, DW_AT_name, DW_FORM_string, DW_AT_type, DW_FORM_ref4, 0);
+    av_abbrev_(m, ab, AB_VARN, DW_TAG_variable, 0, DW_AT_name, DW_FORM_string, DW_AT_type, DW_FORM_ref4, 0);
     av_put1_(m, ab, 0);
 
     i32 textsym = o->secs[out->stext].sym;
@@ -19770,8 +20213,8 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
             av_putuleb_(m, b, AB_BASE);
             av_putstr_(m, b, dt->name);
             av_put1_(m, b, 0);
-            u8 enc = av_isfp_(dt->type) ? 4 : (dt->type == AV_U8 || dt->type == AV_U16) ? 8 : 5;
-            if (dt->type == AV_PTR) enc = 8;
+            u8 enc = av_isfp_(dt->type) ? 4 : dt->type == AV_U8 ? 8 : dt->type == AV_U16 || dt->type == AV_PTR ? 7 : 5;
+            if (dt->enc) enc = (u8)dt->enc;
             av_put1_(m, b, enc);
             av_put1_(m, b, m->types[dt->type].size);
         } break;
@@ -19822,6 +20265,42 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
             av_put1_(m, b, 0);
             DTREF(dt->target);
             break;
+        case DT_ENUM:
+            av_putuleb_(m, b, AB_ENUM);
+            av_putstr_(m, b, dt->name);
+            av_put1_(m, b, 0);
+            av_put1_(m, b, m->types[dt->type].size);
+            av_putle_(m, b, (u64)m->types[dt->type].dwarf, 4);
+            for (i32 k = 0; k < dt->nfields; k++) {
+                av_putuleb_(m, b, AB_ENUMR);
+                av_putstr_(m, b, dt->fields[k].name);
+                av_put1_(m, b, 0);
+                av_putsleb_(m, b, dt->fields[k].off);
+            }
+            av_put1_(m, b, 0);
+            break;
+        case DT_QUAL:   // const volatile T: const -> volatile -> T
+            if (dt->count & AV_DQ_CONST) {
+                av_putuleb_(m, b, dt->target || dt->count & AV_DQ_VOLATILE ? AB_CONSTT : AB_CONSTV);
+                if (dt->count & AV_DQ_VOLATILE) av_putle_(m, b, (u64)b->len + 4, 4);
+                else if (dt->target) DTREF(dt->target);
+            }
+            if (dt->count & AV_DQ_VOLATILE) {
+                av_putuleb_(m, b, dt->target ? AB_VOLT : AB_VOLV);
+                if (dt->target) DTREF(dt->target);
+            }
+            break;
+        case DT_FUNC:
+            av_putuleb_(m, b, dt->target ? AB_FUNCT : AB_FUNCTV);
+            av_put1_(m, b, 1);
+            if (dt->target) DTREF(dt->target);
+            for (i32 k = 0; k < dt->nfields; k++) {
+                av_putuleb_(m, b, AB_FPARAMT);
+                DTREF(dt->fields[k].dt);
+            }
+            if (dt->isunion) av_putuleb_(m, b, AB_UNSPEC);
+            av_put1_(m, b, 0);
+            break;
         }
     }
     #undef DTREF
@@ -19843,11 +20322,37 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
         av_addrel_(m, is, b->len, av_rabs64_(m), os, 0);
         av_putle_(m, b, 0, 8);
     }
+    // abstract entries of the functions inlined anywhere, once each
+    av_dwscope S = {0};
+    S.out = out, S.is = is, S.sranges = sranges, S.sloc = sloc;
+    i32 nin = 0;
+    for (i32 i = 0; i < out->nfns; i++) nin += out->fns[i].nscopes;
+    S.abscap = 16;
+    while (S.abscap < 2*nin) S.abscap *= 2;
+    S.abs = NEW(m, S.abscap, av_absfn);
+    for (i32 i = 0; i < out->nfns; i++) {
+        av_dfn *df = &out->fns[i];
+        for (i32 sc = 1; sc < df->nscopes; sc++) {
+            struct av_fscope *x = &df->scopes[sc];
+            if (!x->inlined || df->srng[sc + 1] == df->srng[sc]) continue;
+            i32 k = av_absfind_(S.abs, S.abscap, x);
+            if (S.abs[k].name) continue;
+            S.abs[k].name = x->name.data;
+            S.abs[k].line = x->declline;
+            S.abs[k].die = (i32)b->len;
+            av_putuleb_(m, b, AB_ABSFN);
+            av_putstr_(m, b, x->name);
+            av_put1_(m, b, 0);
+            av_putuleb_(m, b, (u64)(x->declfile ? x->declfile : 1));
+            av_putuleb_(m, b, (u64)x->declline);
+            av_put1_(m, b, 1);   // DW_INL_inlined
+        }
+    }
     for (i32 i = 0; i < out->nfns; i++) {
         av_dfn *df = &out->fns[i];
         b32 isvoid = df->ret == AV_VOID;
         av_putuleb_(m, b, isvoid ? AB_FNVOID : AB_FN);
-        av_putstr_(m, b, df->name);
+        av_putstr_(m, b, df->dname.len ? df->dname : df->name);   // the symbol is in .symtab
         av_put1_(m, b, 0);
         av_putuleb_(m, b, (u64)(df->file ? df->file : 1));
         av_putuleb_(m, b, (u64)df->line);
@@ -19859,37 +20364,30 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
         av_putle_(m, b, (u64)(df->end - df->start), 8);
         av_putuleb_(m, b, 1);
         av_put1_(m, b, 0x9c);   // DW_OP_call_frame_cfa
-        for (i32 k = 0; k < df->nvars; k++) {
-            av_dvar *dv = &df->vars[k];
-            if (dv->type == AV_VOID && !dv->dt) continue;
-            av_putuleb_(m, b, dv->locs ? (dv->param ? AB_PARAML : AB_VARL) : dv->param ? AB_PARAM : AB_VAR);
-            av_putstr_(m, b, dv->name);
-            av_put1_(m, b, 0);
-            av_putle_(m, b, (u64)(dv->dt ? m->dts[dv->dt].die : m->types[dv->type].dwarf), 4);
-            if (dv->locs) {   // a location list: offsets from the unit's base (.text)
-                av_buf *lb = &o->secs[sloc].b;
-                av_addrel_(m, is, b->len, av_rabs32_(m), o->secs[sloc].sym, lb->len);
-                av_putle_(m, b, 0, 4);
-                for (i32 q = 0; q < dv->nlocs; q++) {
-                    av_dloc *l = &dv->locs[q];
-                    av_putle_(m, lb, (u64)(df->start + l->lo), 8);
-                    av_putle_(m, lb, (u64)(df->start + l->hi), 8);
-                    av_buf e = {0};
-                    if (l->reg >= 0 && l->reg < 32) av_put1_(m, &e, 0x50 + l->reg);   // DW_OP_reg<n>
-                    else if (l->reg >= 0) { av_put1_(m, &e, 0x90); av_putuleb_(m, &e, (u64)l->reg); }
-                    else { av_put1_(m, &e, 0x91); av_putsleb_(m, &e, l->fboff); }
-                    av_putle_(m, lb, (u64)e.len, 2);
-                    av_put_(m, lb, e.data, e.len);
-                }
-                av_putz_(m, lb, 16);
-                continue;
-            }
-            av_buf loc = {0};
-            av_put1_(m, &loc, 0x91);   // DW_OP_fbreg
-            av_putsleb_(m, &loc, dv->fboff);
-            av_putuleb_(m, b, (u64)loc.len);
-            av_put_(m, b, loc.data, loc.len);
+        // the variables by scope, the scopes as a tree
+        i32 ns = df->nscopes ? df->nscopes : 1;
+        S.df = df;
+        S.child = NEW(m, ns, i32);
+        S.next = NEW(m, ns, i32);
+        S.vfirst = NEW(m, ns, i32);
+        S.vnext = NEW(m, df->nvars + 1, i32);
+        for (i32 k = 0; k < ns; k++) S.child[k] = S.next[k] = S.vfirst[k] = -1;
+        for (i32 k = ns - 1; k > 0; k--) {   // parents come before their scopes
+            i32 p = df->scopes[k].parent;
+            S.next[k] = S.child[p];
+            S.child[p] = k;
         }
+        for (i32 k = df->nvars - 1; k >= 0; k--) {
+            i32 sc = df->vars[k].scope < ns ? df->vars[k].scope : 0;
+            S.vnext[k] = S.vfirst[sc];
+            S.vfirst[sc] = k;
+        }
+        S.keep = NEW(m, ns, u8);
+        for (i32 k = ns - 1; k > 0; k--) {   // inner scopes come after theirs
+            S.keep[k] |= (u8)(S.vfirst[k] >= 0 || df->scopes[k].inlined);
+            if (S.keep[k]) S.keep[df->scopes[k].parent] = 1;
+        }
+        av_dwscope_(&S, 0);
         av_put1_(m, b, 0);
     }
     av_put1_(m, b, 0);
@@ -19922,16 +20420,37 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
     av_put1_(m, b, 0);
     u64 hlen = (u64)(b->len - hl - 4);
     for (i32 k = 0; k < 4; k++) b->data[hl + k] = (u8)(hlen >> (8*k));
-    av_put1_(m, b, 0);
-    av_put1_(m, b, 9);
-    av_put1_(m, b, 2);    // DW_LNE_set_address
-    av_addrel_(m, ls, b->len, av_rabs64_(m), textsym, 0);
-    av_putle_(m, b, 0, 8);
+    // one sequence per run of code with locations: a function without
+    // any (its rows are line 0) ends the one before (gdb skips line 0)
     iz off = 0;
     i32 file = 1, line = 1, col = 0;
+    b32 inseq = 0;
     for (i32 i = 0; i < out->nrows; i++) {
         av_row *r = &out->rows[i];
-        if (!r->file || !r->line) continue;
+        if (!r->line) {
+            if (inseq && r->off > off) {
+                av_put1_(m, b, 2);
+                av_putuleb_(m, b, (u64)(r->off - off));
+            }
+            if (inseq) {
+                av_put1_(m, b, 0);
+                av_put1_(m, b, 1);
+                av_put1_(m, b, 1);    // DW_LNE_end_sequence
+            }
+            inseq = 0;
+            continue;
+        }
+        if (!r->file) continue;
+        if (!inseq) {
+            av_put1_(m, b, 0);
+            av_put1_(m, b, 9);
+            av_put1_(m, b, 2);    // DW_LNE_set_address
+            av_addrel_(m, ls, b->len, av_rabs64_(m), textsym, r->off);
+            av_putle_(m, b, 0, 8);
+            off = r->off;
+            file = 1, line = 1, col = 0;
+            inseq = 1;
+        }
         if (r->file != file) {
             av_put1_(m, b, 4);
             av_putuleb_(m, b, (u64)r->file);
@@ -19955,13 +20474,15 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
         }
         av_put1_(m, b, 1);    // copy
     }
-    if (textsize > off) {
-        av_put1_(m, b, 2);
-        av_putuleb_(m, b, (u64)(textsize - off));
+    if (inseq) {
+        if (textsize > off) {
+            av_put1_(m, b, 2);
+            av_putuleb_(m, b, (u64)(textsize - off));
+        }
+        av_put1_(m, b, 0);
+        av_put1_(m, b, 1);
+        av_put1_(m, b, 1);    // DW_LNE_end_sequence
     }
-    av_put1_(m, b, 0);
-    av_put1_(m, b, 1);
-    av_put1_(m, b, 1);    // DW_LNE_end_sequence
     len = (u64)(b->len - 4);
     for (i32 k = 0; k < 4; k++) b->data[k] = (u8)(len >> (8*k));
 }
@@ -20291,7 +20812,9 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         av_secsym_(out, sl);
         i32 sloc = av_addsec_(m, o, ".debug_loc", SHT_PROGBITS, 0, 1);
         av_secsym_(out, sloc);
-        av_debuginfo_(out, si, sa, sl, sloc);
+        i32 srng = av_addsec_(m, o, ".debug_ranges", SHT_PROGBITS, 0, 1);
+        av_secsym_(out, srng);
+        av_debuginfo_(out, si, sa, sl, sloc, srng);
     }
     // an external that only unreachable code named (code after a return,
     // under a constant condition) is weak: no import, no link error

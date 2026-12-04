@@ -527,9 +527,47 @@ static void dtfields(cp_type *t, av_dtype d)
     }
 }
 
-static av_dtype dtype(cp_type *t)
+// const and volatile of t (as written: typedefs and all), as av_dt_qual's
+static int dtquals(cp_type *t)
+{
+    if (!t) return 0;
+    int q = 0;
+    if (cp_typeis(t, CP_IS_CONST)) q |= AV_DQ_CONST;
+    if (cp_typeis(t, CP_IS_VOLATILE)) q |= AV_DQ_VOLATILE;
+    return q;
+}
+
+// a function's type, for a pointer to it: none when a part has none
+static av_dtype dtfunc(cp_type *t)
 {
     t = ST(t);
+    cp_type *r = cp_target(t);
+    av_dtype ret = isvoid(r) ? 0 : dtype(r), ps[64];
+    if (!isvoid(r) && !ret) return 0;
+    int n = t->nargs < 64 ? t->nargs : 64;
+    for (int k = 0; k < n; k++) if (!(ps[k] = dtype(t->args[k]))) return 0;
+    return av_dt_func(M, ret, n, ps, (t->flags & (CP_TF_VARIADIC | CP_TF_NOPROTO)) != 0 || n < t->nargs);
+}
+
+// how the debugger prints a scalar
+static int dtenc(cp_type *t)
+{
+    if (isflt(t)) return AV_ENC_FLOAT;
+    if (t->kind == CP_T_BUILTIN && t->basic == CP_BT_BOOL) return AV_ENC_BOOL;
+    int u = cp_typeis(t, CP_IS_UNSIGNED);
+    if (t->kind == CP_T_BUILTIN && (t->basic == CP_BT_CHAR || t->basic == CP_BT_SCHAR || t->basic == CP_BT_UCHAR))
+        return u ? AV_ENC_UCHAR : AV_ENC_SCHAR;
+    return u ? AV_ENC_UNSIGNED : AV_ENC_SIGNED;
+}
+
+static av_dtype dtype(cp_type *t)
+{
+    int q = dtquals(t);
+    t = ST(t);
+    if (q) {   // T, then its qualified version (void too: const void *)
+        av_dtype b = isvoid(t) ? 0 : dtype(t);
+        return b || isvoid(t) ? av_dt_qual(M, b, q) : 0;
+    }
     if (!t || isvoid(t)) return 0;
     void *c = mapget(&dtmap, t);
     if (c) return c == (void *)(intptr_t)-1 ? 0 : (av_dtype)(intptr_t)c;
@@ -537,10 +575,18 @@ static av_dtype dtype(cp_type *t)
     cp_str name = cp_typename(&CA, U, t);
     av_str nm = {name.data, name.len};
     switch (t->kind) {
-    case CP_T_BUILTIN: case CP_T_ENUM: case CP_T_BITINT:
+    case CP_T_ENUM: {
+        if (nm.len >= 5 && !memcmp(nm.data, "enum ", 5)) nm.data += 5, nm.len -= 5;
+        if (nm.len && nm.data[0] == '<') nm.len = 0;
+        d = av_dt_enum(M, nm, sty(t, 0));
+        cp_enumconst *ec;
+        int32_t n = cp_enumconsts(&CA, t, &ec);
+        for (int32_t k = 0; k < n; k++) av_dt_enumval(M, d, (av_str){ec[k].name.data, ec[k].name.len}, ec[k].value);
+    } break;
+    case CP_T_BUILTIN: case CP_T_BITINT:
         if (t->kind == CP_T_BUILTIN && ((t->flags & CP_TF_COMPLEX)
                                        || t->basic == CP_BT_INT128 || t->basic == CP_BT_UINT128)) break;
-        d = av_dt_scalar(M, nm, sty(t, 0));
+        d = av_dt_base(M, nm, sty(t, 0), dtenc(t));
         break;
     case CP_T_POINTER: {
         cp_type *b = ST(t->base);
@@ -548,13 +594,14 @@ static av_dtype dtype(cp_type *t)
             // a pointer to a record: the record first, so a field of it that
             // is this pointer (struct N { P next; }, P a typedef) finds both
             av_dtype r = dtrecord(b);
-            d = av_dt_pointer(M, r);
+            int bq = dtquals(t->base);
+            d = av_dt_pointer(M, bq ? av_dt_qual(M, r, bq) : r);
             mapput(&dtmap, t, (void *)(intptr_t)d);
             dtfields(b, r);
             return d;
         }
         mapput(&dtmap, t, (void *)(intptr_t)-1);   // a cycle through this pointer: no type
-        d = av_dt_pointer(M, isfunc(t->base) ? 0 : dtype(t->base));
+        d = av_dt_pointer(M, isfunc(t->base) ? dtfunc(t->base) : dtype(t->base));
     } break;
     case CP_T_ARRAY: {
         av_dtype e = dtype(t->base);
@@ -5206,6 +5253,13 @@ static void msasm(cp_node *s)
     for (int n = 0; n < nops; n++) if (tmps[n].id) lvstore(lvs[n], tmps[n], s);
 }
 
+// a block that declares a variable
+static int hasdecl(cp_node *blk)
+{
+    for (cp_node *x = blk->list; x; x = x->next) if (x->kind == CP_D_DECL) return 1;
+    return 0;
+}
+
 static void stmt(cp_node *s)
 {
     if (!s) return;
@@ -5216,12 +5270,15 @@ static void stmt(cp_node *s)
         if (vla) vlasp[nvlasp++] = av_stacksave(F);
         int mark = ncln, vmark = nvlas;
         cp_node *outer = curblk;
+        int scope = gdebug && outer && hasdecl(s);   // a block of its own for the debugger (not the body's)
+        if (scope) av_scope(F);
         curblk = s;
         for (cp_node *x = s->list; x; x = x->next) stmt(x);
         runcleanups(mark);
         ncln = mark;
         nvlas = vmark;
         curblk = outer;
+        if (scope) av_endscope(F);
         if (vla) av_stackrestore(F, vlasp[--nvlasp]);
         return;
     }
@@ -5275,6 +5332,8 @@ static void stmt(cp_node *s)
                  done = av_newlabel(F);
         int mark = ncln;   // the declaration's cleanups run when the loop ends
         cp_node *outer = curblk;
+        int scope = gdebug && s->d && s->d->kind == CP_D_DECL;
+        if (scope) av_scope(F);
         curblk = s;
         if (s->d) stmt(s->d);
         av_place(F, top);
@@ -5294,6 +5353,7 @@ static void stmt(cp_node *s)
         runcleanups(mark);
         ncln = mark;
         curblk = outer;
+        if (scope) av_endscope(F);
         return;
     }
     case CP_S_SWITCH: switchstmt(s); return;

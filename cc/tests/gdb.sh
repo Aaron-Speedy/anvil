@@ -13,7 +13,7 @@ fail=0
 check() {
     what=$1; shift
     exe=dbg; case $what in -O2*) exe=dbg2;; esac
-    printf 'set debuginfod enabled off\n%s\n' "$@" > $T/cmd
+    { echo 'set debuginfod enabled off'; printf '%s\n' "$@"; } > $T/cmd
     gdb -batch -nx -x $T/cmd $T/$exe > $T/out 2>&1
     while read -r pat; do
         grep -q -- "$pat" $T/out || { echo "FAIL $what: missing '$pat'"; sed 's/^/    /' $T/out | tail -15; fail=1; return; }
@@ -54,6 +54,42 @@ type = int (struct node \*)
 = 2
 type = struct {
 P
+check "blocks (a shadowed name), enum, encodings, const, function pointer" "break dbg.c:60" "run" \
+    "print x" "print c" "print msg" "print u" "print ch" "print ok" "ptype opfn" "ptype msg" "next" "print x" <<'P'
+\$1 = 2
+\$2 = GREEN
+\$3 = .*"hi"
+\$4 = 4000000000
+\$5 = 120 'x'
+\$6 = true
+type = int (\*)(int, int)
+type = const char \*
+62	
+\$7 = 1
+P
+check "-O2: an inlined call's frame" "break dbg.c:46" "run" "bt" <<'P'
+#0 .*twice .* at .*dbg.c:46
+#1 .*extra () at .*dbg.c:60
+P
+# unwinding from every instruction (prologues, epilogues, calls): stepi
+# through the whole run, each stop in dbg.c must unwind to main or _start
+for exe in dbg dbg2; do
+    case $exe in dbg) what="every instruction unwinds";; *) what="-O2: every instruction unwinds";; esac
+    check "$what" "break *main" "run" "python" \
+        "n = bad = 0" \
+        "while n < 100000 and gdb.selected_inferior().pid:" \
+        "    n += 1" \
+        "    gdb.execute('stepi', to_string=True)" \
+        "    f = gdb.newest_frame() if gdb.selected_inferior().pid else None" \
+        "    if f is None or f.find_sal().symtab is None: continue" \
+        "    names = []" \
+        "    while f is not None and len(names) < 60: names.append(f.name()); f = f.older()" \
+        "    if 'main' not in names and '_start' not in names: bad += 1; print('bad unwind', names)" \
+        "print('unwound %d steps, %d bad' % (n, bad))" \
+        "end" <<'P'
+unwound [0-9]* steps, 0 bad
+P
+done
 rm -rf $T
 [ $fail = 0 ] && echo "avcc gdb tests: ok"
 [ $fail = 0 ]
