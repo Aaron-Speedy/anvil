@@ -55,6 +55,7 @@ N=40; [ $full = 1 ] && N=300
 tests/a64.sh 1 $N > $T/a64 2>&1; r=$(last $T/a64); case "$r" in *" 0 failed") note "aarch64: programs, ABI vs clang ($N)" ok;; *skipped*) note "aarch64" skipped;; *) note "aarch64" "$r"; head -10 $T/a64;; esac
 tests/win.sh 1 $N > $T/win 2>&1; r=$(last $T/win); case "$r" in *" 0 failed") note "windows: programs, ABI vs mingw ($N)" ok;; *skipped*) note "windows" skipped;; *) note "windows" "$r"; head -10 $T/win;; esac
 tests/gdb.sh > $T/gdb 2>&1; r=$(last $T/gdb); case "$r" in *ok) note "gdb" ok;; *skipped*) note "gdb" skipped;; *) note "gdb" FAIL; head -20 $T/gdb;; esac
+tests/lldb.sh > $T/lldb 2>&1; r=$(last $T/lldb); case "$r" in *ok) note "lldb" ok;; *skipped*) note "lldb" skipped;; *) note "lldb" FAIL; head -20 $T/lldb;; esac
 
 # API features in the JIT, from parallel threads, under TSan when it is there
 if cc -std=c99 -O1 -g -rdynamic -fsanitize=thread -w -o $T/api tests/api.c -lm 2>/dev/null ||

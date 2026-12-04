@@ -717,16 +717,28 @@ debug information.
 With it, objects and executables carry DWARF: line tables, functions,
 and variables named with `av_name`. At optimization levels 1 and 2,
 variables kept in registers have location lists, so gdb shows them in
-optimized code. Variables of inlined functions have no locations (there
-are no inlined-subroutine entries). Level 2 keeps the frame pointer when
-there is debug information.
+optimized code; a variable optimized into a constant shows its value, one
+optimized away shows as optimized out. A function inlined into another
+is an inlined call in the debug information: backtraces show its frame,
+breakpoints on its lines stop in every copy, and its variables are its
+own. Level 2 keeps the frame pointer when there is debug information.
+
+`av_scope(f)` and `av_endscope(f)` bracket a lexical block: values named
+between them are visible in the code made between them, so a name in an
+inner block shadows the outer one in the debugger. `av_dt_name(f, name)`
+gives a function the name the debugger shows (a front end's own name,
+`total` for the symbol `core.total.1f2e`).
 
 Values show as their anvil type unless given a debug type. The optional
-debug type API describes C's types: `av_dt_scalar` (a named scalar),
+debug type API describes C's types: `av_dt_scalar` (a named scalar) or
+`av_dt_base` (one with its printing: `AV_ENC_SCHAR` for C's char,
+`AV_ENC_UNSIGNED`, `AV_ENC_BOOL`), `av_dt_enum` with `av_dt_enumval`,
 `av_dt_pointer`, `av_dt_array`, `av_dt_record` with `av_dt_field` (made
-empty first, so records can point to themselves), `av_dt_typedef`; then
-`av_dt_value` for a named value, `av_dt_return` for a function's result
-and `av_dt_global` for a global variable.
+empty first, so records can point to themselves), `av_dt_typedef`,
+`av_dt_qual` (const, volatile) and `av_dt_func` (a function's type, for
+pointers to functions); then `av_dt_value` for a named value,
+`av_dt_return` for a function's result and `av_dt_global` for a global
+variable. `ANVIL_DEBUG_API` (2) says these are there.
 
 `examples/hello.c` sets locations and names; the executable it writes
 can be stepped through in gdb. JIT code registers its debug information

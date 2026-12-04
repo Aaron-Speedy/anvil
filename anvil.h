@@ -17224,6 +17224,19 @@ static void av_dbgscopes_(av_cg *g)
     }
 }
 
+static void av_dlocadd_(av_module *m, av_dvar *dv, iz lo, iz hi, i32 reg, i32 fboff)
+{
+    if (hi <= lo) return;
+    av_dloc *nl = NEW(m, dv->nlocs + 1, av_dloc);
+    if (dv->nlocs) av_cpy_(nl, dv->locs, (iz)dv->nlocs * (iz)sizeof(av_dloc));
+    nl[dv->nlocs].lo = lo;
+    nl[dv->nlocs].hi = hi;
+    nl[dv->nlocs].reg = reg;
+    nl[dv->nlocs].fboff = fboff;
+    dv->locs = nl;
+    dv->nlocs++;
+}
+
 // The function's variables for the debugger.
 static void av_dbgvars_(av_cg *g, iz start)
 {
@@ -17293,14 +17306,23 @@ static void av_dbgvars_(av_cg *g, iz start)
                 if (i1 <= i0) continue;
                 iz lo = g->ioff[i0] - start, hi = g->ioff[i1] - start;
                 if (hi <= lo) continue;
-                av_dloc *nl = NEW(m, dv->nlocs + 1, av_dloc);
-                if (dv->nlocs) av_cpy_(nl, dv->locs, (iz)dv->nlocs * (iz)sizeof(av_dloc));
-                nl[dv->nlocs].lo = lo;
-                nl[dv->nlocs].hi = hi;
-                nl[dv->nlocs].reg = reg;
-                nl[dv->nlocs].fboff = reg < 0 ? g->spill[v] - 16 : 0;
-                dv->locs = nl;
-                dv->nlocs++;
+                // a caller-saved register kept across a call is in its save
+                // slot during the call (where a caller's frame looks)
+                if (g->xsave && g->xsave[v] && reg >= 0) {
+                    for (i32 k = 0; k < g->ncalls; k++) {
+                        i32 ci = g->calls[k] / 2 - 1;
+                        if (ci < i0 || ci >= i1) continue;
+                        b32 saved = 0;
+                        for (i32 j = g->xcs[k]; j < g->xcs[k + 1]; j++) saved |= g->xcv[j] == v;
+                        if (!saved) continue;
+                        iz clo = g->ioff[ci] - start, chi = g->ioff[ci + 1] - start;
+                        if (clo < lo || chi > hi || chi <= clo) continue;
+                        av_dlocadd_(m, dv, lo, clo, reg, 0);
+                        av_dlocadd_(m, dv, clo, chi, -1, g->xslot[v] - 16);
+                        lo = chi;
+                    }
+                }
+                av_dlocadd_(m, dv, lo, hi, reg, reg < 0 ? g->spill[v] - 16 : 0);
             }
         }
     }

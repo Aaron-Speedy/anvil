@@ -218,8 +218,10 @@ I/O, and the JIT (mmap, dlsym).
   TLS, constructors, and a built-in entry over the C runtime's
   `__getmainargs`.
 - DWARF line tables, functions, variables and types (a small optional API
-  names fields and types pointers), location lists for variables kept in
-  registers by optimized code, and `.eh_frame` for unwinding.
+  names fields, enumerations, qualifiers and function types), lexical
+  blocks, inlined calls as frames of their own, location lists for
+  variables kept in registers by optimized code, and `.eh_frame` for
+  unwinding (checked at every instruction under gdb).
 
 Optimization levels (`av_optlevel`): 0 compiles fastest and gives about
 `gcc -O0` code. 1 works on SSA form:
@@ -389,8 +391,6 @@ They run under node, wasmtime or a browser's WASI shim:
 - avcc compiles MSVC `__asm` blocks in Intel syntax for anvil's
   assembler (registers, `[base+index*scale+disp]`, integer and pointer
   variables, labels), not MASM's directives.
-- In optimized code, variables of inlined functions have no debug
-  locations (there are no inlined-subroutine entries).
 - A listing assembles back to the same object up to what `as` does by
   itself: it keeps `.L` local symbols only with `as -L`, may add its own
   `.note.gnu.property`, and may compress debug sections. Compressed debug
