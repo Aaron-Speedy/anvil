@@ -86,6 +86,9 @@ static int win;         // -target x86_64-windows-gnu: Windows (mingw-w64's head
 static int wasm;        // -target wasm32-wasi: WebAssembly, WASI (wasi-libc's headers and libraries)
 static char const *wasiroot;   // its sysroot: --sysroot, AVCC_WASI_SYSROOT, /usr/share/wasi-sysroot
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
+static int covkinds;    // -fsanitize-coverage=, -fsanitize=fuzzer: av_coverage
+static int fuzzlink;    // -fsanitize=fuzzer: link libFuzzer
+
 static av_fn *F;
 static cp_arena CA;     // for cparse's string helpers
 #define AVCC_MAJOR "1"   // __AVCC__ and __AVCC_MINOR__, and --version
@@ -6661,6 +6664,72 @@ static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Str
     return 0;
 }
 
+// -fsanitize=LIST and -fsanitize-coverage=LIST (no: -fno-...), as clang
+// takes them: fuzzer is inline-8bit-counters, pc-table, trace-cmp and
+// indirect-calls, and links libFuzzer; fuzzer-no-link only instruments.
+// The rest of clang's sanitizers are not supported (an error).
+static int sanitizeflag(char const *a)
+{
+    int no = !strncmp(a, "-fno-", 5), cov = strstr(a, "-coverage=") != 0;
+    char const *p = strchr(a, '=') + 1;
+    static struct { char const *name; int kinds; } const kw[] = {
+        {"trace-pc-guard", AV_COV_GUARD}, {"inline-8bit-counters", AV_COV_COUNTERS},
+        {"pc-table", AV_COV_PCTABLE}, {"trace-cmp", AV_COV_CMP}, {"trace-div", AV_COV_DIV},
+        {"trace-gep", AV_COV_GEP}, {"indirect-calls", AV_COV_INDIR},
+        {"edge", 0}, {"bb", 0}, {"func", 0}, {"no-prune", 0}, {"stack-depth", 0},   // always edges; no stack depth
+    };
+    enum { FUZZ = AV_COV_COUNTERS|AV_COV_PCTABLE|AV_COV_CMP|AV_COV_INDIR };
+    while (*p) {
+        size_t n = strcspn(p, ",");
+        int k = -1, kinds = 0;
+        if (cov) {
+            for (k = (int)(sizeof kw / sizeof kw[0]) - 1; k >= 0; k--) {
+                if (strlen(kw[k].name) == n && !strncmp(p, kw[k].name, n)) break;
+            }
+            if (k >= 0) kinds = kw[k].kinds;
+        } else if ((n == 6 && !strncmp(p, "fuzzer", n)) || (n == 14 && !strncmp(p, "fuzzer-no-link", n))) {
+            k = 0;
+            kinds = FUZZ;
+            if (n == 6) fuzzlink = !no;
+        }
+        if (k < 0) {
+            fprintf(stderr, "avcc: %s: %.*s is not supported (coverage for fuzzers only: "
+                            "-fsanitize=fuzzer, fuzzer-no-link, -fsanitize-coverage=)\n", a, (int)n, p);
+            return 0;
+        }
+        covkinds = no ? covkinds & ~kinds : covkinds | kinds;
+        p += n + (p[n] == ',');
+    }
+    return 1;
+}
+
+// libFuzzer (AVCC_FUZZER, else clang's runtime directory) and, as clang
+// links them, its interceptors: memcmp, strcmp and the like reporting
+// what they compare. 0 if not found.
+static char *fuzzerlib(char **icept)
+{
+    *icept = 0;
+    if (getenv("AVCC_FUZZER")) return getenv("AVCC_FUZZER");
+    FILE *p = popen("clang --print-runtime-dir 2>/dev/null", "r");
+    char dir[4096] = "";
+    if (p) {
+        if (!fgets(dir, sizeof dir, p)) dir[0] = 0;
+        pclose(p);
+    }
+    dir[strcspn(dir, "\n")] = 0;
+    char const *names[][2] = {{"libclang_rt.fuzzer.a", "libclang_rt.fuzzer_interceptors.a"},
+                              {"libclang_rt.fuzzer-x86_64.a", "libclang_rt.fuzzer_interceptors-x86_64.a"}};
+    for (int k = 0; k < 2 && dir[0]; k++) {
+        char *f = fmt("%s/%s", dir, names[k][0]), *g = fmt("%s/%s", dir, names[k][1]);
+        FILE *t = fopen(f, "rb");
+        if (!t) continue;
+        fclose(t);
+        if ((t = fopen(g, "rb"))) { fclose(t); *icept = g; }
+        return f;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     timing = getenv("AVCC_TIME") != 0;
@@ -6816,6 +6885,9 @@ int main(int argc, char **argv)
                 snprintf(b, sizeof b, "-m%s", a + 5);
                 for (int k = 0; k < (int)(sizeof fl / sizeof fl[0]); k++) if (!strcmp(b, fl[k].name)) cpufeat &= ~fl[k].set;
             }
+        } else if (!strncmp(a, "-fsanitize=", 11) || !strncmp(a, "-fsanitize-coverage=", 20)
+                   || !strncmp(a, "-fno-sanitize=", 14) || !strncmp(a, "-fno-sanitize-coverage=", 23)) {
+            if (!sanitizeflag(a)) return 2;
         } else if (!strcmp(a, "-fno-strict-aliasing")) {
             strictalias = 0;
         } else if (!strcmp(a, "-fstrict-aliasing")) {
@@ -6825,6 +6897,21 @@ int main(int argc, char **argv)
             if (a[2] == 'f') push(&ppargs, a);   // __STDC_HOSTED__ 0
         }
         // other flags (-W, -f, -m, -pipe, -M...) are ignored
+    }
+    // -fsanitize=fuzzer: libFuzzer (its main, unless the program has one)
+    // and the C++ library it needs
+    if (fuzzlink && !compileonly && !preprocess && !relocatable) {
+        char *icept, *lib = a64 || win || wasm ? 0 : fuzzerlib(&icept);
+        if (!lib) {
+            fprintf(stderr, a64 || win || wasm ? "avcc: -fsanitize=fuzzer links libFuzzer for x86-64 Linux only (-fsanitize=fuzzer-no-link instruments)\n"
+                                               : "avcc: libFuzzer not found (clang's libclang_rt.fuzzer.a; or set AVCC_FUZZER)\n");
+            return 1;
+        }
+        push(&objs, lib);
+        if (icept) push(&objs, icept);
+        push(&libs, "stdc++");
+        rdynamic = 1;   // the hooks, for instrumented shared libraries (anvil's linker exports
+                        // nothing a library needs on its own)
     }
     // assembly sources go to the system assembler (through cc)
     for (int i = 0; i < asms.n; i++) {
@@ -6977,6 +7064,7 @@ int main(int argc, char **argv)
         if (!a64 && !wasm) av_cpu(M, cpufeat);
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
+        if (covkinds) av_coverage(M, covkinds);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
