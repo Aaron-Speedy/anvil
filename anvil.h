@@ -12475,7 +12475,8 @@ static void av_inline_(av_module *m, av_fn *f)
 // value numbering, 32 algebra, 64 if-conversion, 128 known bits, 256
 // address folding, 512 promotion of stack slots, 1024 loop rotation and
 // jump chains, 2048 jump threading, 4096 promotion of memory in loops,
-// 65536 division by constants as multiplication (code generator).
+// 65536 division by constants as multiplication (code generator), 262144
+// tail recursion as loops.
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
@@ -16195,9 +16196,207 @@ static void av_opromote_(av_module *m, av_fn *f)
     for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
 }
 
+// Self-recursive tail calls become a loop: return f(args) and, with an
+// accumulator, return x op f(args) for op + * & | ^ of an integer return
+// type (associative and commutative, wrapping): x op= into the
+// accumulator, the arguments into the parameters, then back to the start;
+// every return returns acc op value. As LLVM's tail recursion
+// elimination: fib's second call becomes the loop. Before SSA (parameters
+// are variables then); nothing of the frame may be in use (no slots left
+// after promotion, alloca, frame addresses, asm, setjmp).
+static void av_otailrec_(av_module *m, av_fn *f)
+{
+    if (f->variadic || f->hasframe || f->hasasm || !f->nparams || av_retwice_(m, f)) return;
+    for (i32 s = 0; s < f->nslots; s++) if (!f->slots[s].gone) return;
+    b32 acct = av_isint_(f->ret) && f->ret != AV_I128 && f->ret != AV_PTR;
+    if (f->ret != AV_VOID && !av_isint_(f->ret) && !av_isflt_(f->ret)) return;
+    for (i32 p = 0; p < f->nparams; p++) {
+        av_type t = f->vals[f->params[p]].type;
+        if (!av_isint_(t) && !av_isflt_(t)) return;
+    }
+    i32 n = f->nins, nsite = 0;
+    i32 *end = 0;      // for a site's call: 1 + the last instruction it replaces
+    i32 *accx = 0;     // and the value it accumulates (0: none)
+    u8 *mv = 0;        // instructions after a site's call done before its jump
+    u8 aop = 0xff;     // the accumulating operation
+    for (i32 i = 0; i < n; i++) {
+        av_ins *c = &f->ins[i];
+        if (c->op != O_CALL || c->idx || c->sub || c->imm != f->nparams) continue;
+        av_value *cv = &f->vals[c->a];
+        if (cv->kind != V_SYM || cv->ref != f->sym || cv->imm) continue;
+        if (f->ret == AV_VOID ? c->dst != 0 : (!c->dst || f->vals[c->dst].type != f->ret || f->vals[c->dst].kind != V_REG)) continue;
+        b32 ok = 1;
+        for (i32 p = 0; p < f->nparams && ok; p++) {
+            av_value *x = &f->vals[(i32)f->pool[c->b + p]];
+            ok = x->type == f->vals[f->params[p]].type && x->kind != V_SLOT;
+        }
+        if (!ok) continue;
+        // what follows the call: copies, at most one op with x, jumps, then ret
+        i32 cur = c->dst, x = 0, e = -1, cp[16], ncp = 0, mvl[32], nmv = 0;
+        u8 op = 0xff;
+        b32 found = 0;
+        for (i32 j = i + 1, steps = 0; j < n && steps < 32; steps++) {
+            av_ins *in = &f->ins[j];
+            if (in->op == O_LABEL || in->op == O_NOP) {
+                if (in->op == O_LABEL && e < 0) e = j;
+                j++;
+                continue;
+            }
+            if (in->op == O_JMP) {
+                if (e < 0) e = j + 1;
+                if (f->lbl[in->imm] < 0) break;
+                j = f->lbl[in->imm];
+                continue;
+            }
+            if (in->op == O_RET) {
+                if (e < 0) e = j + 1;
+                found = cur ? in->a == cur : !in->a;
+                break;
+            }
+            if (!cur || !in->dst || f->vals[in->dst].kind != V_REG) break;
+            // in the call's block, an operation not on the result (x's, say):
+            // done before the loop's jump; no traps (divisors constants)
+            if (e < 0 && op == 0xff && (in->op == O_BIN || in->op == O_UN || in->op == O_CMP || in->op == O_CAST
+                    || (in->op == O_COPY && in->a != cur)) && in->type != AV_I128 && !av_isagg_(in->type)) {
+                i32 rd[2] = {in->a, in->op == O_BIN || in->op == O_CMP ? in->b : 0};
+                b32 pure = in->dst != c->dst;
+                for (i32 q = 0; q < 2; q++) {
+                    if (rd[q] == cur || rd[q] == c->dst) pure = 0;
+                    for (i32 q2 = 0; q2 < ncp; q2++) if (rd[q] == cp[q2] || in->dst == cp[q2]) pure = 0;
+                }
+                if (in->op == O_BIN && (in->sub == B_DIV || in->sub == B_UDIV || in->sub == B_REM || in->sub == B_UREM)) {
+                    av_value *d = &f->vals[in->b];
+                    if (d->kind != V_INT || !d->imm || d->imm == -1 || (in->type == AV_I32 && (i32)d->imm == -1)) pure = 0;
+                }
+                if (in->op == O_BIN && in->sub > U_NOT && in->sub != U_CTZ && in->sub != U_CLZ && in->sub != U_POPCNT && in->sub != U_BSWAP) pure = 0;
+                if (in->op == O_UN && in->sub > U_POPCNT) pure = 0;
+                if (pure) {
+                    mvl[nmv++] = j++;
+                    continue;
+                }
+            }
+            if (in->type != f->ret) break;
+            if (in->op == O_COPY && in->a == cur && ncp < 16) {
+                cp[ncp++] = in->dst;
+                cur = in->dst;
+                j++;
+                continue;
+            }
+            if (in->op == O_BIN && op == 0xff && acct && (in->a == cur) != (in->b == cur)
+                    && (in->sub == B_ADD || in->sub == B_MUL || in->sub == B_AND || in->sub == B_OR || in->sub == B_XOR)) {
+                op = in->sub;
+                x = in->a == cur ? in->b : in->a;
+                for (i32 q = 0; q < ncp; q++) if (cp[q] == x) ok = 0;
+                if (!ok || x == c->dst) break;
+                cur = in->dst;
+                j++;
+                continue;
+            }
+            break;
+        }
+        if (!found || e <= i) continue;
+        if (op != 0xff) {
+            if (aop != 0xff && aop != op) continue;
+            aop = op;
+        }
+        if (!end) {
+            end = NEW(m, n, i32);
+            accx = NEW(m, n, i32);
+        }
+        if (nmv && !mv) mv = NEW(m, n, u8);
+        for (i32 q = 0; q < nmv; q++) mv[mvl[q]] = 1;
+        end[i] = e;
+        accx[i] = op == 0xff ? 0 : x;
+        nsite++;
+        i = e - 1;
+    }
+    if (!nsite) return;
+    i32 acc = 0;
+    av_type rt = f->ret;
+    if (aop != 0xff) {
+        acc = av_newval_(f, rt, V_REG);
+        f->vals[acc].flags = 0;
+    }
+    i32 head = av_newlbl_(f);
+    i32 cap = n + 8 + nsite * (f->nparams * 2 + 2), nn = 0;
+    av_ins *ni = NEW(m, cap, av_ins);
+    av_ins *old = f->ins;
+#define TR_EMIT(o_) (GROW(m, ni, nn, cap, nn + 1), av_zero_(&ni[nn], (iz)sizeof(av_ins)), ni[nn].op = (o_), ni[nn].line = at.line, ni[nn].file = at.file, &ni[nn++])
+    av_ins at = old[0], *e;
+    if (acc) {
+        i64 id = aop == B_MUL ? 1 : aop == B_AND ? -1 : 0;
+        i32 idv = av_intval_(f, rt, id);
+        e = TR_EMIT(O_COPY);
+        e->type = rt;
+        e->dst = acc;
+        e->a = idv;
+    }
+    e = TR_EMIT(O_LABEL);
+    e->imm = head;
+    for (i32 i = 0; i < n; i++) {
+        at = old[i];
+        if (end && end[i]) {   // the call: arguments into the parameters, then the loop
+            i32 *tmp = NEW(m, f->nparams, i32);
+            for (i32 p = 0; p < f->nparams; p++) {
+                i32 a = (i32)f->pool[at.b + p];
+                av_type t = f->vals[f->params[p]].type;
+                if (f->vals[a].kind != V_REG) { tmp[p] = a; continue; }
+                tmp[p] = av_newval_(f, t, V_REG);
+                e = TR_EMIT(O_COPY);
+                e->type = t;
+                e->dst = tmp[p];
+                e->a = a;
+            }
+            for (i32 j = i + 1; j < end[i]; j++) {
+                if (!mv || !mv[j]) continue;
+                GROW(m, ni, nn, cap, nn + 1);
+                ni[nn++] = old[j];
+            }
+            if (accx[i]) {
+                e = TR_EMIT(O_BIN);
+                e->sub = aop;
+                e->type = rt;
+                e->dst = acc;
+                e->a = acc;
+                e->b = accx[i];
+            }
+            for (i32 p = 0; p < f->nparams; p++) {
+                if (tmp[p] == f->params[p]) continue;
+                e = TR_EMIT(O_COPY);
+                e->type = f->vals[f->params[p]].type;
+                e->dst = f->params[p];
+                e->a = tmp[p];
+            }
+            e = TR_EMIT(O_JMP);
+            e->imm = head;
+            i = end[i] - 1;
+            continue;
+        }
+        if (at.op == O_RET && acc && at.a) {   // acc op value
+            i32 r = av_newval_(f, rt, V_REG);
+            e = TR_EMIT(O_BIN);
+            e->sub = aop;
+            e->type = rt;
+            e->dst = r;
+            e->a = acc;
+            e->b = at.a;
+            at.a = r;
+        }
+        GROW(m, ni, nn, cap, nn + 1);
+        ni[nn++] = at;
+    }
+#undef TR_EMIT
+    f->ins = ni;
+    f->nins = nn;
+    f->cins = cap;
+    for (i32 l = 0; l < f->nlbls; l++) f->lbl[l] = -1;
+    for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
+}
+
 static void av_optimize_(av_module *m, av_fn *f)
 {
     if (av_optstop_ > 0 && !(av_optbits_ & 512)) av_opromote_(m, f);
+    if (av_optstop_ > 2 && !(av_optbits_ & 262144)) av_otailrec_(m, f);
     av_opt o = {0};
     o.m = m;
     o.f = f;
