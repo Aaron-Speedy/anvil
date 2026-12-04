@@ -7175,6 +7175,13 @@ static void av_genovf_(av_cg *g, av_ins *in, av_ins *c)
     i32 sz = in->type == AV_I64 ? 8 : 4, x, y;
     u8 op;
     av_ovfop_(f, in, c, &op, &x, &y);
+    if (c->sub == CO_MULO && op == B_MUL && (f->vals[x].kind == V_INT) != (f->vals[y].kind == V_INT)) {
+        av_value *k = &f->vals[f->vals[x].kind == V_INT ? x : y];
+        if ((sz == 8 ? k->imm : (i32)k->imm) == 2) {   // x * 2: x + x, the same OF, one cycle not imul's three
+            op = B_ADD;
+            x = y = f->vals[x].kind == V_INT ? y : x;
+        }
+    }
     if (c->sub == CO_UMULO) {   // mul: rdx:rax = rax * src
         av_ldi_(g, RAX, x);
         av_src s = av_isrc_(g, y, RCX, 0);
