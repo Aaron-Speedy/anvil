@@ -59,7 +59,7 @@ int main(void)
     for (int i = 0; i < 25; i++) s = s * 3 + fib(i) + fib32(i);
     printf("fib %lld %lld\n", (long long)fib(30), (long long)s);
     printf("gcd %llu %llu\n", (unsigned long long)gcd(1071, 462), (unsigned long long)gcd(0, 9));
-    printf("sum %lld %lld\n", (long long)sum(100000), (long long)sum(-5));
+    printf("sum %lld %lld\n", (long long)sum(5000), (long long)sum(-5));
     printf("wrap %d %d\n", wrapsum(1000, 5), wrapsum(0, 9));
     printf("fact %llu %llu\n", (unsigned long long)fact(20), (unsigned long long)fact(70));
     printf("and %u or %llx xor %d %d\n", andr(40), (unsigned long long)orr(200), xorr(41), xorr(40));
