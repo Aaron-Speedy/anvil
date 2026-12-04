@@ -262,6 +262,53 @@ void av_threads(av_module *, av_workers const *);
 // shared library from av_link is always position-independent.
 void av_pic(av_module *, int32_t on);
 
+// Coverage instrumentation for coverage-guided fuzzers (libFuzzer,
+// AFL++), as LLVM's SanitizerCoverage makes it (clang's
+// -fsanitize-coverage=): the same hooks, sections and constructor, so
+// their runtimes take anvil's code as they take clang's. Edges are
+// covered: an edge from a branch to a block with other predecessors gets
+// a block of its own, then every block counts its runs (but blocks that
+// only reach av_unreachable). The instrumentation goes in after
+// optimization, so it blocks none. kinds, as bits (0: none, the default):
+// - AV_COV_COUNTERS (inline-8bit-counters): a byte per block, incremented
+//   in place, in section __sancov_cntrs; the module's constructor calls
+//   __sanitizer_cov_8bit_counters_init(start, stop). libFuzzer's choice.
+// - AV_COV_GUARD (trace-pc-guard): a call
+//   __sanitizer_cov_trace_pc_guard(&guard) in every block, the guards
+//   (32 bits each) in __sancov_guards, and
+//   __sanitizer_cov_trace_pc_guard_init(start, stop). AFL++'s choice.
+// - AV_COV_PCTABLE (pc-table; with one of the two): a pair (pc, flags) per
+//   block in __sancov_pcs, flags 1 at a function's entry, given to
+//   __sanitizer_cov_pcs_init(start, stop).
+// - AV_COV_CMP (trace-cmp): __sanitizer_cov_trace_cmp1/2/4/8(a, b) before
+//   each integer comparison (not of pointers), const_cmp1/2/4/8 with the
+//   constant first when one operand is constant; before each switch
+//   __sanitizer_cov_trace_switch(value, cases), cases the count, the
+//   width in bits, then the case values (zero-extended to 64 bits) in
+//   ascending order.
+// - AV_COV_DIV (trace-div): __sanitizer_cov_trace_div4/8(divisor) before
+//   a 32- or 64-bit integer division or remainder by a variable.
+// - AV_COV_GEP (trace-gep): __sanitizer_cov_trace_gep(offset) before
+//   pointer arithmetic by a variable.
+// - AV_COV_INDIR (indirect-calls): __sanitizer_cov_trace_pc_indir(callee)
+//   before each indirect call.
+// The constructor, sancov.module_ctor, runs at priority 2 (.init_array.2)
+// as LLVM's does; the bounds are the linker's __start_ and __stop_
+// symbols, hidden. ELF only (x86-64 and AArch64 Linux; set the target
+// first): Windows, WebAssembly and the JIT are errors. Applies to the next
+// output call; a function is instrumented once, however often output.
+enum {
+    AV_COV_GUARD    = 1<<0,
+    AV_COV_COUNTERS = 1<<1,
+    AV_COV_PCTABLE  = 1<<2,
+    AV_COV_CMP      = 1<<3,
+    AV_COV_DIV      = 1<<4,
+    AV_COV_GEP      = 1<<5,
+    AV_COV_INDIR    = 1<<6,
+};
+#define ANVIL_HAS_COVERAGE 1   // for #if: av_coverage exists
+void av_coverage(av_module *, int32_t kinds);
+
 // The machine to make code for: x86-64 (the default) or AArch64 (Linux,
 // AAPCS64), for objects and executables; the JIT runs x86-64 only. Set
 // it first, before making types or functions (an error otherwise): types
@@ -1325,6 +1372,11 @@ struct av_fn {
     b32        rotated;    // loops rotated, after all inlining
     av_ins     scratch;                      // target for unreachable code
     av_dtype   retdt;
+    // av_coverage: its counters [covbase, covbase + ncov) and where code
+    // generation put each (offset from the function's start, -1: nowhere)
+    i32        covbase, ncov;
+    iz        *covoff;
+    b32        covdone;    // instrumented (once, however often output)
 };
 
 struct av_module {
@@ -1367,6 +1419,10 @@ struct av_module {
     struct av_wimp *wimps; i32 nwimps, cwimps;   // av_wasmimport
     struct av_wexp *wexps; i32 nwexps, cwexps;   // av_wasmexport
     struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
+    i32         cov;         // av_coverage kinds (AV_COV_*)
+    i32         ncov;        // coverage counters made (one per block and split edge)
+    i32         covcnt, covgrd;   // their symbols: 8-bit counters, guards
+    b32         covmade;     // the counters, guards and constructor exist
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -1382,6 +1438,8 @@ struct av_dt {
     i32        die;
 };
 struct av_dglobal { i32 sym; av_dtype dt; };
+
+static void av_covrec_(av_fn *f, iz const *ioff, iz start);   // coverage (av_coverage)
 
 // Out of memory: unwind to the public entry point.
 static void av_oom_(av_module *m)
@@ -16774,6 +16832,24 @@ static void av_epilogue_(av_cg *g)
     }
 }
 
+// Coverage (av_coverage): a counter's increment (load, add 1, store, as
+// av_covblock_ makes it) at instruction i is one addb $1 to memory: true
+// when it was.
+static b32 av_covinc_(av_cg *g, i32 i, i32 last)
+{
+    av_fn *f = g->f;
+    if (i + 2 > last) return 0;
+    av_ins *ld = &f->ins[i], *ad = &f->ins[i + 1], *st = &f->ins[i + 2];
+    if (ld->op != O_LOAD || ld->type != AV_U8 || ld->idx || ld->imm || f->vals[ld->a].kind != V_SYM
+            || f->vals[ld->a].ref != g->m->covcnt || !av_symnear_(g, g->m->covcnt)) return 0;
+    i32 one = ad->a == ld->dst ? ad->b : ad->a;
+    if (ad->op != O_BIN || ad->sub != B_ADD || ad->type != AV_U8 || (ad->a != ld->dst && ad->b != ld->dst)
+            || f->vals[one].kind != V_INT || f->vals[one].imm != 1) return 0;
+    if (st->op != O_STORE || st->a != ld->a || st->b != ad->dst) return 0;
+    av_alui_(&g->a, 0, 1, av_addr_(g, ld->a, RDX, 0), 1);
+    return 1;
+}
+
 static void av_genfn_(av_out *out, av_fn *f)
 {
     av_module *m = out->m;
@@ -16833,6 +16909,8 @@ static void av_genfn_(av_out *out, av_fn *f)
     av_secalign_(m, text, 16);
     iz start = text->b.len;
     if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
+    iz *ioff0 = g->ioff;   // coverage: offsets for its pc-table too
+    if (f->ncov && !g->ioff) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
     df->name  = m->syms[f->sym].name;
     df->start = start;
@@ -16916,6 +16994,11 @@ static void av_genfn_(av_out *out, av_fn *f)
         i32 fix0 = g->nfix;
         for (i32 i = b->first; i <= b->last; i++) {
             if (g->ioff) g->ioff[i] = a->b->len;
+            if (f->ncov && av_covinc_(g, i, b->last)) {
+                if (g->ioff) g->ioff[i + 1] = g->ioff[i + 2] = g->ioff[i];
+                i += 2;
+                continue;
+            }
             av_genins_(g, i);
         }
         if (b->falls && b->next < 0 && k == g->nblk - 1) {
@@ -16928,6 +17011,8 @@ static void av_genfn_(av_out *out, av_fn *f)
     }
     boff[g->nblk] = a->b->len;
     if (g->ioff) g->ioff[f->nins] = a->b->len;
+    if (f->ncov) av_covrec_(f, g->ioff, start);
+    g->ioff = ioff0;
     for (i32 i = 0; i < g->nfix; i++) {   // jumps to a jump go straight to its target
         av_cgfix *fx = &g->fix[i];
         for (i32 n = 0; n < 8 && fwd[fx->blk] >= 0 && fwd[fx->blk] != fx->blk; n++) fx->blk = fwd[fx->blk];
@@ -19256,6 +19341,8 @@ static void av_agenfn_(av_out *out, av_fn *f)
     while (text->b.len & 15) av_a4_(g, 0xd503201fu);   // nop
     iz start = text->b.len;
     if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
+    iz *ioff0 = g->ioff;   // coverage: offsets for its pc-table too
+    if (f->ncov && !g->ioff) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
     df->name  = m->syms[f->sym].name;
     df->start = start;
@@ -19338,6 +19425,8 @@ static void av_agenfn_(av_out *out, av_fn *f)
     }
     boff[g->nblk] = av_apc_(g);
     if (g->ioff) g->ioff[f->nins] = av_apc_(g);
+    if (f->ncov) av_covrec_(f, g->ioff, start);
+    g->ioff = ioff0;
     for (i32 i = 0; i < g->nfix; i++) {   // jumps to a jump go straight to its target
         av_cgfix *fx = &g->fix[i];
         for (i32 k = 0; k < 8 && fwd[fx->blk] >= 0 && fwd[fx->blk] != fx->blk; k++) fx->blk = fwd[fx->blk];
@@ -20171,6 +20260,429 @@ static void av_cgall_(av_out *out, av_module *m)
     }
 }
 
+// ----------------------------------------------------------------------
+// Coverage instrumentation (SanitizerCoverage)
+// ----------------------------------------------------------------------
+//
+// After optimization each function's instruction list is rebuilt with the
+// hooks in (av_covfn_): edges from a branch or switch to a block with
+// other predecessors go through blocks of their own at the function's
+// end, a counter (an increment, a guard call or both) starts every block,
+// and the comparison, division, address and indirect call hooks go just
+// before the instructions they watch. Code generation notes where each
+// counter's code landed (av_covrec_); the pc-table is written from that
+// after it (av_covout_). The module gets the counters (and guards), and a
+// constructor handing their bounds to the runtime (av_sancov_).
+
+void av_coverage(av_module *m, int32_t kinds)
+{
+    GUARD(m, );
+    if (kinds & ~(AV_COV_GUARD|AV_COV_COUNTERS|AV_COV_PCTABLE|AV_COV_CMP|AV_COV_DIV|AV_COV_GEP|AV_COV_INDIR)) {
+        av_merr_(m, "av_coverage: unknown kinds %d", kinds);
+        return;
+    }
+    if ((kinds & AV_COV_PCTABLE) && !(kinds & (AV_COV_GUARD|AV_COV_COUNTERS))) {
+        av_merr_(m, "av_coverage: AV_COV_PCTABLE needs AV_COV_COUNTERS or AV_COV_GUARD");
+        return;
+    }
+    if (kinds && (m->target == AV_X86_64_WIN || m->target == AV_WASM32)) {
+        av_merr_(m, "av_coverage: only for x86-64 and AArch64 Linux (ELF)");
+        return;
+    }
+    if (m->covmade && kinds != m->cov) {
+        av_merr_(m, "av_coverage: the module is instrumented already, with other kinds");
+        return;
+    }
+    m->cov = kinds;
+}
+
+static av_ins *av_covemit_(av_fn *f, u8 op)
+{
+    f->dead = 0;
+    return av_emit_(f, op);
+}
+
+// the address of sym plus add, as a value
+static i32 av_covaddr_(av_fn *f, i32 sym, i64 add)
+{
+    i32 v = av_newval_(f, AV_PTR, V_SYM);
+    f->vals[v].ref = sym;
+    f->vals[v].imm = add;
+    f->m->syms[sym].used = 1;
+    return v;
+}
+
+// a call of the runtime's hook name with one or two arguments
+static void av_covcall_(av_fn *f, char const *name, i32 n, i32 a0, i32 a1)
+{
+    av_module *m = f->m;
+    i32 c = av_covaddr_(f, av_intern_(m, av_cstr_(name)), 0);
+    GROW(m, f->pool, f->npool, f->cpool, f->npool + n);
+    i32 start = f->npool;
+    f->pool[f->npool++] = a0;
+    if (n > 1) f->pool[f->npool++] = a1;
+    av_ins *in = av_covemit_(f, O_CALL);
+    in->type = AV_VOID;
+    in->a    = c;
+    in->b    = start;
+    in->imm  = n;
+}
+
+// the next counter, at the start of a block
+static void av_covblock_(av_fn *f)
+{
+    av_module *m = f->m;
+    i32 k = m->ncov++;
+    f->ncov++;
+    if (m->cov & AV_COV_COUNTERS) {   // counters[k]++, a byte that wraps
+        i32 at = av_covaddr_(f, m->covcnt, k);
+        i32 x = av_newval_(f, AV_U8, V_REG), y = av_newval_(f, AV_U8, V_REG), one = av_intval_(f, AV_U8, 1);
+        av_ins *in = av_covemit_(f, O_LOAD);
+        in->type = AV_U8;
+        in->dst  = x;
+        in->a    = at;
+        in = av_covemit_(f, O_BIN);
+        in->sub  = B_ADD;
+        in->type = AV_U8;
+        in->dst  = y;
+        in->a    = x;
+        in->b    = one;
+        in = av_covemit_(f, O_STORE);
+        in->type = AV_U8;
+        in->a    = at;
+        in->b    = y;
+    }
+    if (m->cov & AV_COV_GUARD) av_covcall_(f, "__sanitizer_cov_trace_pc_guard", 1, av_covaddr_(f, m->covgrd, 4*(i64)k), 0);
+}
+
+static b32 av_covint_(av_type t)
+{
+    return t == AV_I8 || t == AV_U8 || t == AV_I16 || t == AV_U16 || t == AV_I32 || t == AV_I64;
+}
+
+// the hooks that go before instruction in (dispatch: a switch whose
+// default is unreachable, as avcc's computed goto: no comparison hook)
+static void av_covhooks_(av_fn *f, av_ins const *in, b32 dispatch)
+{
+    av_module *m = f->m;
+    i32 cov = m->cov;
+    av_value *v = f->vals;
+    if ((cov & AV_COV_CMP) && in->op == O_CMP && in->sub <= AV_UGE && av_covint_(in->type)) {
+        static char const *const names[2][4] = {
+            {"__sanitizer_cov_trace_cmp1", "__sanitizer_cov_trace_cmp2",
+             "__sanitizer_cov_trace_cmp4", "__sanitizer_cov_trace_cmp8"},
+            {"__sanitizer_cov_trace_const_cmp1", "__sanitizer_cov_trace_const_cmp2",
+             "__sanitizer_cov_trace_const_cmp4", "__sanitizer_cov_trace_const_cmp8"},
+        };
+        i32 a = in->a, b = in->b;
+        b32 ca = v[a].kind == V_INT, cb = v[b].kind == V_INT;
+        if (ca && cb) return;
+        if (cb) { i32 t = a; a = b; b = t; }   // the constant first
+        i64 size = m->types[in->type].size;
+        av_covcall_(f, names[ca || cb][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3], 2, a, b);
+    } else if ((cov & AV_COV_CMP) && in->op == O_SWITCH && av_covint_(in->type) && !dispatch) {
+        // the cases: count, width, the values zero-extended, ascending
+        i64 nc = f->pool[in->imm], bits = 8*m->types[in->type].size;
+        u64 mask = bits == 64 ? ~(u64)0 : ((u64)1 << bits) - 1;
+        u64 *cs = NEW(m, nc + 1, u64);
+        for (i64 c = 0; c < nc; c++) cs[c] = (u64)f->pool[in->imm + 1 + 2*c] & mask;
+        for (i64 gap = nc / 2; gap > 0; gap /= 2) {
+            for (i64 i = gap; i < nc; i++) {
+                u64 x = cs[i];
+                i64 j = i;
+                for (; j >= gap && cs[j - gap] > x; j -= gap) cs[j] = cs[j - gap];
+                cs[j] = x;
+            }
+        }
+        av_buf nb = {0};
+        av_fmt_(m, &nb, ".Lsancov.sw.%d", m->nanon++);
+        av_data *d = av_global(m, av_bufstr_(m, &nb), AV_STATIC|AV_RDONLY);
+        av_dint(d, AV_I64, nc);
+        av_dint(d, AV_I64, bits);
+        for (i64 c = 0; c < nc; c++) av_dint(d, AV_I64, (i64)cs[c]);
+        i32 x = in->a;
+        if (in->type != AV_I64) {
+            x = av_newval_(f, AV_I64, V_REG);
+            av_ins *cv = av_covemit_(f, O_CAST);
+            cv->sub  = K_UNSIGNED;
+            cv->type = AV_I64;
+            cv->dst  = x;
+            cv->a    = in->a;
+        }
+        av_covcall_(f, "__sanitizer_cov_trace_switch", 2, x, av_covaddr_(f, d->sym, 0));
+    } else if ((cov & AV_COV_DIV) && in->op == O_BIN && (in->type == AV_I32 || in->type == AV_I64)
+               && (in->sub == B_DIV || in->sub == B_UDIV || in->sub == B_REM || in->sub == B_UREM)
+               && v[in->b].kind != V_INT) {
+        av_covcall_(f, in->type == AV_I32 ? "__sanitizer_cov_trace_div4" : "__sanitizer_cov_trace_div8", 1, in->b, 0);
+    } else if ((cov & AV_COV_GEP) && in->op == O_BIN && in->sub == B_ADD) {
+        // a pointer plus a variable offset (an address folded into a load
+        // or store keeps its variable part as idx, below)
+        i32 a = in->a, b = in->b;
+        if (v[b].type == AV_PTR) { i32 t = a; a = b; b = t; }
+        if (v[a].type == AV_PTR && v[b].type == AV_I64 && v[b].kind != V_INT) av_covcall_(f, "__sanitizer_cov_trace_gep", 1, b, 0);
+    } else if ((cov & AV_COV_GEP) && (in->op == O_LOAD || in->op == O_STORE) && in->idx
+               && v[in->idx].type == AV_I64 && v[in->idx].kind != V_INT) {
+        av_covcall_(f, "__sanitizer_cov_trace_gep", 1, in->idx, 0);
+    } else if ((cov & AV_COV_INDIR) && in->op == O_CALL && v[in->a].kind != V_SYM) {
+        av_covcall_(f, "__sanitizer_cov_trace_pc_indir", 1, in->a, 0);
+    }
+}
+
+static void av_covloc_(av_fn *f, av_ins const *in)
+{
+    f->line = in->line;
+    f->col  = in->col;
+    f->file = in->file;
+}
+
+typedef struct { i32 lbl, to; av_ins at; } av_covsplit;
+
+// whether the block starting at s only reaches av_unreachable
+static b32 av_covdead_(av_ins const *ins, i32 n, i32 s)
+{
+    while (s < n && ins[s].op == O_LABEL) s++;
+    return s < n && ins[s].op == O_UNREACH;
+}
+
+// target k of a branch (0, 1) or switch (0 the default, then the cases)
+static i64 *av_covtarget_(av_fn *f, av_ins *in, i32 k)
+{
+    if (!k) return 0;
+    return in->op == O_BR ? &in->imm : &f->pool[in->imm + 2*k];
+}
+
+static void av_covfn_(av_module *m, av_fn *f)
+{
+    if (f->covdone) return;
+    f->covdone = 1;
+    f->covbase = m->ncov;
+    f->ncov = 0;
+    i32 n = f->nins, nl = f->nlbls;
+    if (!n) return;
+    av_ins *old = f->ins;
+    // blocks: each starts with a run of labels (or the function); at[l] is
+    // where label l's run starts, n if l is not placed
+    i32 *at = NEW(m, nl, i32), *npred = NEW(m, n + 1, i32), *stamp = NEW(m, n + 1, i32);
+    i32 *splitk = NEW(m, n + 1, i32);
+    for (i32 l = 0; l < nl; l++) at[l] = n;
+    for (i32 i = 0; i < n; i++) {
+        i64 l = old[i].imm;
+        if (old[i].op != O_LABEL || l < 0 || l >= nl) continue;
+        i64 p = i ? old[i - 1].imm : -1;
+        at[l] = i && old[i - 1].op == O_LABEL && p >= 0 && p < nl ? at[p] : i;
+    }
+    #define COVAT(l) ((l) >= 0 && (l) < nl ? at[l] : n)
+    npred[0]++;   // the function's entry
+    for (i32 i = 0; i < n; i++) {
+        av_ins *in = &old[i];
+        if (in->op == O_JMP) npred[COVAT(in->imm)]++;
+        if (in->op == O_BR || in->op == O_SWITCH) {   // each target block once
+            i32 nk = in->op == O_BR ? 2 : (i32)f->pool[in->imm] + 1;
+            for (i32 k = 0; k < nk; k++) {
+                i64 *t = av_covtarget_(f, in, k);
+                i32 s = COVAT(t ? *t : in->b);
+                if (stamp[s] != i + 1) { stamp[s] = i + 1; npred[s]++; }
+            }
+        }
+        if (in->op == O_ASM && in->imm >= 0 && in->imm < f->nasms) {   // asm goto
+            struct av_asmrec *r = &f->asms[in->imm];
+            for (i32 k = 0; k < r->nlabels; k++) npred[COVAT(r->labels[k])]++;
+        }
+        if (i + 1 < n && old[i + 1].op == O_LABEL && in->op != O_LABEL && !av_isterm_(in->op)) npred[i + 1]++;
+    }
+    // an edge from a branch or switch (two targets or more) to a block with
+    // other predecessors is split; not when the function's end falls
+    // through, where nothing may follow but a return
+    b32 cansplit = av_isterm_(old[n - 1].op) || f->ret == AV_VOID;
+    for (i32 s = 0; s <= n; s++) stamp[s] = 0;
+    av_covsplit *sp = 0;
+    i32 nsp = 0, csp = 0;
+    i32 sline = f->line, scol = f->col, sfile = f->file;
+    b32 sdead = f->dead;
+    f->ins = 0;
+    f->nins = f->cins = 0;
+    GROW(m, f->ins, f->nins, f->cins, n + n/2 + 16);
+    b32 start = 1;
+    for (i32 i = 0; i < n;) {
+        if (start || old[i].op == O_LABEL) {   // a block: its counter after its labels
+            while (i < n && old[i].op == O_LABEL) *av_covemit_(f, O_LABEL) = old[i++];
+            if (i < n) av_covloc_(f, &old[i]);
+            if (!av_covdead_(old, n, i)) av_covblock_(f);
+            start = 0;
+            continue;
+        }
+        av_ins in = old[i++];
+        // a switch to an unreachable default is a dispatch (avcc's
+        // computed goto: LLVM's indirectbr), its edges not split, as
+        // LLVM's cannot be
+        b32 dispatch = in.op == O_SWITCH && av_covdead_(old, n, COVAT(in.b));
+        av_covloc_(f, &in);
+        av_covhooks_(f, &in, dispatch);
+        if (cansplit && !dispatch && (in.op == O_BR || in.op == O_SWITCH)) {
+            i32 nk = in.op == O_BR ? 2 : (i32)f->pool[in.imm] + 1, t0 = COVAT(in.b);
+            b32 multi = 0;
+            for (i32 k = 1; k < nk && !multi; k++) multi = COVAT(*av_covtarget_(f, &in, k)) != t0;
+            for (i32 k = 0; k < nk && multi; k++) {
+                i64 *t = av_covtarget_(f, &in, k);
+                i32 to = (i32)(t ? *t : in.b), s = COVAT(to);
+                if (s >= n || npred[s] < 2 || av_covdead_(old, n, s)) continue;
+                if (stamp[s] != i) {   // one block per branch and target
+                    stamp[s] = i;
+                    splitk[s] = nsp;
+                    av_covsplit *x = PUSH(m, sp, nsp, csp);
+                    x->lbl = av_newlbl_(f);
+                    x->to  = to;
+                    x->at  = in;
+                }
+                if (t) *t = sp[splitk[s]].lbl;
+                else in.b = sp[splitk[s]].lbl;
+            }
+        }
+        *av_covemit_(f, in.op) = in;
+    }
+    #undef COVAT
+    if (nsp && !av_isterm_(old[n - 1].op)) {   // the end fell through: return
+        av_ins *r = av_covemit_(f, O_RET);
+        r->type = AV_VOID;
+    }
+    for (i32 k = 0; k < nsp; k++) {
+        av_covloc_(f, &sp[k].at);
+        av_ins *l = av_covemit_(f, O_LABEL);
+        l->imm = sp[k].lbl;
+        av_covblock_(f);
+        av_ins *j = av_covemit_(f, O_JMP);
+        j->imm = sp[k].to;
+    }
+    for (i32 l = 0; l < f->nlbls; l++) f->lbl[l] = -1;
+    for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
+    f->line = sline;
+    f->col  = scol;
+    f->file = sfile;
+    f->dead = sdead;
+    f->covoff = NEW(m, f->ncov + 1, iz);
+}
+
+// Code generation's record: where each counter's code starts (from the
+// instruction offsets ioff, the function starting at start).
+static void av_covrec_(av_fn *f, iz const *ioff, iz start)
+{
+    av_module *m = f->m;
+    for (i32 k = 0; k < f->ncov; k++) f->covoff[k] = -1;
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        i32 a = in->op == O_LOAD && (m->cov & AV_COV_COUNTERS) ? in->a
+              : in->op == O_CALL && in->imm == 1 && !(m->cov & AV_COV_COUNTERS) ? (i32)f->pool[in->b] : 0;
+        if (!a || f->vals[a].kind != V_SYM) continue;
+        i64 k = f->vals[a].ref == m->covcnt ? f->vals[a].imm : f->vals[a].ref == m->covgrd ? f->vals[a].imm / 4 : -1;
+        k -= f->covbase;
+        iz off = ioff[i] - start;
+        if (k < 0 || k >= f->ncov || off < 0) continue;
+        if (f->covoff[k] < 0 || off < f->covoff[k]) f->covoff[k] = off;
+    }
+}
+
+// The sections, before the module's data goes in: counters packed
+// (aligned to 1 as LLVM's, so every object's run up against each other
+// and pair with the pc-table), guards to 4.
+static void av_covsecs_(av_out *out)
+{
+    av_module *m = out->m;
+    av_obj *o = &out->o;
+    if (m->cov & AV_COV_COUNTERS) av_secsym_(out, av_addsec_(m, o, "__sancov_cntrs", SHT_PROGBITS, SHF_ALLOC|SHF_WRITE, 1));
+    if (m->cov & AV_COV_GUARD) av_secsym_(out, av_addsec_(m, o, "__sancov_guards", SHT_PROGBITS, SHF_ALLOC|SHF_WRITE, 4));
+}
+
+static char const *const av_covbounds_[] = {
+    "__start___sancov_cntrs", "__stop___sancov_cntrs", "__start___sancov_guards",
+    "__stop___sancov_guards", "__start___sancov_pcs", "__stop___sancov_pcs",
+};
+
+// After code generation: the bounds hidden, and the pc-table, a (pc,
+// flags) pair per counter, flags 1 at a function's entry (its first).
+static void av_covout_(av_out *out)
+{
+    av_module *m = out->m;
+    av_obj *o = &out->o;
+    for (i32 k = 0; k < 6; k++) {
+        i32 s = av_intern_(m, av_cstr_(av_covbounds_[k]));
+        if (s < m->nsyms && out->symmap[s] >= 0) o->syms[out->symmap[s]].vis = 2;   // STV_HIDDEN
+    }
+    if (!(m->cov & AV_COV_PCTABLE)) return;
+    i32 sec = av_namedsec_(out, S("__sancov_pcs"), 0, 1);
+    av_osec *s = &o->secs[sec];
+    av_secalign_(m, s, 8);
+    i32 text = o->secs[out->stext].sym;
+    for (av_fn *f = m->fns; f; f = f->next) {
+        i32 fs = out->symmap[f->sym];
+        for (i32 k = 0; k < f->ncov; k++) {
+            if (fs >= 0) {
+                iz at = o->syms[fs].value + (f->covoff[k] > 0 ? f->covoff[k] : 0);
+                av_addrel_(m, s, s->b.len, av_rabs64_(m), text, at);
+            }
+            av_putle_(m, &s->b, 0, 8);
+            av_putle_(m, &s->b, k == 0, 8);
+        }
+    }
+}
+
+// Instrument the module's functions (after optimization), and make the
+// counters, guards and the constructor.
+static void av_sancov_(av_module *m, b32 jit)
+{
+    if (jit || m->target == AV_X86_64_WIN || m->target == AV_WASM32) {
+        av_merr_(m, "av_coverage: only for ELF objects and executables (x86-64 and AArch64 Linux), not %s",
+                 jit ? "the JIT" : "this target");
+        return;
+    }
+    m->nest = AV_NESTALL;   // the API makes the data and the constructor
+    m->covcnt = av_intern_(m, S(".Lsancov.cntrs"));
+    m->covgrd = av_intern_(m, S(".Lsancov.guards"));
+    for (i32 k = 0; k < 6; k++) av_intern_(m, av_cstr_(av_covbounds_[k]));
+    for (av_fn *f = m->fns; f; f = f->next) av_covfn_(m, f);
+    if (!m->covmade && m->ncov && (m->cov & (AV_COV_COUNTERS|AV_COV_GUARD))) {
+        m->covmade = 1;
+        if (m->cov & AV_COV_COUNTERS) {
+            av_data *d = av_global(m, S(".Lsancov.cntrs"), AV_STATIC);
+            av_dalign(d, 1);
+            av_symsection(m, S(".Lsancov.cntrs"), S("__sancov_cntrs"));
+        }
+        if (m->cov & AV_COV_GUARD) {
+            av_data *d = av_global(m, S(".Lsancov.guards"), AV_STATIC);
+            av_dalign(d, 4);
+            av_symsection(m, S(".Lsancov.guards"), S("__sancov_guards"));
+        }
+        av_fn *c = av_func(m, S("sancov.module_ctor"), AV_VOID);
+        c->covdone = 1;
+        static char const *const init[3][3] = {
+            {"__sanitizer_cov_8bit_counters_init", "__start___sancov_cntrs", "__stop___sancov_cntrs"},
+            {"__sanitizer_cov_pcs_init", "__start___sancov_pcs", "__stop___sancov_pcs"},
+            {"__sanitizer_cov_trace_pc_guard_init", "__start___sancov_guards", "__stop___sancov_guards"},
+        };
+        static const i32 kinds[3] = {AV_COV_COUNTERS, AV_COV_PCTABLE, AV_COV_GUARD};
+        for (i32 k = 0; k < 3; k++) {
+            if (!(m->cov & kinds[k])) continue;
+            av_val a[2] = {av_sym(c, av_cstr_(init[k][1])), av_sym(c, av_cstr_(init[k][2]))};
+            av_call(c, av_sym(c, av_cstr_(init[k][0])), AV_VOID, 2, a);
+        }
+        av_ret(c, AV_NONE);
+        av_symflags(m, S("sancov.module_ctor"), AV_STATIC|AV_NOINLINE);
+        av_data *d = av_global(m, S(".Lsancov.init"), AV_STATIC);
+        av_daddr(d, S("sancov.module_ctor"), 0);
+        av_symsection(m, S(".Lsancov.init"), S(".init_array.2"));   // priority 2, as LLVM's
+    }
+    // as many counters and guards as there are (functions made after an
+    // earlier output add theirs)
+    if (m->covmade && (m->cov & AV_COV_COUNTERS)) {
+        av_data *d = m->syms[m->covcnt].data;
+        av_dzero(d, m->ncov - d->bytes.len);
+    }
+    if (m->covmade && (m->cov & AV_COV_GUARD)) {
+        av_data *d = m->syms[m->covgrd].data;
+        av_dzero(d, 4*(i64)m->ncov - d->bytes.len);
+    }
+    m->nest = 0;
+}
+
 static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 {
     out->m = m;
@@ -20205,6 +20717,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         }
     }
     if (m->opt) av_optall_(m);
+    if (m->cov && !m->errors) av_sancov_(m, jit);
     m->inplace = 0;
     m->arena = outa;
     if (m->errors) return 0;
@@ -20238,6 +20751,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
                                     s->kind == SK_FUNC ? out->stext : SEC_UNDEF, 0, 0);
     }
     if (m->errors) return 0;
+    if (m->covmade) av_covsecs_(out);
 
     for (av_data *d = m->datas; d; d = d->next) {
         av_symbol *s = &m->syms[d->sym];
@@ -20265,6 +20779,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 
     av_cgall_(out, m);
     if (m->errors) return 0;
+    if (m->covmade) av_covout_(out);
     av_tlsstubs_(out);
     // aliases take their target's place
     for (i32 i = 0; i < m->nsyms; i++) {
