@@ -7,7 +7,9 @@ __attribute__((noinline)) static int depth(void)
     void *pcs[64];
     return backtrace(pcs, 64);
 }
-__attribute__((noinline)) static int a(int n) { return n ? a(n - 1) + 0 * n : depth(); }
+// (the volatile read after the call keeps the frames: a tail call would be a loop)
+static volatile int zero;
+__attribute__((noinline)) static int a(int n) { return n ? a(n - 1) + zero : depth(); }
 int main(void)
 {
     int base = depth(), deep = a(5);
