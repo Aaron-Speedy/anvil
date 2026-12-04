@@ -5308,6 +5308,20 @@ static void av_shi_(av_asm *a, i32 op, i32 sz, av_rm x, i32 n)
     av_xop_(a, sz, 0xc0, 0xc1, op, x, 1);
     av_e1_(a, n);
 }
+// n bytes of nops, the long forms (at most 9 bytes each)
+static void av_nops_(av_asm *a, i32 n)
+{
+    static const u8 nop[9][9] = {
+        {0x90}, {0x66, 0x90}, {0x0f, 0x1f, 0x00}, {0x0f, 0x1f, 0x40, 0x00}, {0x0f, 0x1f, 0x44, 0x00, 0x00},
+        {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00}, {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
+        {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}};
+    while (n > 0) {
+        i32 k = n > 9 ? 9 : n;
+        for (i32 i = 0; i < k; i++) av_e1_(a, nop[k - 1][i]);
+        n -= k;
+    }
+}
+
 static void av_setcc_(av_asm *a, i32 cc, i32 r) { av_enc_(a, 0, 0, 2, 0x0f90 + (u32)cc, 0, av_R_(r), 0); }
 
 // Extend into a 32-bit (or with w, 64-bit) register: from 1 or 2 bytes.
@@ -17476,10 +17490,24 @@ static void av_genfn_(av_out *out, av_fn *f)
     iz *boff = NEW(m, g->nblk + 1, iz);
     i32 *fwd = NEW(m, g->nblk + 1, i32);   // a block whose code is one jmp: its target
     for (i32 k = 0; k <= g->nblk; k++) fwd[k] = -1;
+    // loop heads (a later block jumps back), level 2: at a 16-byte boundary
+    // when that takes at most 10 bytes of nops, as gcc aligns them
+    u8 *lhead = 0;
+    if (m->opt >= 2 && !(av_optbits_ & 1024)) {
+        lhead = NEW(m, g->nblk + 1, u8);
+        for (i32 k = 0; k < g->nblk; k++) {
+            av_blk *b = &g->blk[k];
+            if (!b->reach || b->first > b->last) continue;
+            av_ins *lb = &f->ins[b->first];
+            if (lb->op == O_LABEL && av_iscold_(f, (i32)lb->imm)) continue;
+            for (i32 j = 0; j < b->nsucc; j++) if (g->blk[b->succ[j]].first <= b->first) lhead[b->succ[j]] = 1;
+        }
+    }
     for (i32 k = 0; k < g->nblk; k++) {
         av_blk *b = &g->blk[k];
         if (!b->reach) continue;
         g->cur = k;
+        if (lhead && lhead[k] && k && (a->b->len & 15) && 16 - (a->b->len & 15) <= 10) av_nops_(a, 16 - (i32)(a->b->len & 15));
         boff[k] = a->b->len;
         i32 fix0 = g->nfix;
         for (i32 i = b->first; i <= b->last; i++) {
