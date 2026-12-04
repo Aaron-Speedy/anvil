@@ -21,6 +21,7 @@ Contents:
 13. Debug information
 14. Error handling
 15. Arenas
+16. Coverage for fuzzers
 
 ## 1. Building with anvil
 
@@ -786,3 +787,75 @@ arena runs out, the call that needed memory fails cleanly: building
 calls add one "out of memory" error and the module ignores later calls;
 an output call returns null and adds the same error, after which the
 module cannot be output again.
+
+## 16. Coverage for fuzzers
+
+`av_coverage` instruments a module for coverage-guided fuzzers the way
+clang's `-fsanitize-coverage=` does (LLVM's SanitizerCoverage): the same
+hook functions, section names and constructor, so libFuzzer's and
+AFL++'s runtimes take anvil's objects as they take clang's. The kinds are
+bits:
+
+    av_coverage(m, AV_COV_COUNTERS | AV_COV_PCTABLE | AV_COV_CMP | AV_COV_INDIR);  // libFuzzer
+    av_coverage(m, AV_COV_GUARD | AV_COV_CMP);                                     // AFL++
+
+What goes in, after optimization (so the optimizer sees none of it):
+
+- Edges. An edge from a branch or switch to a block that has other
+  predecessors gets a block of its own (at the function's end), then
+  every block counts its runs: a byte in `__sancov_cntrs` incremented in
+  place (`AV_COV_COUNTERS`), or a call
+  `__sanitizer_cov_trace_pc_guard(&guard)` with 32-bit guards in
+  `__sancov_guards` (`AV_COV_GUARD`), or both. Blocks that only reach
+  `av_unreachable` count nothing.
+- `AV_COV_PCTABLE`: a (pc, flags) pair per counter in `__sancov_pcs`, the
+  address of the block's code, flags 1 at a function's entry. Code
+  generation records where each block's counter landed.
+- `AV_COV_CMP`: `__sanitizer_cov_trace_cmp1/2/4/8(a, b)` before integer
+  comparisons (`const_cmp` with the constant first when there is one),
+  `__sanitizer_cov_trace_switch(v, cases)` before switches (not a
+  dispatch, a switch whose default is unreachable, as avcc makes
+  computed goto: LLVM's `indirectbr` has no hook either);
+  `AV_COV_DIV`, `AV_COV_GEP` and `AV_COV_INDIR` add the division,
+  address arithmetic and indirect call hooks.
+- A constructor, `sancov.module_ctor`, at priority 2
+  (`.init_array.2`), hands the runtime each section's bounds
+  (`__start___sancov_cntrs` and so on, hidden, defined by the linker):
+  `__sanitizer_cov_8bit_counters_init`, `__sanitizer_cov_pcs_init`,
+  `__sanitizer_cov_trace_pc_guard_init`. Every object's constructor
+  passes the whole linked range; the runtimes take the first call and
+  ignore repeats, as with clang's objects.
+
+The counters section is aligned to 1 and the pc-table to 8, so the
+counters of many objects run on from each other and pair with the
+pc-table entry for entry, as libFuzzer requires. The instrumentation is
+made once per function, however often the module is output; functions
+added after an output get counters of their own at the next. ELF only:
+x86-64 and AArch64 Linux objects and executables (on AArch64 anvil's own
+`_start` runs no constructors: link with a C library's start files).
+Windows, WebAssembly and the JIT are errors.
+
+avcc takes clang's flags: `-fsanitize=fuzzer` instruments as clang does
+(8-bit counters, pc-table, trace-cmp, indirect calls) and links libFuzzer
+and its interceptors (memcmp, strcmp and the like) from clang's runtime
+directory (`clang --print-runtime-dir`, or `AVCC_FUZZER`), with the C++
+library; `-fsanitize=fuzzer-no-link` only instruments;
+`-fsanitize-coverage=trace-pc-guard,inline-8bit-counters,pc-table,trace-cmp,trace-div,trace-gep,indirect-calls`
+picks kinds (`-fno-sanitize-coverage=` takes them away). A libFuzzer
+target:
+
+    avcc -O2 -fsanitize=fuzzer -o fuzz target.c     # target.c: LLVMFuzzerTestOneInput
+    ./fuzz corpus/
+
+For AFL++, guards and comparisons with its runtime linked in, and CmpLog
+on the same binary:
+
+    avcc -O2 -fsanitize-coverage=trace-pc-guard,trace-cmp -o prog prog.c /usr/lib/afl/afl-compiler-rt.o
+    afl-fuzz -i in -o out -c ./prog -- ./prog @@
+
+(`/usr/lib/afl/libAFLDriver.a` gives an `LLVMFuzzerTestOneInput` target
+a `main` for afl-fuzz.) `tests/fuzzcov.sh` builds a target with nested
+magic bytes and a 32-bit compare both ways and checks that each fuzzer
+finds the crash, and that the uninstrumented build is not found in the
+same time; it also runs the language tests with every kind on and a
+stand-in runtime (`tests/covrt.c`) that checks what the hooks are given.

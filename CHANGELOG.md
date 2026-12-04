@@ -31,6 +31,22 @@ Added:
   argument of the first member's type is accepted, only for unions
   cparse marks transparent (`CP_TF_TRANSPARENT`); a plain union is an
   error, as with gcc.
+- `av_coverage`: coverage for fuzzers, as LLVM's SanitizerCoverage
+  makes it (`AV_COV_COUNTERS`, `AV_COV_GUARD`, `AV_COV_PCTABLE`,
+  `AV_COV_CMP`, `AV_COV_DIV`, `AV_COV_GEP`, `AV_COV_INDIR`): edge
+  counters (critical edges split), guards, a pc-table and comparison,
+  switch, division, address and indirect call hooks, put in after
+  optimization, with the `__sancov_*` sections and a priority-2
+  constructor, so libFuzzer's and AFL++'s runtimes take anvil's ELF
+  objects as clang's. `ANVIL_HAS_COVERAGE` says it is there.
+- avcc: `-fsanitize=fuzzer` (instruments as clang does, links libFuzzer
+  and its interceptors from clang's runtime directory or `AVCC_FUZZER`),
+  `-fsanitize=fuzzer-no-link`, `-fsanitize-coverage=` (and `-fno-`) with
+  clang's kind names.
+- `tests/fuzzcov.sh` (in `tests/run.sh`): libFuzzer and AFL++ find a crash
+  behind magic bytes and a 32-bit compare in avcc's instrumented builds
+  and not in plain ones; the language tests run with every kind and a
+  checking stand-in runtime (`tests/covrt.c`).
 
 Fixed:
 

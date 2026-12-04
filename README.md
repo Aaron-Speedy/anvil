@@ -61,6 +61,11 @@ flags it does not know:
 - `-march=native`, `-march=x86-64-v2` and `-v3`, `-mpopcnt`, `-msse4.1`,
   `-mavx2`, `-mfma` and the like, and their `-mno-` forms (`av_cpu`);
 - `-ffreestanding`, `-fno-builtin`, `-fno-strict-aliasing`;
+- `-fsanitize=fuzzer` (instruments as clang does and links libFuzzer),
+  `-fsanitize=fuzzer-no-link`, `-fsanitize-coverage=` with
+  `trace-pc-guard`, `inline-8bit-counters`, `pc-table`, `trace-cmp`,
+  `trace-div`, `trace-gep`, `indirect-calls` (`av_coverage`; see
+  `docs/guide.md`); other sanitizers are errors;
 - `-target T` or `--target=T`: `x86_64-linux-gnu` (the default),
   `aarch64-linux-gnu` (also `-march=armv8-a`), `x86_64-windows-gnu`
   (also `x86_64-w64-mingw32`);
@@ -75,6 +80,8 @@ Environment:
     AVCC_THREADS  threads for optimization and code generation (default:
                   one per processor; the output is the same)
     AVCC_TIME     print the time each phase takes
+    AVCC_FUZZER   libFuzzer's archive for -fsanitize=fuzzer (default:
+                  clang's, from clang --print-runtime-dir)
 
 What each target supports, in anvil and through avcc:
 
@@ -217,6 +224,10 @@ I/O, and the JIT (mmap, dlsym).
   (dlltool's and the short format) or from DLL files, base relocations,
   TLS, constructors, and a built-in entry over the C runtime's
   `__getmainargs`.
+- Coverage for fuzzers (`av_coverage`): edge counters, guards, a
+  pc-table and comparison hooks as LLVM's SanitizerCoverage makes them,
+  put in after optimization, so libFuzzer and AFL++ fuzz anvil's code
+  as they fuzz clang's.
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.
@@ -271,6 +282,10 @@ and leaves out the frame pointer where nothing needs it. See
 - An AFL harness for the API and the object reader (`fuzz/`), with crash
   inputs kept as regressions.
 - gdb sessions: breakpoints, backtraces, stepping, locals.
+- Coverage for fuzzers (`tests/fuzzcov.sh`): libFuzzer and AFL++ find a
+  crash behind nested magic bytes and a 32-bit compare in avcc's
+  instrumented builds and not in the plain ones, and the language tests
+  pass with every coverage kind on.
 - The linker on gcc's objects and glibc (`tests/link.sh`, through avcc).
 - AArch64 under qemu-aarch64 (`tests/a64.sh`, with clang for the C
   halves and a tiny freestanding runtime, `tests/a64rt.c`): the random
