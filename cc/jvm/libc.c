@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <assert.h>
 #include <signal.h>
+#include <complex.h>
 
 #undef memchr   // (C23 glibc: const-preserving macros)
 #undef memrchr
@@ -693,6 +694,171 @@ int __finite(double x) { return isfinite(x); }
 int __isnanf(float x) { return x != x; }
 int __isinff(float x) { return __isinf(x); }
 int __finitef(float x) { return isfinite(x); }
+
+
+
+// ---------------------------------------------------------------- __int128 division
+
+static unsigned __int128 udivmod128(unsigned __int128 n, unsigned __int128 d, unsigned __int128 *rem)
+{
+    if (!d) { volatile int z = 0; z = 1 / z; }
+    if ((n >> 64) == 0 && (d >> 64) == 0) {
+        unsigned long long a = (unsigned long long)n, b = (unsigned long long)d;
+        if (rem) *rem = a % b;
+        return a / b;
+    }
+    unsigned __int128 q = 0, r = 0;
+    int top = 127;
+    while (top >= 0 && !((n >> top) & 1)) top--;
+    for (int i = top; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1);
+        if (r >= d) { r -= d; q |= (unsigned __int128)1 << i; }
+    }
+    if (rem) *rem = r;
+    return q;
+}
+unsigned __int128 __udivti3(unsigned __int128 a, unsigned __int128 b) { return udivmod128(a, b, 0); }
+unsigned __int128 __umodti3(unsigned __int128 a, unsigned __int128 b) { unsigned __int128 r; udivmod128(a, b, &r); return r; }
+__int128 __divti3(__int128 a, __int128 b)
+{
+    unsigned __int128 q = udivmod128(a < 0 ? -(unsigned __int128)a : (unsigned __int128)a, b < 0 ? -(unsigned __int128)b : (unsigned __int128)b, 0);
+    return (a < 0) != (b < 0) ? -(__int128)q : (__int128)q;
+}
+__int128 __modti3(__int128 a, __int128 b)
+{
+    unsigned __int128 r;
+    udivmod128(a < 0 ? -(unsigned __int128)a : (unsigned __int128)a, b < 0 ? -(unsigned __int128)b : (unsigned __int128)b, &r);
+    return a < 0 ? -(__int128)r : (__int128)r;
+}
+double __floatuntidf(unsigned __int128 a)
+{
+    if (!(a >> 64)) return (double)(unsigned long long)a;
+    int sh = 64;   // keep 64 bits and a sticky bit, then one rounding
+    while (sh > 0 && !(a >> (64 + sh - 1))) sh--;
+    unsigned long long hi = (unsigned long long)(a >> sh) | ((a & (((unsigned __int128)1 << sh) - 1)) != 0);
+    if (hi >> 63) hi = (hi >> 1) | (hi & 1), sh++;
+    return scalbn((double)(long long)hi, sh);
+}
+double __floattidf(__int128 a) { return a < 0 ? -__floatuntidf(-(unsigned __int128)a) : __floatuntidf((unsigned __int128)a); }
+float __floatuntisf(unsigned __int128 a)
+{
+    if (!(a >> 64)) return (float)(unsigned long long)a;
+    int sh = 64;
+    while (sh > 0 && !(a >> (64 + sh - 1))) sh--;
+    unsigned long long hi = (unsigned long long)(a >> sh) | ((a & (((unsigned __int128)1 << sh) - 1)) != 0);
+    if (hi >> 63) hi = (hi >> 1) | (hi & 1), sh++;
+    return (float)scalbn((float)(long long)hi, sh);
+}
+float __floattisf(__int128 a) { return a < 0 ? -__floatuntisf(-(unsigned __int128)a) : __floatuntisf((unsigned __int128)a); }
+unsigned __int128 __fixunsdfti(double x)
+{
+    if (!(x >= 1)) return 0;
+    if (x >= 0x1p128) return ~(unsigned __int128)0;
+    int e;
+    double m = frexp(x, &e);   // x = m 2^e, m in [0.5, 1)
+    unsigned long long k = (unsigned long long)scalbn(m, 64 > e ? e : 64);
+    return e > 64 ? (unsigned __int128)k << (e - 64) : k;
+}
+__int128 __fixdfti(double x)
+{
+    if (x != x) return 0;
+    if (x >= 0x1p127) return (__int128)(~(unsigned __int128)0 >> 1);
+    if (x <= -0x1p127) return -(__int128)(~(unsigned __int128)0 >> 1) - 1;
+    return x < 0 ? -(__int128)__fixunsdfti(-x) : (__int128)__fixunsdfti(x);
+}
+unsigned __int128 __fixunssfti(float x) { return __fixunsdfti(x); }
+__int128 __fixsfti(float x) { return __fixdfti(x); }
+
+// ---------------------------------------------------------------- complex
+
+// the compilers' multiplication and division (C Annex G: infinities
+// recovered from NaN results), as compiler-rt has them
+double _Complex __muldc3(double a, double b, double c, double d)
+{
+    double ac = a * c, bd = b * d, ad = a * d, bc = b * c;
+    double x = ac - bd, y = ad + bc;
+    if (isnan(x) && isnan(y)) {
+        int re = 0;
+        if (isinf(a) || isinf(b)) { a = copysign(isinf(a) ? 1 : 0, a); b = copysign(isinf(b) ? 1 : 0, b); if (isnan(c)) c = copysign(0, c); if (isnan(d)) d = copysign(0, d); re = 1; }
+        if (isinf(c) || isinf(d)) { c = copysign(isinf(c) ? 1 : 0, c); d = copysign(isinf(d) ? 1 : 0, d); if (isnan(a)) a = copysign(0, a); if (isnan(b)) b = copysign(0, b); re = 1; }
+        if (!re && (isinf(ac) || isinf(bd) || isinf(ad) || isinf(bc))) { if (isnan(a)) a = copysign(0, a); if (isnan(b)) b = copysign(0, b); if (isnan(c)) c = copysign(0, c); if (isnan(d)) d = copysign(0, d); re = 1; }
+        if (re) { x = INFINITY * (a * c - b * d); y = INFINITY * (a * d + b * c); }
+    }
+    double _Complex z;
+    __real__ z = x;
+    __imag__ z = y;
+    return z;
+}
+double _Complex __divdc3(double a, double b, double c, double d)
+{
+    int ilogbw = 0;
+    double logbw = logb(fmax(fabs(c), fabs(d)));
+    if (isfinite(logbw)) { ilogbw = (int)logbw; c = scalbn(c, -ilogbw); d = scalbn(d, -ilogbw); }
+    double den = c * c + d * d;
+    double x = scalbn((a * c + b * d) / den, -ilogbw), y = scalbn((b * c - a * d) / den, -ilogbw);
+    if (isnan(x) && isnan(y)) {
+        if (den == 0 && (!isnan(a) || !isnan(b))) { x = copysign(INFINITY, c) * a; y = copysign(INFINITY, c) * b; }
+        else if ((isinf(a) || isinf(b)) && isfinite(c) && isfinite(d)) {
+            a = copysign(isinf(a) ? 1 : 0, a); b = copysign(isinf(b) ? 1 : 0, b);
+            x = INFINITY * (a * c + b * d); y = INFINITY * (b * c - a * d);
+        } else if (isinf(logbw) && logbw > 0 && isfinite(a) && isfinite(b)) {
+            c = copysign(isinf(c) ? 1 : 0, c); d = copysign(isinf(d) ? 1 : 0, d);
+            x = 0 * (a * c + b * d); y = 0 * (b * c - a * d);
+        }
+    }
+    double _Complex z;
+    __real__ z = x;
+    __imag__ z = y;
+    return z;
+}
+float _Complex __mulsc3(float a, float b, float c, float d)
+{
+    double _Complex r = __muldc3(a, b, c, d);
+    float _Complex z;
+    __real__ z = (float)__real__ r;
+    __imag__ z = (float)__imag__ r;
+    return z;
+}
+float _Complex __divsc3(float a, float b, float c, float d)
+{
+    double _Complex r = __divdc3(a, b, c, d);
+    float _Complex z;
+    __real__ z = (float)__real__ r;
+    __imag__ z = (float)__imag__ r;
+    return z;
+}
+static double _Complex mkc(double x, double y) { double _Complex z; __real__ z = x; __imag__ z = y; return z; }
+double cabs(double _Complex z) { return hypot(__real__ z, __imag__ z); }
+double carg(double _Complex z) { return atan2(__imag__ z, __real__ z); }
+double _Complex cexp(double _Complex z) { double e = exp(__real__ z); return mkc(e * cos(__imag__ z), e * sin(__imag__ z)); }
+double _Complex clog(double _Complex z) { return mkc(log(cabs(z)), carg(z)); }
+double _Complex csqrt(double _Complex z)
+{
+    double r = cabs(z), x = __real__ z, y = __imag__ z;
+    if (r == 0) return mkc(0, y);
+    double a = sqrt((r + fabs(x)) / 2);
+    return x >= 0 ? mkc(a, y / (2 * a)) : mkc(fabs(y) / (2 * a), copysign(a, y));
+}
+double _Complex cpow(double _Complex z, double _Complex w)
+{
+    if (__real__ z == 0 && __imag__ z == 0) return mkc(0, 0);
+    double _Complex l = clog(z);
+    return cexp(__muldc3(__real__ l, __imag__ l, __real__ w, __imag__ w));
+}
+double _Complex csin(double _Complex z) { return mkc(sin(__real__ z) * cosh(__imag__ z), cos(__real__ z) * sinh(__imag__ z)); }
+double _Complex ccos(double _Complex z) { return mkc(cos(__real__ z) * cosh(__imag__ z), -sin(__real__ z) * sinh(__imag__ z)); }
+double _Complex conj(double _Complex z) { return mkc(__real__ z, -__imag__ z); }
+double creal(double _Complex z) { return __real__ z; }
+double cimag(double _Complex z) { return __imag__ z; }
+static float _Complex tof(double _Complex z) { float _Complex r; __real__ r = (float)__real__ z; __imag__ r = (float)__imag__ z; return r; }
+static double _Complex tod(float _Complex z) { return mkc(__real__ z, __imag__ z); }
+float cabsf(float _Complex z) { return (float)cabs(tod(z)); }
+float cargf(float _Complex z) { return (float)carg(tod(z)); }
+float _Complex cexpf(float _Complex z) { return tof(cexp(tod(z))); }
+float _Complex clogf(float _Complex z) { return tof(clog(tod(z))); }
+float _Complex csqrtf(float _Complex z) { return tof(csqrt(tod(z))); }
+float _Complex cpowf(float _Complex z, float _Complex w) { return tof(cpow(tod(z), tod(w))); }
+float _Complex conjf(float _Complex z) { return tof(conj(tod(z))); }
 
 // ---------------------------------------------------------------- time
 

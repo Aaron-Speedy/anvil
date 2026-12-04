@@ -295,7 +295,7 @@ static av_type celem(cp_type *t)
     switch (t->basic) {
     case CP_BT_FLOAT: case CP_BT_FLOAT32: return AV_F32;
     case CP_BT_DOUBLE: case CP_BT_FLOAT64: case CP_BT_FLOAT32X: return AV_F64;
-    case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return t->size == 8 ? AV_F64 : AV_F80;
+    case CP_BT_LDOUBLE: case CP_BT_FLOAT64X: return t->size == ((t->flags & CP_TF_COMPLEX) ? 16 : 8) ? AV_F64 : AV_F80;
     case CP_BT_CHAR: return a64 ? AV_U8 : AV_I8;
     case CP_BT_SCHAR: return AV_I8;
     case CP_BT_UCHAR: case CP_BT_BOOL: return AV_U8;
@@ -6057,7 +6057,7 @@ static char const rt_blocks[] =
     "void *malloc(__SIZE_TYPE__); void *memcpy(void *, const void *, __SIZE_TYPE__); void free(void *);\n"
     "__attribute__((weak)) char _NSConcreteStackBlock[32], _NSConcreteGlobalBlock[32], _NSConcreteMallocBlock[32];\n"
     "__attribute__((weak)) void *_Block_copy(const void *b) {\n"
-    "    __SIZE_TYPE__ n = ((__SIZE_TYPE__ *)((void **)b)[3])[1];\n"
+    "    __SIZE_TYPE__ n = (__SIZE_TYPE__)((long long *)*(void **)((char *)b + 24))[1];\n"   // (avcc's layout, 32-bit targets too)
     "    void **c = memcpy(malloc(n), b, n);\n"
     "    c[0] = _NSConcreteMallocBlock;\n"
     "    return c;\n"
