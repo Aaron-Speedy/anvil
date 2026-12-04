@@ -12476,7 +12476,8 @@ static void av_inline_(av_module *m, av_fn *f)
 // address folding, 512 promotion of stack slots, 1024 loop rotation and
 // jump chains, 2048 jump threading, 4096 promotion of memory in loops,
 // 65536 division by constants as multiplication (code generator), 262144
-// tail recursion as loops.
+// tail recursion as loops, 524288 loads from stores and loads past writes
+// elsewhere (value numbering).
 
 static int av_optbits_;   // for bisecting: passes to leave out (bits, see av_optimize_)
 
@@ -14397,6 +14398,99 @@ static b32 av_ojoingen_(av_opt *o, i32 k, u8 const *cmap, i32 nc, i32 *cur, i32 
     return 1;
 }
 
+// An address as a root value plus a constant: through adds of constants.
+static i32 av_oroot_(av_fn *f, i32 const *def, i32 nv, i32 v, i64 *off)
+{
+    for (i32 n = 0; n < 8 && v > 0 && v < nv && def[v] >= 0; n++) {
+        av_ins *d = &f->ins[def[v]];
+        if (d->op != O_BIN || (d->sub != B_ADD && d->sub != B_SUB) || (d->type != AV_PTR && d->type != AV_I64)
+                || f->vals[d->b].kind != V_INT) break;
+        *off += d->sub == B_ADD ? f->vals[d->b].imm : -f->vals[d->b].imm;
+        v = d->a;
+    }
+    return v;
+}
+
+// Where a load or store reads or writes: root + idx << scale + off.
+typedef struct { i32 root, idx, scale; i64 off, size; } av_oplace;
+static av_oplace av_oplace_(av_fn *f, i32 const *def, i32 nv, av_ins *in)
+{
+    av_oplace p;
+    p.off = in->imm;
+    p.root = av_oroot_(f, def, nv, in->a, &p.off);
+    p.idx = in->idx;
+    p.scale = in->idx ? in->scale : 0;
+    p.size = f->m->types[in->type].size;
+    return p;
+}
+
+// Whether write w may change what is read at place lp (by l): not when
+// both address the same root, index and scale at disjoint offsets, or
+// when both have alias classes that differ.
+static b32 av_oclobbers_(av_fn *f, i32 const *def, i32 nv, av_ins *w, av_ins *l, av_oplace const *lp)
+{
+    if (!av_writesmem_(w)) return 0;
+    if (w->op != O_STORE || w->sub || av_isagg_(w->type)) return 1;
+    if (l->alias && w->alias && l->alias != w->alias) return 0;
+    av_oplace wp = av_oplace_(f, def, nv, w);
+    if (wp.root != lp->root || wp.idx != lp->idx || wp.scale != lp->scale) return 1;
+    return !(wp.off + wp.size <= lp->off || lp->off + lp->size <= wp.off);
+}
+
+// A load's value from an earlier store or load of the same place found
+// going back through the block and its dominators, where no write between
+// (on any path) may change it: GVN's generations miss stores to other
+// fields of the same object (p->x += ..; p->y += ..; p->x again).
+static i32 av_oldfwd_(av_opt *o, i32 const *def, i32 k, i32 j, av_ins *l, i32 *seen, i32 *stamp, i32 *dfs)
+{
+    av_fn *f = o->f;
+    i32 nv = f->nvals;
+    if (l->type == AV_F80 || av_isagg_(l->type)) return 0;
+    av_oplace lp = av_oplace_(f, def, nv, l);
+    i32 budget = 256;
+    for (i32 hop = 0; hop < 16; hop++) {
+        av_ob *b = &o->b[k];
+        for (i32 q = j - 1; q >= 0; q--) {
+            av_ins *x = &f->ins[b->ins[q]];
+            if (--budget < 0) return 0;
+            if ((x->op == O_STORE || x->op == O_LOAD) && x->type == l->type && !x->sub) {
+                av_oplace xp = av_oplace_(f, def, nv, x);
+                if (xp.root == lp.root && xp.idx == lp.idx && xp.scale == lp.scale && xp.off == lp.off) {
+                    if (x->op == O_STORE && f->vals[x->b].kind != V_SLOT && f->vals[x->b].type == l->type
+                            && !av_omulti_(o, x->b)) return x->b;
+                    if (x->op == O_LOAD && x->dst && f->vals[x->dst].kind == V_REG && !av_omulti_(o, x->dst)) return x->dst;
+                }
+            }
+            if (av_oclobbers_(f, def, nv, x, l, &lp)) return 0;
+        }
+        // to the dominator: the blocks between write nothing in the way
+        i32 d = b->idom;
+        if (!k || d < 0 || d == k) return 0;
+        i32 st = ++*stamp, sp = 0, nb = 0;
+        seen[d] = st;
+        for (i32 q = 0; q < b->np; q++) {
+            i32 p = b->pred[q];
+            if (seen[p] != st) { seen[p] = st; dfs[sp++] = p; }
+        }
+        while (sp) {
+            i32 y = dfs[--sp];
+            av_ob *yb = &o->b[y];
+            if (++nb > 32 || yb->rpo < 0) return 0;
+            for (i32 q = 0; q < yb->n; q++) {
+                if (--budget < 0) return 0;
+                if (av_oclobbers_(f, def, nv, &f->ins[yb->ins[q]], l, &lp)) return 0;
+            }
+            for (i32 q = 0; q < yb->np; q++) {
+                i32 p = yb->pred[q];
+                if (seen[p] != st) { seen[p] = st; dfs[sp++] = p; }
+            }
+        }
+        k = d;
+        j = o->b[d].n;
+    }
+    return 0;
+}
+
 static void av_ognn_(av_opt *o)
 {
     av_fn *f = o->f;
@@ -14408,6 +14502,7 @@ static void av_ognn_(av_opt *o)
     i32 ne = 0;
     i32 *map = NEW(m, f->nvals, i32);
     i32 *wstk = NEW(m, 2*(o->nb + 1), i32), wsp = 0;
+    i32 *def = av_odefs_(o, 0);   // for addresses as root + offset
     // equal constants as one value, so operations on them compare equal
     {
         i32 ccap = 64;
@@ -14493,6 +14588,7 @@ static void av_ognn_(av_opt *o)
                     found = c->op == O_STORE ? c->b : c->dst;
                     break;
                 }
+                if (!found && in->op == O_LOAD && !(av_optbits_ & 524288)) found = av_oldfwd_(o, def, k, j, in, seen, &stamp, dfs);
                 if (found) {
                     map[in->dst] = found;
                     in->op = O_NOP;
