@@ -216,6 +216,10 @@ av_module *av_new(av_arena *);
 // blocks that end in a jump table. Other levels are clamped to 0..2.
 // Applies to the next output call.
 void av_optlevel(av_module *, int32_t level);
+// AV_C: whether the C has #line directives for the module's source
+// locations (av_srcfile, av_loc), so a debugger of the compiled C shows
+// that source; on by default, off to debug the C itself.
+void av_clines(av_module *, int32_t on);
 
 // CPU features the code may use beyond x86-64's baseline (SSE2), as bits;
 // none by default. Applies to the next output call. (The hosted layer's
@@ -308,8 +312,28 @@ void av_pic(av_module *, int32_t on);
 // wasm-ld does, so a front end's allocator needs no import. Not
 // supported: AV_F80, inline assembly, vector values, the JIT;
 // thread-locals are ordinary data (one thread).
-enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32 };
+//
+// AV_C is C source: av_object returns one C file for the module, written
+// in the subset of C99 that is also C++11 (C11 to C23 and C++11 to C++20
+// accept it too), warning-free at -Wall -Wextra with gcc, clang, tcc,
+// g++ and clang++. The data layout is x86-64 System V's (LP64, x87 long
+// double), which the file checks; it runs on any such machine and ABI.
+// Each function is a C function of C's own types (int32_t, void *,
+// structs by value), so it links with C code; values are locals,
+// blocks labels, memory reached by memcpy (any alignment, no aliasing
+// assumptions). Integer arithmetic is exactly anvil's (wrapping; signed
+// division overflow and division by zero, as in C, undefined). With
+// source locations (av_srcfile, av_loc) it has #line directives, so a
+// debugger of the compiled C shows that source (av_clines turns them
+// off), and variables keep their av_name names (typed as declared).
+// What needs GNU C (weak symbols, aliases, sections, renamed globals,
+// alloca, atomics, packed data, complex long double) says so with
+// #error elsewhere. Not supported: inline assembly, vector values,
+// static chains (av_chain), the JIT and av_link; stack save and
+// restore keep alloca's memory until the return.
+enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32, AV_C };
 #define ANVIL_HAS_WASM32 1   // for #if: AV_WASM32 exists
+#define ANVIL_HAS_C 1        // for #if: AV_C exists
 void av_target(av_module *, int32_t target);
 
 // Symbols are named by string. A name used (av_sym, av_daddr) but not
@@ -1350,6 +1374,7 @@ struct av_module {
     i32         nfntags;
     i32         opt;         // optimization level
     b32         pic;         // position-independent code (av_pic)
+    b32         cnolines;    // AV_C: no #line directives (av_clines)
     b32         vecmade;     // av_vector made a vector value type (the target's)
     void     *(*jittlsfn)(void *);   // JIT: this thread's TLS block (hosted layer)
     void     *(*jittlsga)(void *);   // and __tls_get_addr for its objects' (module, offset) pairs
@@ -1363,7 +1388,7 @@ struct av_module {
     i32         noptfns;     // functions optimized so far (for bisecting)
     i32         cpu;         // av_cpu features
     av_buf      vbytes;      // the lanes of constant vectors (V_VEC), 32-byte aligned
-    i32         target;      // AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32
+    i32         target;      // AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32, AV_C
     struct av_wimp *wimps; i32 nwimps, cwimps;   // av_wasmimport
     struct av_wexp *wexps; i32 nwexps, cwexps;   // av_wasmexport
     struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
@@ -3822,6 +3847,11 @@ void av_fence(av_fn *f)
     av_atomic_(f, AT_FENCE, 0, 0, 0, "av_fence");
 }
 
+void av_clines(av_module *m, int32_t on)
+{
+    if (m) m->cnolines = !on;
+}
+
 void av_optlevel(av_module *m, int32_t level)
 {
     if (m) m->opt = level < 0 ? 0 : level > 2 ? 2 : level;
@@ -3856,7 +3886,7 @@ void av_pic(av_module *m, int32_t on)
 void av_target(av_module *m, int32_t target)
 {
     GUARD(m, );
-    if (target != AV_X86_64 && target != AV_AARCH64 && target != AV_X86_64_WIN && target != AV_WASM32) {
+    if (target != AV_X86_64 && target != AV_AARCH64 && target != AV_X86_64_WIN && target != AV_WASM32 && target != AV_C) {
         av_merr_(m, "av_target: unknown target %d", target);
         return;
     }
@@ -20748,12 +20778,14 @@ static av_str av_writecoff_(av_module *m, av_obj *o)
 
 static av_str av_wasmobj_(av_module *m);
 static av_str av_wasmlink_(av_module *m, av_linkopts const *opt);
+static av_str av_cobj_(av_module *m);
 
 static av_str av_object_(av_module *m)
 {
     av_out out = {0};
     av_str r = {0, 0};
     if (m->target == AV_WASM32) return av_wasmobj_(m);
+    if (m->target == AV_C) return av_cobj_(m);
     if (av_compile_(&out, m, 0)) r = av_win_(m) ? av_writecoff_(m, &out.o) : av_writeobj_(m, &out.o);
     return r;
 }
@@ -25690,6 +25722,10 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
 static av_str av_link_(av_module *m, av_linkopts const *opt)
 {
     if (m->target == AV_WASM32) return av_wasmlink_(m, opt);
+    if (m->target == AV_C) {
+        av_merr_(m, "av_link: the C target writes C source (av_object), for a C compiler to link");
+        return (av_str){0, 0};
+    }
     if (av_win_(m)) return av_wlink_(m, opt);
     av_str none = {0, 0};
     av_linkopts dflt = {0};
@@ -25805,6 +25841,10 @@ static av_image *av_image_new_(av_module *m, av_str const *objs, i32 nobjs,
 {
     if (m->target == AV_WASM32) {
         av_merr_(m, "wasm32: no JIT or in-memory image (use av_object or av_link)");
+        return 0;
+    }
+    if (m->target == AV_C) {
+        av_merr_(m, "the C target: no JIT or in-memory image (av_object writes C)");
         return 0;
     }
     av_image *L = av_linkinit_(m, objs, nobjs, 1, 0, 0);
@@ -29383,6 +29423,2113 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_put_(m, &b, n.data, n.len);
     av_wsec_(m, &out, 0, &b);
     if (m->errors) return none;
+    return av_bufstr_(m, &out);
+}
+
+// ----------------------------------------------------------------------
+// C target
+// ----------------------------------------------------------------------
+//
+// AV_C: av_object writes C source instead of an object, in the subset of
+// C99 that is also C++11, for gcc, clang, tcc and their C++ compilers (and
+// MSVC where the module needs nothing GNU: weak symbols, aliases, sections,
+// asm labels, alloca, atomics). Data layout is x86-64 System V's (LP64,
+// little endian, long double the x87 type), which the file checks.
+//
+// The module is lowered (I128 to halves) and optimized at its level as for
+// the other targets, then each function becomes one C function: values are
+// locals (I8 to I32 as uint32_t holding the value promoted to 32 bits as
+// anvil's registers do, I64 and PTR as uint64_t, floats as themselves), so
+// arithmetic wraps as anvil's does and small types are normalized where
+// they are made; stack slots are aligned byte arrays; blocks are labels and
+// gotos; memory is reached by memcpy (strict-aliasing safe, any alignment),
+// volatile pointers, or __atomic builtins. Function signatures use C's own
+// types (int8_t, void *, structs by value), so the C compiler passes and
+// returns everything by the platform's ABI. Data is a struct of byte arrays
+// and pointer fields (relocations), with address constants as initializers.
+// All of it sits in an extern "C" block (main after it); static data is in
+// an unnamed namespace under C++, which lets it be declared before it is
+// defined. Names that are not identifiers, or are C or C++ keywords, become
+// avc_ names with an asm label (GNU) for global ones.
+
+enum { CR_NONE, CR_U32, CR_U64, CR_F32, CR_F64, CR_F80, CR_AGG };
+
+static i32 av_crep_(av_type t)
+{
+    switch (t) {
+    case AV_VOID: return CR_NONE;
+    case AV_I8: case AV_U8: case AV_I16: case AV_U16: case AV_I32: return CR_U32;
+    case AV_I64: case AV_PTR: return CR_U64;
+    case AV_F32: return CR_F32;
+    case AV_F64: return CR_F64;
+    case AV_F80: return CR_F80;
+    default: return CR_AGG;
+    }
+}
+
+static char const *const av_crepname_[] = {"void", "uint32_t", "uint64_t", "float", "double", "long double", "?"};
+
+// The helpers a file uses, written once each into its prelude.
+enum {
+    CH_LD8, CH_LD16, CH_LD32, CH_LD64, CH_LDF32, CH_LDF64, CH_LDF80,
+    CH_ST8, CH_ST16, CH_ST32, CH_ST64, CH_STF32, CH_STF64, CH_STF80,
+    CH_F32B, CH_F64B, CH_F80B, CH_B32F, CH_B64F,
+    CH_ADDO32, CH_ADDO64, CH_UADDO32, CH_UADDO64, CH_SUBO32, CH_SUBO64,
+    CH_MULO32, CH_MULO64, CH_UMULO32, CH_UMULO64, CH_UMULH,
+    CH_CTZ32, CH_CTZ64, CH_CLZ32, CH_CLZ64, CH_POP32, CH_POP64, CH_BSWAP32, CH_BSWAP64,
+    CH_FMIN32, CH_FMIN64, CH_FMIN80, CH_FMAX32, CH_FMAX64, CH_FMAX80,
+    CH_NAN32, CH_NAN64, CH_NAN80,
+    CH_FENCE, CH_OPAQUE,
+    CH_ATOM,        // atomics: 4 widths x 10 forms follow
+    CH_N = CH_ATOM + 40,
+};
+enum { CA_LOAD = 0, CA_STORE = 1, CA_XCHG = 2, CA_ADD, CA_SUB, CA_AND, CA_OR, CA_XOR, CA_NAND, CA_CAS };
+
+typedef struct { av_type ret; i32 n; av_type *ps; b32 variadic; } av_csig;
+
+typedef struct {
+    av_module *m;
+    av_buf     types, help, decl, data, code, tail;
+    av_str    *cname;      // per symbol: the C identifier
+    u8        *asmname;    // per symbol: needs an asm label (global, renamed)
+    u8        *hassig;     // per symbol: 1 a function prototype, 2 data, 0 not declared
+    av_csig   *sig;
+    u8        *tdone;      // per type: written (2), being written (1)
+    u8        *tld, *tst;  // per type: aggregate load and store helpers wanted
+    u8        *ddone;      // per symbol: data written (2), being written (1)
+    u8         need[CH_N];
+    b32        va, alloca_, tls, weak, gnu, packed, cld;
+    i32        mainsym;
+    av_str    *gnames;     // the global C names: an open-addressed set
+    i32        ngnames;    // its size (a power of 2)
+} av_cout;
+
+typedef struct {
+    av_cout *C;
+    av_module *m;
+    av_fn   *f;
+    av_buf  *b;
+    u8      *needv;   // values needed (locals)
+    u8      *emit;    // instructions emitted
+    u8      *uslot;   // slots used
+    u8      *ulbl;    // labels jumped to
+    u8      *uparam;  // parameters read
+    b32      sj;      // calls setjmp: locals are volatile
+    b32      noval;   // returns an aggregate without a value somewhere
+    av_str  *lname;   // per value: its C name when not v<n> (a source name)
+    u8      *typed;   // per value: the local has the source's type (int32_t ...)
+    u8      *parlocal;   // per value: a parameter that is its own local (named)
+    av_str  *sname;   // per slot: its C name when not s<n>
+    i32      lfile, lline;   // the last #line
+    i32      ffile, fline;   // the first
+} av_cfn;
+
+static void av_cs_(av_buf *b, av_cout *C, char const *s) { av_putstr_(C->m, b, av_cstr_(s)); }
+
+static void av_cerr_(av_cout *C, av_fn *f, char const *what)
+{
+    if (f) av_merr_(C->m, "%S: %s is not supported on the C target", C->m->syms[f->sym].name, what);
+    else av_merr_(C->m, "%s is not supported on the C target", what);
+}
+
+// ---- names
+
+static b32 av_cident_(av_str s)
+{
+    if (s.len <= 0) return 0;
+    for (iz i = 0; i < s.len; i++) {
+        char c = s.data[i];
+        b32 ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i && c >= '0' && c <= '9');
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+// Whether name s is taken: C and C++ keywords and alternative tokens, what
+// the included headers define, and the generated code's own names.
+static b32 av_creserved_(av_str s)
+{
+    static char const *const kw[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum",
+        "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return",
+        "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+        "volatile", "while", "_Bool", "_Complex", "_Imaginary", "_Alignas", "_Alignof", "_Atomic",
+        "_Generic", "_Noreturn", "_Static_assert", "_Thread_local", "alignas", "alignof", "and", "and_eq",
+        "asm", "bitand", "bitor", "bool", "catch", "char8_t", "char16_t", "char32_t", "class", "compl",
+        "concept", "consteval", "constexpr", "constinit", "const_cast", "co_await", "co_return",
+        "co_yield", "decltype", "delete", "dynamic_cast", "explicit", "export", "false", "friend",
+        "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq",
+        "private", "protected", "public", "reinterpret_cast", "requires", "static_assert", "static_cast",
+        "template", "this", "thread_local", "throw", "true", "try", "typeid", "typename", "using",
+        "virtual", "wchar_t", "xor", "xor_eq", "final", "override", "import", "module",
+        "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "intptr_t", "uintptr_t", "intmax_t", "uintmax_t", "size_t", "ptrdiff_t", "wint_t", "NULL",
+        "offsetof", "va_list", "va_start", "va_end", "va_arg", "va_copy", "alloca", "_alloca",
+        "assert", "errno", "main", "std",
+    };
+    for (i32 i = 0; i < countof(kw); i++) if (av_eq_(s, av_cstr_(kw[i]))) return 1;
+    if (s.len >= 4 && !av_wcmpmem_(s.data, "avc_", 4)) return 1;
+    if (s.len >= 4 && !av_wcmpmem_(s.data, "AVC_", 4)) return 1;
+    if (s.len >= 9 && !av_wcmpmem_(s.data, "__builtin", 9)) return 1;
+    if (s.len >= 8 && !av_wcmpmem_(s.data, "__atomic", 8)) return 1;
+    if (s.len >= 5 && !av_wcmpmem_(s.data, "__va_", 5)) return 1;
+    if (s.len >= 2 && s.data[0] == '_' && s.data[1] >= 'A' && s.data[1] <= 'Z'
+            && !(s.len > 2 && s.data[1] == '_')) {}   // _Upper: user code uses them (_IO_putc); kept
+    // stdint.h's macros: INT8_MAX, UINT64_C, INTPTR_MIN, SIZE_MAX, ...
+    if ((s.len >= 3 && !av_wcmpmem_(s.data, "INT", 3)) || (s.len >= 4 && !av_wcmpmem_(s.data, "UINT", 4))
+            || (s.len >= 7 && !av_wcmpmem_(s.data, "PTRDIFF", 7)) || (s.len >= 5 && !av_wcmpmem_(s.data, "SIZE_", 5))
+            || (s.len >= 10 && !av_wcmpmem_(s.data, "SIG_ATOMIC", 10)) || (s.len >= 5 && !av_wcmpmem_(s.data, "WCHAR", 5))
+            || (s.len >= 4 && !av_wcmpmem_(s.data, "WINT", 4))) return 1;
+    // the generated locals and labels: a, v, s, L and digits
+    if (s.len >= 2 && (s.data[0] == 'a' || s.data[0] == 'v' || s.data[0] == 's' || s.data[0] == 'L')) {
+        b32 dig = 1;
+        for (iz i = 1; i < s.len; i++) dig &= s.data[i] >= '0' && s.data[i] <= '9';
+        if (dig) return 1;
+    }
+    return 0;
+}
+
+static u32 av_chash_(av_str s)
+{
+    u32 h = 2166136261u;
+    for (iz i = 0; i < s.len; i++) h = (h ^ (u8)s.data[i]) * 16777619u;
+    return h;
+}
+
+static b32 av_cghas_(av_cout *C, av_str s)
+{
+    for (u32 i = av_chash_(s);; i++) {
+        av_str *e = &C->gnames[i & (u32)(C->ngnames - 1)];
+        if (!e->len) return 0;
+        if (av_eq_(*e, s)) return 1;
+    }
+}
+
+static void av_cnames_(av_cout *C)
+{
+    av_module *m = C->m;
+    C->cname = NEW(m, m->nsyms + 1, av_str);
+    C->asmname = NEW(m, m->nsyms + 1, u8);
+    C->mainsym = -1;
+    for (i32 i = 0; i < m->nsyms; i++) {
+        av_symbol *s = &m->syms[i];
+        b32 local = (s->flags & AV_STATIC) && s->kind != SK_UNDEF;
+        if (av_eq_(s->name, S("main")) && !local) {
+            C->cname[i] = s->name;
+            C->mainsym = i;
+            continue;
+        }
+        // (the implementation's names, __muldc3 say, C++ compilers declare
+        // themselves, with C's types: under an asm label)
+        b32 impl = s->kind == SK_UNDEF && s->name.len > 2 && s->name.data[0] == '_' && s->name.data[1] == '_';
+        if (av_cident_(s->name) && !av_creserved_(s->name) && !impl) {
+            C->cname[i] = s->name;
+            continue;
+        }
+        av_buf b = {0};
+        av_fmt_(m, &b, "avc_%s%d", local ? "s" : "g", i);
+        if (local) {   // the name's characters that fit, for the reader
+            av_put1_(m, &b, '_');
+            for (iz k = 0; k < s->name.len && k < 32; k++) {
+                char c = s->name.data[k];
+                b32 ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+                av_put1_(m, &b, ok ? c : '_');
+            }
+        }
+        C->cname[i] = av_bufstr_(m, &b);
+        C->asmname[i] = !local;
+    }
+    // the set of them, so that locals' names do not hide them
+    C->ngnames = 16;
+    while (C->ngnames < 2 * m->nsyms + 16) C->ngnames *= 2;
+    C->gnames = NEW(m, C->ngnames, av_str);
+    for (i32 i = 0; i < m->nsyms; i++) {
+        if (av_cghas_(C, C->cname[i])) continue;
+        for (u32 h = av_chash_(C->cname[i]);; h++) {
+            av_str *e = &C->gnames[h & (u32)(C->ngnames - 1)];
+            if (!e->len) { *e = C->cname[i]; break; }
+        }
+    }
+}
+
+// ---- types
+
+static void av_cwtype_(av_cout *C, av_type t);
+
+// The C type of an aggregate: its struct or union name (written first).
+static void av_caggname_(av_cout *C, av_buf *b, av_type t)
+{
+    if (t >= AV_USERT && C->m->types[t].cx87) {   // returned in st(0), st(1): C's own type
+        C->cld = 1;
+        av_cs_(b, C, "avc_cld");
+        return;
+    }
+    av_cwtype_(C, t);
+    av_fmt_(C->m, b, "%s avc_t%d", C->m->types[t].kind == TK_UNION ? "union" : "struct", t);
+}
+
+// The C type values of t have at an interface (parameters, results,
+// fields): C's own types.
+static void av_cifty_(av_cout *C, av_buf *b, av_type t)
+{
+    static char const *const n[] = {"void", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "int64_t",
+                                    "void *", "float", "double", "va_list", "long double"};
+    if (t >= 0 && t <= AV_F80) {
+        if (t == AV_VALIST) C->va = 1;
+        av_cs_(b, C, n[t]);
+    } else {
+        av_caggname_(C, b, t);
+    }
+}
+
+// A field of type t named name (arrays of a field inline: the same layout)
+static void av_cfield_(av_cout *C, av_buf *b, av_type t, char const *name, i32 k)
+{
+    av_module *m = C->m;
+    av_cs_(b, C, "    ");
+    if (t == AV_PTR) av_cs_(b, C, "void *");
+    else {
+        av_cifty_(C, b, t);
+        av_put1_(m, b, ' ');
+    }
+    av_fmt_(m, b, "%s%d;\n", name, k);
+}
+
+// Write aggregate t's definition (and its fields' types first).
+static void av_cwtype_(av_cout *C, av_type t)
+{
+    av_module *m = C->m;
+    if ((!av_isagg_(t) && t != AV_I128 && !av_isvec_(t)) || t == AV_VALIST || C->tdone[t] == 2) return;
+    if (C->tdone[t] == 1) return;   // (types cannot contain themselves)
+    C->tdone[t] = 1;
+    av_tinfo *ti = &m->types[t];
+    if (ti->kind == TK_ARRAY) av_cwtype_(C, ti->elem);
+    for (i32 i = 0; i < ti->nfields; i++) av_cwtype_(C, ti->ftype[i]);
+    av_buf b = {0};
+    i32 nat = 1;   // the alignment C gives it without help
+    if (ti->kind == TK_ARRAY) nat = m->types[ti->elem].align;
+    for (i32 i = 0; i < ti->nfields; i++) if (m->types[ti->ftype[i]].align > nat) nat = m->types[ti->ftype[i]].align;
+    if (ti->kind == TK_OPAQUE) nat = 1;
+    av_fmt_(m, &b, "%s ", ti->kind == TK_UNION ? "union" : "struct");
+    if (ti->align > nat) av_fmt_(m, &b, "AVC_ALIGN(%d) ", ti->align);
+    av_fmt_(m, &b, "avc_t%d {\n", t);
+    if (t == AV_I128) {   // (a field of a type: the value's halves)
+        av_cs_(&b, C, "    uint64_t a[2];\n");
+    } else if (ti->kind == TK_ARRAY || ti->kind == TK_OPAQUE) {
+        av_cs_(&b, C, "    ");
+        if (ti->kind == TK_OPAQUE) av_cs_(&b, C, "unsigned char");
+        else if (ti->elem == AV_PTR) av_cs_(&b, C, "void *");
+        else av_cifty_(C, &b, ti->elem);
+        i64 n = ti->kind == TK_OPAQUE ? ti->size : ti->count;
+        av_fmt_(m, &b, " a[%D];\n", n);
+        if (!n) C->gnu = 1;
+    } else {
+        for (i32 i = 0; i < ti->nfields; i++) av_cfield_(C, &b, ti->ftype[i], "f", i);
+        if (!ti->nfields) {
+            av_cs_(&b, C, "    unsigned char a[0];\n");
+            C->gnu = 1;
+        }
+    }
+    av_cs_(&b, C, "};\n");
+    av_putstr_(m, &C->types, av_bufstr_(m, &b));
+    C->tdone[t] = 2;
+}
+
+// ---- helpers
+
+static void av_cneed_(av_cout *C, i32 h) { C->need[h] = 1; }
+
+static i32 av_cwidth_(av_type t)   // bytes of a scalar in memory
+{
+    switch (t) {
+    case AV_I8: case AV_U8: return 1;
+    case AV_I16: case AV_U16: return 2;
+    case AV_I32: case AV_F32: return 4;
+    case AV_F80: return 16;
+    default: return 8;
+    }
+}
+
+static void av_chelpers_(av_cout *C, av_buf *b)
+{
+    av_module *m = C->m;
+    static char const *const ut[] = {"uint8_t", "uint16_t", "uint32_t", "uint64_t"};
+    for (i32 k = 0; k < 4; k++) {
+        if (C->need[CH_LD8 + k]) av_fmt_(m, b, "static inline AVC_UNUSED %s avc_ld%d(uint64_t p) { %s v; AVC_CPY(&v, (const void *)(uintptr_t)p, %d); return v; }\n",
+                                         ut[k], 8 << k, ut[k], 1 << k);
+        if (C->need[CH_ST8 + k]) av_fmt_(m, b, "static inline AVC_UNUSED void avc_st%d(uint64_t p, %s v) { AVC_CPY((void *)(uintptr_t)p, &v, %d); }\n",
+                                         8 << k, ut[k], 1 << k);
+    }
+    static char const *const ft[] = {"float", "double", "long double"};
+    static char const *const fs[] = {"f32", "f64", "f80"};
+    for (i32 k = 0; k < 3; k++) {
+        if (C->need[CH_LDF32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED %s avc_ld%s(uint64_t p) { %s v; AVC_CPY(&v, (const void *)(uintptr_t)p, sizeof v); return v; }\n",
+                                           ft[k], fs[k], ft[k]);
+        if (C->need[CH_STF32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED void avc_st%s(uint64_t p, %s v) { AVC_CPY((void *)(uintptr_t)p, &v, sizeof v); }\n",
+                                           fs[k], ft[k]);
+    }
+    if (C->need[CH_F32B]) av_cs_(b, C, "static inline AVC_UNUSED float avc_f32b(uint32_t u) { float v; AVC_CPY(&v, &u, 4); return v; }\n");
+    if (C->need[CH_F64B]) av_cs_(b, C, "static inline AVC_UNUSED double avc_f64b(uint64_t u) { double v; AVC_CPY(&v, &u, 8); return v; }\n");
+    if (C->need[CH_B32F]) av_cs_(b, C, "static inline AVC_UNUSED uint32_t avc_b32f(float v) { uint32_t u; AVC_CPY(&u, &v, 4); return u; }\n");
+    if (C->need[CH_B64F]) av_cs_(b, C, "static inline AVC_UNUSED uint64_t avc_b64f(double v) { uint64_t u; AVC_CPY(&u, &v, 8); return u; }\n");
+    if (C->need[CH_F80B]) av_cs_(b, C, "static inline AVC_UNUSED long double avc_f80b(uint64_t mant, uint16_t se)\n"
+                                      "{\n    unsigned char t[sizeof(long double)] = {0};\n    long double v;\n"
+                                      "    AVC_CPY(t, &mant, 8);\n    AVC_CPY(t + 8, &se, 2);\n    AVC_CPY(&v, t, sizeof v);\n    return v;\n}\n");
+    // overflow checks: the flag of a wrapping operation (1: overflowed)
+    for (i32 k = 0; k < 2; k++) {
+        i32 w = k ? 64 : 32;
+        char const *u = k ? "uint64_t" : "uint32_t";
+        if (C->need[CH_ADDO32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED uint32_t avc_addo%d(%s a, %s b) { %s r = a + b; return (uint32_t)(((a ^ r) & (b ^ r)) >> %d); }\n", w, u, u, u, w - 1);
+        if (C->need[CH_UADDO32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED uint32_t avc_uaddo%d(%s a, %s b) { return (uint32_t)((%s)(a + b) < a); }\n", w, u, u, u);
+        if (C->need[CH_SUBO32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED uint32_t avc_subo%d(%s a, %s b) { %s r = a - b; return (uint32_t)(((a ^ b) & (a ^ r)) >> %d); }\n", w, u, u, u, w - 1);
+        if (C->need[CH_UMULO32 + k]) {
+            if (!k) av_cs_(b, C, "static inline AVC_UNUSED uint32_t avc_umulo32(uint32_t a, uint32_t b) { return (uint32_t)(((uint64_t)a * b) >> 32 != 0); }\n");
+            else av_cs_(b, C, "static inline AVC_UNUSED uint32_t avc_umulo64(uint64_t a, uint64_t b) { return (uint32_t)(a != 0 && (a * b) / a != b); }\n");
+        }
+        if (C->need[CH_MULO32 + k]) {
+            if (!k) av_cs_(b, C, "static inline AVC_UNUSED uint32_t avc_mulo32(uint32_t a, uint32_t b)\n"
+                                 "{\n    int64_t p = (int64_t)(int32_t)a * (int32_t)b;\n    return (uint32_t)(p != (int64_t)(int32_t)p);\n}\n");
+            else av_cs_(b, C, "static inline AVC_UNUSED uint32_t avc_mulo64(uint64_t a, uint64_t b)\n{\n"
+                              "    int64_t x = (int64_t)a, y = (int64_t)b, min = (int64_t)((uint64_t)1 << 63);\n"
+                              "    if (x == -1) return (uint32_t)(y == min);\n"
+                              "    return (uint32_t)(x != 0 && (int64_t)(a * b) / x != y);\n}\n");
+        }
+    }
+    if (C->need[CH_OPAQUE]) av_cs_(b, C, "static AVC_UNUSED uint64_t avc_opaque(uint64_t p) { return p; }\n");
+    if (C->need[CH_UMULH]) av_cs_(b, C, "static inline AVC_UNUSED uint64_t avc_umulh(uint64_t x, uint64_t y)\n{\n"
+                                       "    uint64_t lx = x & 0xffffffffu, hx = x >> 32, ly = y & 0xffffffffu, hy = y >> 32;\n"
+                                       "    uint64_t p = lx * ly, q = hx * ly + (p >> 32), r = lx * hy + (q & 0xffffffffu);\n"
+                                       "    return hx * hy + (q >> 32) + (r >> 32);\n}\n");
+    // bit counts: the width for 0
+    for (i32 k = 0; k < 2; k++) {
+        i32 w = k ? 64 : 32;
+        char const *u = k ? "uint64_t" : "uint32_t", *bs = k ? "ll" : "";
+        if (C->need[CH_CTZ32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED uint32_t avc_ctz%d(%s x)\n{\n#if defined(__GNUC__) || defined(__clang__)\n"
+                                                 "    return x ? (uint32_t)__builtin_ctz%s(x) : %du;\n#else\n"
+                                                 "    uint32_t n = 0;\n    if (!x) return %du;\n    while (!(x & 1)) { x >>= 1; n++; }\n    return n;\n#endif\n}\n", w, u, bs, w, w);
+        if (C->need[CH_CLZ32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED uint32_t avc_clz%d(%s x)\n{\n#if defined(__GNUC__) || defined(__clang__)\n"
+                                                 "    return x ? (uint32_t)__builtin_clz%s(x) : %du;\n#else\n"
+                                                 "    uint32_t n = 0;\n    if (!x) return %du;\n    while (!(x >> %d)) { x <<= 1; n++; }\n    return n;\n#endif\n}\n", w, u, bs, w, w, w - 1);
+        if (C->need[CH_POP32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED uint32_t avc_pop%d(%s x)\n{\n#if defined(__GNUC__) || defined(__clang__)\n"
+                                                 "    return (uint32_t)__builtin_popcount%s(x);\n#else\n"
+                                                 "    uint32_t n = 0;\n    while (x) { x &= x - 1; n++; }\n    return n;\n#endif\n}\n", w, u, bs);
+    }
+    if (C->need[CH_BSWAP32]) av_cs_(b, C, "static inline AVC_UNUSED uint32_t avc_bswap32(uint32_t x) { return x >> 24 | (x >> 8 & 0xff00u) | (x << 8 & 0xff0000u) | x << 24; }\n");
+    if (C->need[CH_BSWAP64]) av_cs_(b, C, "static inline AVC_UNUSED uint64_t avc_bswap64(uint64_t x)\n{\n"
+                                         "    x = (x >> 8 & 0x00ff00ff00ff00ffull) | (x & 0x00ff00ff00ff00ffull) << 8;\n"
+                                         "    x = (x >> 16 & 0x0000ffff0000ffffull) | (x & 0x0000ffff0000ffffull) << 16;\n"
+                                         "    return x >> 32 | x << 32;\n}\n");
+    // C's fmin and fmax: a NaN gives the other operand
+    for (i32 k = 0; k < 3; k++) {
+        if (C->need[CH_NAN32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED uint32_t avc_nan%s(%s x) { return (uint32_t)(x != x); }\n", fs[k] + 1, ft[k]);
+        if (C->need[CH_FMIN32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED %s avc_fmin%s(%s a, %s b) { return a != a ? b : b != b ? a : b < a ? b : a; }\n",
+                                            ft[k], fs[k] + 1, ft[k], ft[k]);
+        if (C->need[CH_FMAX32 + k]) av_fmt_(m, b, "static inline AVC_UNUSED %s avc_fmax%s(%s a, %s b) { return a != a ? b : b != b ? a : b > a ? b : a; }\n",
+                                            ft[k], fs[k] + 1, ft[k], ft[k]);
+    }
+    // atomics: GCC's and clang's __atomic builtins (tcc has the generic forms)
+    b32 any = C->need[CH_FENCE];
+    for (i32 k = 0; k < 40; k++) any |= C->need[CH_ATOM + k];
+    if (any) av_cs_(b, C, "#if !defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__)\n"
+                          "#error \"this module's atomics need GCC, clang or tcc\"\n#endif\n");
+    if (C->need[CH_FENCE]) av_cs_(b, C, "#ifdef __TINYC__\n#include <stdatomic.h>\n#define avc_fence() atomic_thread_fence(5)\n"
+                                       "#else\n#define avc_fence() __atomic_thread_fence(5)\n#endif\n");
+    static char const *const an[] = {"add", "sub", "and", "or", "xor"};
+    for (i32 w = 0; w < 4; w++) {
+        char const *u = ut[w];
+        i32 bits = 8 << w;
+        for (i32 k = 0; k < 10; k++) {
+            if (!C->need[CH_ATOM + 10*w + k]) continue;
+            switch (k) {
+            case CA_LOAD:
+                av_fmt_(m, b, "static inline AVC_UNUSED %s avc_aload%d(uint64_t p) { %s r; __atomic_load((%s *)(uintptr_t)p, &r, 5); return r; }\n", u, bits, u, u);
+                break;
+            case CA_STORE:
+                av_fmt_(m, b, "static inline AVC_UNUSED void avc_astore%d(uint64_t p, %s v, int o)\n{\n"
+                              "    if (o == 0) __atomic_store((%s *)(uintptr_t)p, &v, 0);\n"
+                              "    else if (o == 3) __atomic_store((%s *)(uintptr_t)p, &v, 3);\n"
+                              "    else __atomic_store((%s *)(uintptr_t)p, &v, 5);\n}\n", bits, u, u, u, u);
+                break;
+            case CA_XCHG:
+                av_fmt_(m, b, "static inline AVC_UNUSED %s avc_axchg%d(uint64_t p, %s v) { %s r; __atomic_exchange((%s *)(uintptr_t)p, &v, &r, 5); return r; }\n",
+                        u, bits, u, u, u);
+                break;
+            case CA_CAS:
+                av_fmt_(m, b, "static inline AVC_UNUSED %s avc_acas%d(uint64_t p, %s e, %s d) { __atomic_compare_exchange((%s *)(uintptr_t)p, &e, &d, 0, 5, 5); return e; }\n",
+                        u, bits, u, u, u);
+                break;
+            case CA_NAND:
+                av_fmt_(m, b, "static inline AVC_UNUSED %s avc_anand%d(uint64_t p, %s v)\n{\n    %s o, n;\n"
+                              "    __atomic_load((%s *)(uintptr_t)p, &o, 5);\n"
+                              "    do n = (%s)~(o & v); while (!__atomic_compare_exchange((%s *)(uintptr_t)p, &o, &n, 0, 5, 5));\n"
+                              "    return o;\n}\n", u, bits, u, u, u, u, u);
+                break;
+            default:
+                av_fmt_(m, b, "static inline AVC_UNUSED %s avc_a%s%d(uint64_t p, %s v) { return (%s)__atomic_fetch_%s((%s *)(uintptr_t)p, v, 5); }\n",
+                        u, an[k - CA_ADD], bits, u, u, an[k - CA_ADD], u);
+            }
+        }
+    }
+    // aggregates by value from and to memory
+    for (av_type t = AV_USERT; t < m->ntypes; t++) {
+        if (C->tld[t]) {
+            av_cs_(b, C, "static inline AVC_UNUSED ");
+            av_caggname_(C, b, t);
+            av_fmt_(m, b, " avc_ld_t%d(uint64_t p) { ", t);
+            av_caggname_(C, b, t);
+            av_cs_(b, C, " v; AVC_CPY(&v, (const void *)(uintptr_t)p, sizeof v); return v; }\n");
+        }
+        if (C->tst[t]) {
+            av_fmt_(m, b, "static inline AVC_UNUSED void avc_st_t%d(uint64_t p, ", t);
+            av_caggname_(C, b, t);
+            av_cs_(b, C, " v) { AVC_CPY((void *)(uintptr_t)p, &v, sizeof v); }\n");
+        }
+    }
+}
+
+// ---- values
+
+// An integer constant of representation r (U32 or U64).
+static void av_cint_(av_cout *C, av_buf *b, i32 r, u64 k)
+{
+    av_module *m = C->m;
+    if (r == CR_U32) k = (u32)k;
+    if (k < 10) av_putdec_(m, b, (i64)k);
+    else av_puthex_(m, b, k);
+    av_cs_(b, C, r == CR_U32 ? "u" : "ull");
+}
+
+// The digits of an integral double (|d| < 2^53), else 0.
+static b32 av_cintegral_(double d, i64 *out)
+{
+    if (!(d > -9007199254740992.0 && d < 9007199254740992.0)) return 0;
+    i64 k = (i64)d;
+    if ((double)k != d) return 0;
+    if (k == 0) {
+        u64 bits;
+        av_cpy_(&bits, &d, 8);
+        if (bits >> 63) return 0;   // -0.0
+    }
+    *out = k;
+    return 1;
+}
+
+static void av_cfloat_(av_cout *C, av_buf *b, av_value *x)
+{
+    av_module *m = C->m;
+    i64 k;
+    if (x->type == AV_F32) {
+        u32 u = (u32)x->imm;
+        float f;
+        av_cpy_(&f, &u, 4);
+        if (av_cintegral_((double)f, &k)) av_fmt_(m, b, k < 0 ? "(%D.0f)" : "%D.0f", k);
+        else { av_cneed_(C, CH_F32B); av_cs_(b, C, "avc_f32b("); av_cint_(C, b, CR_U32, u); av_put1_(m, b, ')'); }
+    } else if (x->type == AV_F64) {
+        u64 u = (u64)x->imm;
+        double d;
+        av_cpy_(&d, &u, 8);
+        if (av_cintegral_(d, &k)) av_fmt_(m, b, k < 0 ? "(%D.0)" : "%D.0", k);
+        else { av_cneed_(C, CH_F64B); av_cs_(b, C, "avc_f64b("); av_cint_(C, b, CR_U64, u); av_put1_(m, b, ')'); }
+    } else {   // F80: significand in imm, sign and exponent in ref
+        u64 mant = (u64)x->imm;
+        u16 se = (u16)x->ref;
+        i32 e = se & 0x7fff;
+        // small integers exactly: the significand's top bits, the rest zero
+        if (e >= 16383 && e < 16383 + 52 && !(mant << 1 << (e - 16383)) && (mant >> 63)) {
+            i64 v = (i64)(mant >> (63 - (e - 16383)));
+            av_fmt_(m, b, se >> 15 ? "(-%D.0L)" : "%D.0L", v);
+        } else if (!e && !mant && !(se >> 15)) {
+            av_cs_(b, C, "0.0L");
+        } else {
+            av_cneed_(C, CH_F80B);
+            av_cs_(b, C, "avc_f80b(");
+            av_cint_(C, b, CR_U64, mant);
+            av_fmt_(m, b, ", %d)", (i32)se);
+        }
+    }
+}
+
+static void av_csymaddr_(av_cout *C, av_buf *b, i32 sym, i64 add)
+{
+    av_module *m = C->m;
+    av_cs_(b, C, "((uint64_t)(uintptr_t)");
+    if (C->hassig[sym] == 1) av_putstr_(m, b, C->cname[sym]);
+    else { av_put1_(m, b, '&'); av_putstr_(m, b, C->cname[sym]); }
+    if (add) { av_cs_(b, C, " + "); av_cint_(C, b, CR_U64, (u64)add); }
+    av_put1_(m, b, ')');
+}
+
+static b32 av_cvalist_(av_cfn *F, i32 v)
+{
+    av_value *x = &F->f->vals[v];
+    return x->kind == V_SLOT && F->f->slots[x->ref].type == AV_VALIST;
+}
+
+// Value v as an expression of representation want (integers convert as
+// a copy does: 32 to 64 bits zero-extended); of an aggregate value: its
+// address.
+// The C name of value v's local
+static void av_clocal_(av_cfn *F, av_buf *b, i32 v)
+{
+    if (F->lname[v].len) av_putstr_(F->m, b, F->lname[v]);
+    else av_fmt_(F->m, b, "v%d", v);
+}
+
+// The C name of parameter v
+static void av_cparam_(av_cfn *F, av_buf *b, i32 v)
+{
+    if (F->parlocal[v]) av_putstr_(F->m, b, F->lname[v]);
+    else av_fmt_(F->m, b, "a%d", v);
+}
+
+static void av_cslot_(av_cfn *F, av_buf *b, i32 s)
+{
+    if (F->sname[s].len) av_putstr_(F->m, b, F->sname[s]);
+    else av_fmt_(F->m, b, "s%d", s);
+}
+
+// A #line directive: the C that follows is line line of file file
+static void av_cline_(av_cout *C, av_buf *b, i32 file, i32 line)
+{
+    av_module *m = C->m;
+    av_str n = m->files[file - 1];
+    av_fmt_(m, b, "#line %d \"", line);
+    for (iz i = 0; i < n.len; i++) {
+        u8 c = (u8)n.data[i];
+        if (c == '"' || c == '\\') { av_put1_(m, b, '\\'); av_put1_(m, b, (char)c); }
+        else if (c < 32 || c >= 127) {
+            av_put1_(m, b, '\\');
+            av_put1_(m, b, (char)('0' + (c >> 6)));
+            av_put1_(m, b, (char)('0' + (c >> 3 & 7)));
+            av_put1_(m, b, (char)('0' + (c & 7)));
+        } else av_put1_(m, b, (char)c);
+    }
+    av_cs_(b, C, "\"\n");
+}
+
+// A source name for a local: the name if it is free, else name_2, ...
+static av_str av_cpickname_(av_cfn *F, av_str name, av_str *used, i32 nused)
+{
+    av_module *m = F->m;
+    if (!av_cident_(name)) return (av_str){0, 0};
+    for (i32 k = 1; k < 1000; k++) {
+        av_str t = name;
+        if (k > 1) {
+            av_buf b = {0};
+            av_fmt_(m, &b, "%S_%d", name, k);
+            t = av_bufstr_(m, &b);
+        }
+        if (av_creserved_(t) || av_cghas_(F->C, t)) continue;
+        b32 taken = 0;
+        for (i32 i = 0; i < nused && !taken; i++) taken = av_eq_(used[i], t);
+        if (!taken) return t;
+    }
+    return (av_str){0, 0};
+}
+
+// The source's names (av_name) for the locals that hold variables, with
+// the variable's own type for scalars, so a debugger shows them as such.
+static void av_cnamelocals_(av_cfn *F)
+{
+    av_module *m = F->m;
+    av_fn *f = F->f;
+    F->lname = NEW(m, f->nvals + 1, av_str);
+    F->typed = NEW(m, f->nvals + 1, u8);
+    F->sname = NEW(m, f->nslots + 1, av_str);
+    F->parlocal = NEW(m, f->nvals + 1, u8);
+    av_str *used = NEW(m, f->nvals + f->nslots + 1, av_str);
+    i32 nused = 0;
+    for (i32 v = 1; v < f->nvals; v++) {
+        av_value *x = &f->vals[v];
+        if (!(x->flags & (VF_NAMED | VF_DBG)) || !x->name.len || x->kind != V_REG || !F->needv[v]) continue;
+        i32 r = av_crep_(x->type);
+        if (r == CR_NONE || r == CR_AGG) continue;
+        av_str n = av_cpickname_(F, x->name, used, nused);
+        if (!n.len) continue;
+        F->lname[v] = used[nused++] = n;
+        F->typed[v] = r == CR_U32 || r == CR_U64;
+        // a parameter is its own local (not with setjmp: locals are volatile)
+        F->parlocal[v] = (x->flags & VF_PARAM) && !F->sj;
+    }
+    for (i32 s = 0; s < f->nslots; s++) {
+        if (!f->slots[s].name.len) continue;
+        av_str n = av_cpickname_(F, f->slots[s].name, used, nused);
+        if (n.len) F->sname[s] = used[nused++] = n;
+    }
+}
+
+static void av_cval_(av_cfn *F, i32 v, i32 want)
+{
+    av_cout *C = F->C;
+    av_module *m = C->m;
+    av_buf *b = F->b;
+    av_value *x = &F->f->vals[v];
+    i32 have = x->kind == V_SLOT || x->kind == V_SYM || av_isagg_(x->type) ? CR_U64 : av_crep_(x->type);
+    if (want == CR_AGG) want = CR_U64;
+    switch (x->kind) {
+    case V_INT:
+        if (want == CR_U32 || want == CR_U64) {
+            u64 k = (u64)x->imm;
+            if (have == CR_U32) k = (u32)k;
+            av_cint_(C, b, want, k);
+        } else if (want >= CR_F32) {   // (a constant used as a float: its value)
+            av_fmt_(m, b, "((%s)(%D))", av_crepname_[want], x->imm);
+        }
+        return;
+    case V_FLT:
+        if (want != have) av_fmt_(m, b, "((%s)", av_crepname_[want]);
+        av_cfloat_(C, b, x);
+        if (want != have) av_put1_(m, b, ')');
+        return;
+    case V_SYM:
+        if (want == CR_U32) av_cs_(b, C, "(uint32_t)");
+        av_csymaddr_(C, b, x->ref, x->imm);
+        return;
+    case V_SLOT:
+        F->uslot[x->ref] = 1;
+        if (want == CR_U32) av_cs_(b, C, "(uint32_t)");
+        av_cs_(b, C, av_cvalist_(F, v) ? "((uint64_t)(uintptr_t)(void *)&" : "((uint64_t)(uintptr_t)");
+        av_cslot_(F, b, x->ref);
+        if (x->imm) { av_cs_(b, C, " + "); av_cint_(C, b, CR_U64, (u64)x->imm); }
+        av_put1_(m, b, ')');
+        return;
+    case V_REG:
+        if (want != have) av_fmt_(m, b, "(%s)", av_crepname_[want]);
+        if (F->typed[v]) av_cs_(b, C, x->type == AV_PTR ? "((uint64_t)(uintptr_t)" : have == CR_U64 ? "((uint64_t)" : "((uint32_t)");
+        av_clocal_(F, b, v);
+        if (F->typed[v]) av_put1_(m, b, ')');
+        return;
+    default:
+        if (want == CR_U32 || want == CR_U64) av_cint_(C, b, want, 0);
+        else av_fmt_(m, b, "((%s)0)", av_crepname_[want]);
+        return;
+    }
+}
+
+// v as the signed number of its representation's width (int32_t, int64_t)
+static void av_csval_(av_cfn *F, i32 v, i32 r)
+{
+    av_cs_(F->b, F->C, r == CR_U32 ? "(int32_t)" : "(int64_t)");
+    av_cval_(F, v, r);
+}
+
+// Wrap expression text e (of representation r) to a value of type t: the
+// small types normalized as anvil keeps them.
+static void av_cnorm_open_(av_cfn *F, av_type t)
+{
+    av_cout *C = F->C;
+    switch (t) {
+    case AV_I8:  av_cs_(F->b, C, "(uint32_t)(int32_t)(int8_t)("); break;
+    case AV_U8:  av_cs_(F->b, C, "(uint32_t)(uint8_t)("); break;
+    case AV_I16: av_cs_(F->b, C, "(uint32_t)(int32_t)(int16_t)("); break;
+    case AV_U16: av_cs_(F->b, C, "(uint32_t)(uint16_t)("); break;
+    default:     av_put1_(C->m, F->b, '(');
+    }
+}
+
+// Value v converted to interface type t (a parameter, a result, an
+// argument), as an expression.
+static void av_cargto_(av_cfn *F, i32 v, av_type t)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = C->m;
+    if (av_isagg_(t)) {
+        C->tld[t] = 1;
+        av_fmt_(m, b, "avc_ld_t%d(", t);
+        av_cval_(F, v, CR_U64);
+        av_put1_(m, b, ')');
+        return;
+    }
+    i32 r = av_crep_(t);
+    if (t == AV_PTR) av_cs_(b, C, "(void *)(uintptr_t)");
+    else if (r == CR_U32 || r == CR_U64) {
+        av_put1_(m, b, '(');
+        av_cifty_(C, b, t);
+        av_put1_(m, b, ')');
+    }
+    av_cval_(F, v, r);
+}
+
+// The opening of an assignment to value d (a local).
+static void av_cdst_(av_cfn *F, i32 d)
+{
+    if (d && F->needv[d]) {
+        av_cs_(F->b, F->C, "    ");
+        av_clocal_(F, F->b, d);
+        av_cs_(F->b, F->C, " = ");
+        if (F->typed[d]) {   // (the representation's value, converted)
+            av_type t = F->f->vals[d].type;
+            if (t == AV_PTR && F->parlocal[d] && (i32)F->f->sym == F->C->mainsym) av_cs_(F->b, F->C, "(char **)(uintptr_t)");
+            else if (t == AV_PTR) av_cs_(F->b, F->C, "(void *)(uintptr_t)");
+            else { av_put1_(F->m, F->b, '('); av_cifty_(F->C, F->b, t); av_put1_(F->m, F->b, ')'); }
+        }
+    } else av_cs_(F->b, F->C, "    (void)");   // (only effects come here unused)
+}
+
+// ---- instructions
+
+static void av_cbin_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_type t = F->f->vals[in->dst].type;
+    i32 r = av_crep_(t);
+    av_cdst_(F, in->dst);
+    if (r >= CR_F32 && r <= CR_F80) {
+        i32 k = r - CR_F32;
+        static char const *const sfx[] = {"f", "", "l"};
+        switch (in->sub) {
+        case B_ADD: case B_SUB: case B_MUL: case B_DIV: {
+            av_cval_(F, in->a, r);
+            av_cs_(b, C, in->sub == B_ADD ? " + " : in->sub == B_SUB ? " - " : in->sub == B_MUL ? " * " : " / ");
+            av_cval_(F, in->b, r);
+        } break;
+        case B_MIN: case B_MAX:
+            av_cneed_(C, (in->sub == B_MIN ? CH_FMIN32 : CH_FMAX32) + k);
+            av_fmt_(m, b, "avc_f%s%d(", in->sub == B_MIN ? "min" : "max", k == 0 ? 32 : k == 1 ? 64 : 80);
+            av_cval_(F, in->a, r);
+            av_cs_(b, C, ", ");
+            av_cval_(F, in->b, r);
+            av_put1_(m, b, ')');
+            break;
+        case B_COPYSIGN: case B_FMA:
+            av_fmt_(m, b, "AVC_LIBM(%s%s)(", in->sub == B_FMA ? "fma" : "copysign", sfx[k]);
+            av_cval_(F, in->a, r);
+            av_cs_(b, C, ", ");
+            av_cval_(F, in->b, r);
+            if (in->sub == B_FMA) { av_cs_(b, C, ", "); av_cval_(F, in->idx, r); }
+            av_put1_(m, b, ')');
+            break;
+        default:
+            av_cerr_(C, F->f, "this float operation");
+        }
+        av_cs_(b, C, ";\n");
+        return;
+    }
+    if (r != CR_U32 && r != CR_U64) { av_cerr_(C, F->f, "this operation's type"); return; }
+    char const *st = r == CR_U32 ? "(int32_t)" : "(int64_t)";
+    i32 w = r == CR_U32 ? 32 : 64;
+    av_cnorm_open_(F, t);
+    switch (in->sub) {
+    case B_ADD: case B_SUB: case B_MUL: case B_AND: case B_OR: case B_XOR: case B_UDIV: case B_UREM: {
+        char const *op = in->sub == B_ADD ? " + " : in->sub == B_SUB ? " - " : in->sub == B_MUL ? " * "
+                       : in->sub == B_AND ? " & " : in->sub == B_OR ? " | " : in->sub == B_XOR ? " ^ "
+                       : in->sub == B_UDIV ? " / " : " % ";
+        // (a product of two uint32_t is unsigned int: no promotion to int)
+        av_cs_(b, C, "(");
+        av_cs_(b, C, av_crepname_[r]);
+        av_cs_(b, C, ")(");
+        av_cval_(F, in->a, r);
+        av_cs_(b, C, op);
+        av_cval_(F, in->b, r);
+        av_put1_(m, b, ')');
+    } break;
+    case B_DIV: case B_REM:
+        av_fmt_(m, b, "(%s)(", av_crepname_[r]);
+        av_csval_(F, in->a, r);
+        av_cs_(b, C, in->sub == B_DIV ? " / " : " % ");
+        av_csval_(F, in->b, r);
+        av_put1_(m, b, ')');
+        break;
+    case B_SHL: case B_USHR:
+        av_fmt_(m, b, "(%s)(", av_crepname_[r]);
+        av_cval_(F, in->a, r);
+        av_cs_(b, C, in->sub == B_SHL ? " << (" : " >> (");
+        av_cval_(F, in->b, av_crep_(F->f->vals[in->b].type) == CR_U64 ? CR_U64 : CR_U32);
+        av_fmt_(m, b, " & %du))", w - 1);
+        break;
+    case B_SHR:
+        av_fmt_(m, b, "(%s)(%s", av_crepname_[r], st);
+        av_cval_(F, in->a, r);
+        av_cs_(b, C, " >> (");
+        av_cval_(F, in->b, av_crep_(F->f->vals[in->b].type) == CR_U64 ? CR_U64 : CR_U32);
+        av_fmt_(m, b, " & %du))", w - 1);
+        break;
+    case B_UMULH:
+        av_cneed_(C, CH_UMULH);
+        av_cs_(b, C, "avc_umulh(");
+        av_cval_(F, in->a, CR_U64);
+        av_cs_(b, C, ", ");
+        av_cval_(F, in->b, CR_U64);
+        av_put1_(m, b, ')');
+        break;
+    default:
+        av_cerr_(C, F->f, "this integer operation");
+    }
+    av_cs_(b, C, ");\n");
+}
+
+static void av_cun_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_type t = F->f->vals[in->dst].type;
+    i32 r = av_crep_(t);
+    av_cdst_(F, in->dst);
+    if (r >= CR_F32 && r <= CR_F80) {
+        static char const *const sfx[] = {"f", "", "l"};
+        static char const *const fn[] = {"sqrt", "fabs", "floor", "ceil", "trunc", "round", "rint"};   // U_SQRT on
+        if (in->sub == U_NEG) {
+            av_cs_(b, C, "-");
+            av_cval_(F, in->a, r);
+        } else if (in->sub >= U_SQRT && in->sub <= U_RINT) {
+            av_fmt_(m, b, "AVC_LIBM(%s%s)(", fn[in->sub - U_SQRT], sfx[r - CR_F32]);
+            av_cval_(F, in->a, r);
+            av_put1_(m, b, ')');
+        } else {
+            av_cerr_(C, F->f, "this float operation");
+        }
+        av_cs_(b, C, ";\n");
+        return;
+    }
+    if (r != CR_U32 && r != CR_U64) { av_cerr_(C, F->f, "this operation's type"); return; }
+    b32 l = r == CR_U64;
+    i32 bits = t == AV_I8 || t == AV_U8 ? 8 : t == AV_I16 || t == AV_U16 ? 16 : l ? 64 : 32;
+    av_cnorm_open_(F, t);
+    switch (in->sub) {
+    case U_NEG:
+        av_fmt_(m, b, "(%s)(0u - ", av_crepname_[r]);
+        av_cval_(F, in->a, r);
+        av_put1_(m, b, ')');
+        break;
+    case U_NOT:
+        av_fmt_(m, b, "(%s)~", av_crepname_[r]);
+        av_cval_(F, in->a, r);
+        break;
+    case U_CTZ:
+        av_cneed_(C, l ? CH_CTZ64 : CH_CTZ32);
+        av_fmt_(m, b, "%savc_ctz%d(", l ? "(uint64_t)" : "", l ? 64 : 32);
+        av_cval_(F, in->a, r);
+        av_put1_(m, b, ')');
+        break;
+    case U_CLZ: case U_POPCNT: {   // of the value zero-extended from its width
+        b32 clz = in->sub == U_CLZ;
+        av_cneed_(C, clz ? (l ? CH_CLZ64 : CH_CLZ32) : (l ? CH_POP64 : CH_POP32));
+        av_fmt_(m, b, "%savc_%s%d(", l ? "(uint64_t)" : "", clz ? "clz" : "pop", l ? 64 : 32);
+        av_cval_(F, in->a, r);
+        if (bits < 32) av_fmt_(m, b, " & %du", bits == 8 ? 0xff : 0xffff);
+        av_put1_(m, b, ')');
+        if (clz && bits < 32) av_fmt_(m, b, " - %du", 32 - bits);   // (at least 32 - bits)
+    } break;
+    case U_BSWAP:
+        if (bits == 16) {
+            av_cs_(b, C, "(uint32_t)((");
+            av_cval_(F, in->a, r);
+            av_cs_(b, C, " & 0xffu) << 8 | (");
+            av_cval_(F, in->a, r);
+            av_cs_(b, C, " >> 8 & 0xffu))");
+        } else {
+            av_cneed_(C, l ? CH_BSWAP64 : CH_BSWAP32);
+            av_fmt_(m, b, "avc_bswap%d(", l ? 64 : 32);
+            av_cval_(F, in->a, r);
+            av_put1_(m, b, ')');
+        }
+        break;
+    default:
+        av_cerr_(C, F->f, "this integer operation");
+    }
+    av_cs_(b, C, ");\n");
+}
+
+// An integer comparison a compiler would call always true or false (and
+// warn of): its value, else -1
+static i32 av_cknown_(av_fn *f, av_ins *in)
+{
+    i32 op = in->sub;
+    if (op > AV_UGE) return -1;
+    av_type t = av_vtype_(f, f->vals[in->a].kind == V_INT ? in->b : in->a);
+    i32 r = av_crep_(t);
+    if (r != CR_U32 && r != CR_U64) return -1;
+    av_value *xa = &f->vals[in->a], *xb = &f->vals[in->b];
+    if (in->a == in->b) return op == AV_EQ || op == AV_LE || op == AV_GE || op == AV_ULE || op == AV_UGE;
+    if (xb->kind == V_INT && !xb->imm && (op == AV_ULT || op == AV_UGE)) return op == AV_UGE;
+    if (xa->kind == V_INT && !xa->imm && (op == AV_UGT || op == AV_ULE)) return op == AV_ULE;
+    return -1;
+}
+
+static void av_ccmp_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_fn *f = F->f;
+    av_type t = av_vtype_(f, f->vals[in->a].kind == V_INT ? in->b : in->a);   // (the operands')
+    i32 r = av_isagg_(t) || f->vals[in->a].kind == V_SYM || f->vals[in->a].kind == V_SLOT ? CR_U64 : av_crep_(t);
+    i32 rd = av_crep_(f->vals[in->dst].type);
+    i32 op = in->sub;
+    av_cdst_(F, in->dst);
+    av_fmt_(m, b, "(%s)", av_crepname_[rd]);
+    if (r >= CR_F32 && r <= CR_F80) {
+        i32 k = r - CR_F32;
+        if (op == AV_ORD || op == AV_UNO) {
+            av_cneed_(C, CH_NAN32 + k);
+            char const *n = k == 0 ? "32" : k == 1 ? "64" : "80";
+            av_fmt_(m, b, "%s(avc_nan%s(", op == AV_ORD ? "!" : "", n);
+            av_cval_(F, in->a, r);
+            av_fmt_(m, b, ") %s avc_nan%s(", op == AV_ORD ? "|" : "|", n);
+            av_cval_(F, in->b, r);
+            av_cs_(b, C, "));\n");
+            return;
+        }
+        static char const *const fo[] = {" == ", " != ", " < ", " <= ", " > ", " >= "};
+        if (op > AV_GE) { av_cerr_(C, f, "this float comparison"); return; }
+        av_put1_(m, b, '(');
+        av_cval_(F, in->a, r);
+        av_cs_(b, C, fo[op]);
+        av_cval_(F, in->b, r);
+        av_cs_(b, C, ");\n");
+        return;
+    }
+    if (op > AV_UNO) {   // overflow of the operation
+        static char const *const on[] = {"addo", "uaddo", "subo", "mulo", "umulo"};
+        static const u8 oh[] = {CH_ADDO32, CH_UADDO32, CH_SUBO32, CH_MULO32, CH_UMULO32};
+        i32 k = op - CO_ADDO;
+        if (k < 0 || k > 4) { av_cerr_(C, f, "this overflow check"); return; }
+        av_cneed_(C, oh[k] + (r == CR_U64));
+        av_fmt_(m, b, "avc_%s%d(", on[k], r == CR_U64 ? 64 : 32);
+        av_cval_(F, in->a, r);
+        av_cs_(b, C, ", ");
+        av_cval_(F, in->b, r);
+        av_cs_(b, C, ");\n");
+        return;
+    }
+    i32 known = av_cknown_(f, in);
+    if (known >= 0) {
+        av_fmt_(m, b, "%du;\n", known);
+        return;
+    }
+    static char const *const io[] = {" == ", " != ", " < ", " <= ", " > ", " >= ", " < ", " <= ", " > ", " >= "};
+    if (op > AV_UGE) { av_cerr_(C, f, "this comparison"); return; }
+    b32 sg = op >= AV_LT && op <= AV_GE;
+    av_put1_(m, b, '(');
+    if (sg) av_csval_(F, in->a, r); else av_cval_(F, in->a, r);
+    av_cs_(b, C, io[op]);
+    if (sg) av_csval_(F, in->b, r); else av_cval_(F, in->b, r);
+    av_cs_(b, C, ");\n");
+}
+
+static void av_ccast_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_fn *f = F->f;
+    av_type to = f->vals[in->dst].type, from = f->vals[in->a].type;
+    i32 rt = av_crep_(to), rf = av_crep_(from);
+    b32 fi = rf >= CR_F32 && rf <= CR_F80, ti = rt >= CR_F32 && rt <= CR_F80;
+    b32 u = in->sub == K_UNSIGNED;
+    av_cdst_(F, in->dst);
+    if (in->sub == K_BITS && fi != ti) {   // reinterpret
+        if (rt == CR_F32 && rf == CR_U32) { av_cneed_(C, CH_F32B); av_cs_(b, C, "avc_f32b("); }
+        else if (rt == CR_F64 && rf == CR_U64) { av_cneed_(C, CH_F64B); av_cs_(b, C, "avc_f64b("); }
+        else if (rt == CR_U32 && rf == CR_F32) { av_cneed_(C, CH_B32F); av_cs_(b, C, "avc_b32f("); }
+        else if (rt == CR_U64 && rf == CR_F64) { av_cneed_(C, CH_B64F); av_cs_(b, C, "avc_b64f("); }
+        else { av_cerr_(C, f, "this bit cast"); return; }
+        av_cval_(F, in->a, rf);
+        av_cs_(b, C, ");\n");
+        return;
+    }
+    if (fi && ti) {
+        av_fmt_(m, b, "(%s)", av_crepname_[rt]);
+        av_cval_(F, in->a, rf);
+        av_cs_(b, C, ";\n");
+        return;
+    }
+    if (fi) {   // float to integer, by C's conversion of the right signedness
+        b32 su = u || to == AV_U8 || to == AV_U16;
+        av_cnorm_open_(F, to);
+        if (rt == CR_U64) av_cs_(b, C, su ? "(uint64_t)" : "(uint64_t)(int64_t)");
+        else av_cs_(b, C, su ? "(uint32_t)" : "(uint32_t)(int32_t)");
+        av_cval_(F, in->a, rf);
+        av_cs_(b, C, ");\n");
+        return;
+    }
+    if (rf != CR_U32 && rf != CR_U64) { av_cerr_(C, f, "this conversion"); return; }
+    // from an integer: a small one as the int it holds (see av_wcast_)
+    b32 ru = u || from == AV_PTR || ((from == AV_U8 || from == AV_U16) && in->sub == K_BITS);
+    if (ti) {
+        av_fmt_(m, b, "(%s)", av_crepname_[rt]);
+        if (!ru) av_csval_(F, in->a, rf);
+        else av_cval_(F, in->a, rf);
+        av_cs_(b, C, ";\n");
+        return;
+    }
+    if (rt != CR_U32 && rt != CR_U64) { av_cerr_(C, f, "this conversion"); return; }
+    av_cnorm_open_(F, to);
+    if (rf == CR_U32 && rt == CR_U64 && !ru) {
+        av_cs_(b, C, "(uint64_t)(int64_t)(int32_t)");
+        av_cval_(F, in->a, rf);
+    } else {
+        av_cval_(F, in->a, rt);
+    }
+    av_cs_(b, C, ");\n");
+}
+
+// The address of a load or store: a + idx << scale + imm
+static void av_caddr_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    if (!in->idx && !in->imm) { av_cval_(F, in->a, CR_U64); return; }
+    av_put1_(C->m, b, '(');
+    av_cval_(F, in->a, CR_U64);
+    if (in->idx) {
+        av_cs_(b, C, " + (");
+        av_cval_(F, in->idx, CR_U64);
+        av_fmt_(C->m, b, " << %d)", (i32)in->scale);
+    }
+    if (in->imm) {
+        av_cs_(b, C, " + ");
+        av_cint_(C, b, CR_U64, (u64)in->imm);
+    }
+    av_put1_(C->m, b, ')');
+}
+
+static char const *av_cuty_(av_type t)   // the unsigned type of a scalar's bytes
+{
+    i32 w = av_cwidth_(t);
+    return w == 1 ? "uint8_t" : w == 2 ? "uint16_t" : w == 4 ? "uint32_t" : "uint64_t";
+}
+
+static i32 av_clog2w_(av_type t) { i32 w = av_cwidth_(t); return w == 1 ? 0 : w == 2 ? 1 : w == 4 ? 2 : 3; }
+
+static void av_cload_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_type t = in->type;
+    if (av_isagg_(t)) {   // into the value's slot
+        av_cs_(b, C, "    AVC_MOVE((void *)(uintptr_t)");
+        av_cval_(F, in->dst, CR_U64);
+        av_cs_(b, C, ", (const void *)(uintptr_t)");
+        av_caddr_(F, in);
+        av_fmt_(m, b, ", %D);\n", m->types[t].size);
+        return;
+    }
+    i32 r = av_crep_(t);
+    av_cdst_(F, in->dst);
+    if (r >= CR_F32) {
+        if (in->sub) {
+            av_fmt_(m, b, "*(volatile %s *)(uintptr_t)", av_crepname_[r]);
+        } else {
+            av_cneed_(C, CH_LDF32 + (r - CR_F32));
+            av_fmt_(m, b, "avc_ld%s", r == CR_F32 ? "f32" : r == CR_F64 ? "f64" : "f80");
+        }
+        av_put1_(m, b, '(');
+        av_caddr_(F, in);
+        av_cs_(b, C, ");\n");
+        return;
+    }
+    // integers: the bytes, then extended as the type is
+    av_cs_(b, C, r == CR_U32 ? "(uint32_t)" : "(uint64_t)");
+    if (t == AV_I8) av_cs_(b, C, "(int32_t)(int8_t)");
+    if (t == AV_I16) av_cs_(b, C, "(int32_t)(int16_t)");
+    i32 lw = av_clog2w_(t);
+    if (in->sub == 3) {   // atomic (acquire or stronger)
+        av_cneed_(C, CH_ATOM + 10*lw + CA_LOAD);
+        av_fmt_(m, b, "avc_aload%d(", 8 << lw);
+    } else if (in->sub) {
+        av_fmt_(m, b, "*(volatile %s *)(uintptr_t)(", av_cuty_(t));
+    } else {
+        av_cneed_(C, CH_LD8 + lw);
+        av_fmt_(m, b, "avc_ld%d(", 8 << lw);
+    }
+    av_caddr_(F, in);
+    av_cs_(b, C, ");\n");
+}
+
+static void av_cstore_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_type t = in->type ? in->type : F->f->vals[in->b].type;
+    if (av_isagg_(t)) {
+        av_cs_(b, C, "    AVC_MOVE((void *)(uintptr_t)");
+        av_caddr_(F, in);
+        av_cs_(b, C, ", (const void *)(uintptr_t)");
+        av_cval_(F, in->b, CR_U64);
+        av_fmt_(m, b, ", %D);\n", m->types[t].size);
+        return;
+    }
+    i32 r = av_crep_(t);
+    if (in->sub) {
+        av_fmt_(m, b, "    *(volatile %s *)(uintptr_t)", r >= CR_F32 ? av_crepname_[r] : av_cuty_(t));
+        av_caddr_(F, in);
+        av_fmt_(m, b, " = (%s)", r >= CR_F32 ? av_crepname_[r] : av_cuty_(t));
+        av_cval_(F, in->b, r);
+        av_cs_(b, C, ";\n");
+        return;
+    }
+    if (r >= CR_F32) {
+        av_cneed_(C, CH_STF32 + (r - CR_F32));
+        av_fmt_(m, b, "    avc_st%s(", r == CR_F32 ? "f32" : r == CR_F64 ? "f64" : "f80");
+        av_caddr_(F, in);
+        av_cs_(b, C, ", ");
+        av_cval_(F, in->b, r);
+        av_cs_(b, C, ");\n");
+        return;
+    }
+    i32 lw = av_clog2w_(t);
+    av_cneed_(C, CH_ST8 + lw);
+    av_fmt_(m, b, "    avc_st%d(", 8 << lw);
+    av_caddr_(F, in);
+    av_fmt_(m, b, ", (%s)", av_cuty_(t));
+    av_cval_(F, in->b, r);
+    av_cs_(b, C, ");\n");
+}
+
+static void av_catomic_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_fn *f = F->f;
+    if (in->sub == AT_FENCE) {
+        av_cneed_(C, CH_FENCE);
+        av_cs_(b, C, "    avc_fence();\n");
+        return;
+    }
+    av_type t = in->type ? in->type : in->dst ? f->vals[in->dst].type : AV_I32;
+    i32 r = av_crep_(t);
+    if (r != CR_U32 && r != CR_U64) { av_cerr_(C, f, "an atomic of this type"); return; }
+    i32 lw = av_clog2w_(t), bits = 8 << lw;
+    char const *u = av_cuty_(t);
+    if (in->sub == AT_STORE) {
+        av_cneed_(C, CH_ATOM + 10*lw + CA_STORE);
+        av_fmt_(m, b, "    avc_astore%d(", bits);
+        av_cval_(F, in->a, CR_U64);
+        av_fmt_(m, b, ", (%s)", u);
+        av_cval_(F, in->b, r);
+        av_fmt_(m, b, ", %d);\n", in->scale == AV_RELAXED ? 0 : in->scale == AV_RELEASE ? 3 : 5);
+        return;
+    }
+    i32 k = in->sub == AT_CAS ? CA_CAS : in->sub == AV_AXCHG ? CA_XCHG : in->sub == AV_ANAND ? CA_NAND
+          : CA_ADD + (in->sub - AV_AADD);
+    av_cneed_(C, CH_ATOM + 10*lw + k);
+    static char const *const an[] = {"load", "store", "xchg", "add", "sub", "and", "or", "xor", "nand", "cas"};
+    b32 used = in->dst && F->needv[in->dst];
+    if (used) {
+        av_cdst_(F, in->dst);
+        av_cs_(b, C, r == CR_U32 ? "(uint32_t)" : "(uint64_t)");
+        if (t == AV_I8) av_cs_(b, C, "(int32_t)(int8_t)");
+        if (t == AV_I16) av_cs_(b, C, "(int32_t)(int16_t)");
+    } else {
+        av_cs_(b, C, "    ");
+    }
+    av_fmt_(m, b, "avc_a%s%d(", an[k], bits);
+    av_cval_(F, in->a, CR_U64);
+    av_fmt_(m, b, ", (%s)", u);
+    av_cval_(F, in->b, r);
+    if (k == CA_CAS) {
+        av_fmt_(m, b, ", (%s)", u);
+        av_cval_(F, (i32)in->imm, r);
+    }
+    av_cs_(b, C, ");\n");
+}
+
+// ---- calls
+
+// The signature a call through a pointer has: its own argument types.
+static av_csig av_ccallsig_(av_cfn *F, av_ins *in)
+{
+    av_fn *f = F->f;
+    av_csig s;
+    s.ret = in->type;
+    s.variadic = in->sub == 1;
+    s.n = s.variadic ? in->scale : (i32)in->imm;
+    if (s.n > in->imm) s.n = (i32)in->imm;
+    s.ps = NEW(F->m, s.n + 1, av_type);
+    for (i32 i = 0; i < s.n; i++) s.ps[i] = f->vals[(i32)f->pool[in->b + i]].type;
+    return s;
+}
+
+static b32 av_cintlike_(av_type t) { return t >= AV_I8 && t <= AV_PTR; }
+
+// whether a value of type a goes where C type p is expected by conversion
+static b32 av_cfits_(av_type a, av_type p)
+{
+    return a == p || (av_cintlike_(a) && av_cintlike_(p));
+}
+
+// A function type's C text around the name in the middle: ret (*)(params)
+static void av_cfnptr_(av_cout *C, av_buf *b, av_csig *s)
+{
+    av_cifty_(C, b, s->ret);
+    av_cs_(b, C, " (*)(");
+    for (i32 i = 0; i < s->n; i++) {
+        if (i) av_cs_(b, C, ", ");
+        av_cifty_(C, b, s->ps[i]);
+    }
+    if (s->variadic) av_cs_(b, C, s->n ? ", ..." : "...");
+    else if (!s->n) av_cs_(b, C, "void");
+    av_put1_(C->m, b, ')');
+}
+
+static b32 av_creturnstwice_(av_str n)
+{
+    return av_eq_(n, S("setjmp")) || av_eq_(n, S("_setjmp")) || av_eq_(n, S("sigsetjmp"))
+        || av_eq_(n, S("__sigsetjmp")) || av_eq_(n, S("vfork")) || av_eq_(n, S("savectx"))
+        || av_eq_(n, S("getcontext"));
+}
+
+static void av_ccall_(av_cfn *F, av_ins *in)
+{
+    av_cout *C = F->C;
+    av_buf *b = F->b;
+    av_module *m = F->m;
+    av_fn *f = F->f;
+    if (in->idx) { av_cerr_(C, f, "a call with a static chain"); return; }
+    av_value *c = &f->vals[in->a];
+    i32 sym = c->kind == V_SYM && !c->imm && C->hassig[c->ref] == 1 ? c->ref : -1;
+    av_csig s;
+    b32 direct = sym >= 0;
+    if (direct) {
+        s = C->sig[sym];
+        i32 n = (i32)in->imm;
+        if (s.variadic ? n < s.n : n != s.n) direct = 0;
+        for (i32 i = 0; i < s.n && i < n && direct; i++) direct = av_cfits_(f->vals[(i32)f->pool[in->b + i]].type, s.ps[i]);
+        if (in->dst && F->needv[in->dst] && !av_cfits_(in->type, s.ret)) direct = 0;
+        if (sym == C->mainsym && C->sig[sym].n) direct = 0;   // (main's parameters are C's own)
+    }
+    if (!direct) s = av_ccallsig_(F, in);
+    av_type dt = in->dst ? f->vals[in->dst].type : AV_VOID;
+    b32 used = in->dst && (F->needv[in->dst] || av_isagg_(dt));
+    if (used && s.ret == AV_VOID) {   // declared void, used: any value
+        used = 0;
+    }
+    if (used && av_isagg_(dt)) {
+        if (dt != s.ret) { av_cerr_(C, f, "a call whose result type differs from its callee's"); return; }
+        C->tst[dt] = 1;
+        av_fmt_(m, b, "    avc_st_t%d(", dt);
+        av_cval_(F, in->dst, CR_U64);
+        av_cs_(b, C, ", ");
+    } else if (used) {
+        av_cdst_(F, in->dst);
+        av_cnorm_open_(F, dt);   // the callee's type, then the result's
+        i32 rr = av_crep_(s.ret), rd = av_crep_(dt);
+        if (rr != rd) av_fmt_(m, b, "(%s)", av_crepname_[rd]);
+        if (s.ret == AV_PTR) av_cs_(b, C, "(uint64_t)(uintptr_t)");
+        else if (s.ret == AV_I8 || s.ret == AV_I16 || s.ret == AV_I32) av_fmt_(m, b, "(%s)(int32_t)", av_crepname_[rr]);
+        else if (rr == CR_U32 || rr == CR_U64) av_fmt_(m, b, "(%s)", av_crepname_[rr]);
+    } else {
+        av_cs_(b, C, s.ret != AV_VOID ? "    (void)" : "    ");   // (gcc: memcmp's value unused)
+    }
+    if (direct) {
+        av_putstr_(m, b, C->cname[sym]);
+    } else {
+        av_cs_(b, C, "((");
+        av_cfnptr_(C, b, &s);
+        av_cs_(b, C, ")(uintptr_t)");
+        if (c->kind == V_SYM) {   // (gcc: "called through a non-compatible type")
+            av_cneed_(C, CH_OPAQUE);
+            av_cs_(b, C, "avc_opaque(");
+        }
+        av_cval_(F, in->a, CR_U64);
+        if (c->kind == V_SYM) av_put1_(m, b, ')');
+        av_put1_(m, b, ')');
+    }
+    av_put1_(m, b, '(');
+    for (i32 i = 0; i < in->imm; i++) {
+        i32 v = (i32)f->pool[in->b + i];
+        if (i) av_cs_(b, C, ", ");
+        av_cargto_(F, v, i < s.n ? s.ps[i] : f->vals[v].type);
+    }
+    av_put1_(m, b, ')');
+    if (used && !av_isagg_(dt)) av_put1_(m, b, ')');
+    else if (used) av_put1_(m, b, ')');
+    av_cs_(b, C, ";\n");
+}
+
+// ---- one function
+
+// Whether control at instruction i (not emitted onward) reaches label l
+// without a jump: the labels before the next emitted instruction.
+static b32 av_cfalls_(av_fn *f, u8 const *emit, i32 i, i64 l)
+{
+    for (i32 j = i + 1; j < f->nins; j++) {
+        av_ins *in = &f->ins[j];
+        if (in->op == O_LABEL) {
+            if (in->imm == l) return 1;
+            continue;
+        }
+        if (emit[j]) return 0;
+    }
+    return 0;
+}
+
+static b32 av_ceffect_(av_fn *f, av_ins *in)
+{
+    switch (in->op) {
+    case O_STORE: case O_CALL: case O_COPYMEM: case O_VASTART: case O_VAARG: case O_ATOMIC: case O_ASM:
+        return 1;   // (not O_SPRESTORE: C frees alloca's memory at the return)
+    case O_LOAD: return in->sub != 0 || av_isagg_(in->type);
+    case O_COPY: return in->dst && av_isagg_(f->vals[in->dst].type);
+    default: return av_isterm_(in->op);
+    }
+}
+
+static void av_cproto_(av_cout *C, av_buf *b, i32 sym, av_cfn *F);
+
+static void av_cgenfn_(av_cout *C, av_fn *f)
+{
+    av_module *m = C->m;
+    av_cfn F = {0};
+    F.C = C;
+    F.m = m;
+    F.f = f;
+    F.needv = NEW(m, f->nvals + 1, u8);
+    F.emit = NEW(m, f->nins + 1, u8);
+    F.uslot = NEW(m, f->nslots + 1, u8);
+    F.ulbl = NEW(m, f->nlbls + 1, u8);
+    av_buf body = {0};
+    F.b = &body;
+    // what is needed: effects, and the operands of what is emitted
+    for (b32 changed = 1; changed;) {
+        changed = 0;
+        for (i32 i = f->nins - 1; i >= 0; i--) {
+            av_ins *in = &f->ins[i];
+            if (F.emit[i] || in->op == O_LABEL || in->op == O_NOP) continue;
+            if (!av_ceffect_(f, in) && !(in->dst && F.needv[in->dst])) continue;
+            F.emit[i] = 1;
+            changed = 1;
+            if (in->op == O_CMP && av_cknown_(f, in) >= 0) continue;   // (a constant)
+            av_uslots u;
+            av_uslots_(f, in, &u);
+            for (i32 k = 0; k < u.n; k++) F.needv[*u.v[k]] = 1;
+            for (i32 k = 0; k < u.np; k++) F.needv[(i32)u.pp[k]] = 1;
+            if (in->op == O_CALL && in->dst && av_isagg_(f->vals[in->dst].type)) F.needv[in->dst] = 1;
+        }
+    }
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if (in->op == O_CALL && F.emit[i] && f->vals[in->a].kind == V_SYM && av_creturnstwice_(m->syms[f->vals[in->a].ref].name)) F.sj = 1;
+        if (!F.emit[i]) continue;
+        if (in->op == O_JMP && !av_cfalls_(f, F.emit, i, in->imm)) F.ulbl[in->imm] = 1;
+        if (in->op == O_BR) {
+            F.ulbl[in->b] = 1;
+            if (!av_cfalls_(f, F.emit, i, in->imm)) F.ulbl[in->imm] = 1;
+        }
+        if (in->op == O_SWITCH) {
+            F.ulbl[in->b] = 1;
+            i64 n = f->pool[in->imm];
+            for (i64 k = 0; k < n; k++) F.ulbl[f->pool[in->imm + 2 + 2*k]] = 1;
+        }
+    }
+    av_cnamelocals_(&F);
+    b32 lines = m->nfiles && !m->cnolines;
+    F.lline = -1;
+    // the body
+    for (i32 i = 0; i < f->nins; i++) {
+        av_ins *in = &f->ins[i];
+        if (lines && F.emit[i] && in->line > 0 && in->file > 0 && in->file <= m->nfiles) {
+            // (each line's C is joined into one line below)
+            if (in->line != F.lline || in->file != F.lfile) {
+                av_cline_(C, &body, in->file, in->line);
+                F.lline = in->line;
+                F.lfile = in->file;
+                if (!F.fline) F.fline = in->line, F.ffile = in->file;
+            }
+        }
+        if (in->op == O_LABEL) {
+            if (F.ulbl[in->imm]) av_fmt_(m, &body, "L%D:;\n", in->imm);
+            continue;
+        }
+        if (!F.emit[i]) continue;
+        switch (in->op) {
+        case O_COPY: {
+            av_type t = f->vals[in->dst].type;
+            if (av_isagg_(t)) {
+                av_cs_(&body, C, "    AVC_MOVE((void *)(uintptr_t)");
+                av_cval_(&F, in->dst, CR_U64);
+                av_cs_(&body, C, ", (const void *)(uintptr_t)");
+                av_cval_(&F, in->a, CR_U64);
+                av_fmt_(m, &body, ", %D);\n", m->types[t].size);
+                break;
+            }
+            if (!in->a || in->a == in->dst) break;   // av_undef; itself
+            av_cdst_(&F, in->dst);
+            if (av_vtype_(f, in->a) != t) {
+                av_cnorm_open_(&F, t);
+                av_cval_(&F, in->a, av_crep_(t));
+                av_put1_(m, &body, ')');
+            } else {
+                av_cval_(&F, in->a, av_crep_(t));
+            }
+            av_cs_(&body, C, ";\n");
+        } break;
+        case O_BIN: av_cbin_(&F, in); break;
+        case O_UN: av_cun_(&F, in); break;
+        case O_CMP: av_ccmp_(&F, in); break;
+        case O_CAST: av_ccast_(&F, in); break;
+        case O_SELECT: {
+            av_type t = f->vals[in->dst].type;
+            i32 r = av_crep_(t);
+            av_cdst_(&F, in->dst);
+            av_put1_(m, &body, '(');
+            av_cval_(&F, in->idx, av_crep_(av_vtype_(f, in->idx)) == CR_U64 ? CR_U64 : CR_U32);
+            av_cs_(&body, C, " ? ");
+            av_cval_(&F, in->a, r);
+            av_cs_(&body, C, " : ");
+            av_cval_(&F, in->b, r);
+            av_cs_(&body, C, ");\n");
+        } break;
+        case O_LOAD: av_cload_(&F, in); break;
+        case O_STORE: av_cstore_(&F, in); break;
+        case O_COPYMEM:
+            if (in->type == AV_VALIST) {
+                C->va = 1;
+                av_cs_(&body, C, "    va_copy(*(va_list *)(void *)(uintptr_t)");
+                av_cval_(&F, in->a, CR_U64);
+                av_cs_(&body, C, ", *(va_list *)(void *)(uintptr_t)");
+                av_cval_(&F, in->b, CR_U64);
+                av_cs_(&body, C, ");\n");
+                break;
+            }
+            av_cs_(&body, C, "    AVC_MOVE((void *)(uintptr_t)");
+            av_cval_(&F, in->a, CR_U64);
+            av_cs_(&body, C, ", (const void *)(uintptr_t)");
+            av_cval_(&F, in->b, CR_U64);
+            av_fmt_(m, &body, ", %D);\n", m->types[in->type].size);
+            break;
+        case O_ALLOCA:
+            C->alloca_ = 1;
+            if (in->dst && F.needv[in->dst]) av_cdst_(&F, in->dst);
+            else av_cs_(&body, C, "    (void)");
+            av_cs_(&body, C, "(uint64_t)(uintptr_t)AVC_ALLOCA(");
+            av_cval_(&F, in->a, CR_U64);
+            av_cs_(&body, C, ");\n");
+            break;
+        case O_SPSAVE:
+            av_cdst_(&F, in->dst);
+            if (in->sub == 0) av_cs_(&body, C, "0u;\n");   // (VLAs' memory stays until the return)
+            else {
+                C->gnu = 1;
+                av_fmt_(m, &body, "(uint64_t)(uintptr_t)__builtin_%s_address(%D);\n", in->sub == 1 ? "frame" : "return", in->imm);
+            }
+            break;
+        case O_SPRESTORE:
+            break;
+        case O_CALL: av_ccall_(&F, in); break;
+        case O_VASTART: {
+            C->va = 1;
+            i32 last = -1;
+            for (i32 p = 0; p < f->nparams; p++) last = f->params[p];
+            if (last < 0) { av_cerr_(C, f, "a variadic function without named parameters"); break; }
+            av_cs_(&body, C, "    va_start(*(va_list *)(void *)(uintptr_t)");
+            av_cval_(&F, in->a, CR_U64);
+            av_cs_(&body, C, ", ");
+            av_cparam_(&F, &body, last);
+            av_cs_(&body, C, ");\n");
+            if (f->vals[last].kind == V_REG) F.uparam = F.uparam;   // (named in va_start: read)
+        } break;
+        case O_VAARG: {
+            C->va = 1;
+            av_type t = in->type;
+            if (av_isagg_(t)) {
+                C->tst[t] = 1;
+                av_fmt_(m, &body, "    avc_st_t%d(", t);
+                av_cval_(&F, in->dst, CR_U64);
+                av_cs_(&body, C, ", va_arg(*(va_list *)(void *)(uintptr_t)");
+                av_cval_(&F, in->a, CR_U64);
+                av_cs_(&body, C, ", ");
+                av_caggname_(C, &body, t);
+                av_cs_(&body, C, "));\n");
+                break;
+            }
+            b32 used = F.needv[in->dst];
+            if (used) {
+                av_cdst_(&F, in->dst);
+                av_cnorm_open_(&F, t);
+                if (t == AV_PTR) av_cs_(&body, C, "(uint64_t)(uintptr_t)");
+                else av_fmt_(m, &body, "(%s)", av_crepname_[av_crep_(t)]);
+            } else {
+                av_cs_(&body, C, "    (void)");
+            }
+            av_cs_(&body, C, "va_arg(*(va_list *)(void *)(uintptr_t)");
+            av_cval_(&F, in->a, CR_U64);
+            av_cs_(&body, C, ", ");
+            if (t == AV_I8 || t == AV_I16) av_cs_(&body, C, "int32_t");   // promoted, as callers pass them
+            else if (t == AV_U8 || t == AV_U16) av_cs_(&body, C, "int32_t");
+            else if (t == AV_F32) av_cs_(&body, C, "double");
+            else av_cifty_(C, &body, t);
+            av_cs_(&body, C, used ? "));\n" : ");\n");
+        } break;
+        case O_ATOMIC: av_catomic_(&F, in); break;
+        case O_ASM: av_cerr_(C, f, "inline assembly"); break;
+        case O_VOP: av_cerr_(C, f, "a vector operation"); break;
+        case O_JMP: {
+            if (!av_cfalls_(f, F.emit, i, in->imm)) av_fmt_(m, &body, "    goto L%D;\n", in->imm);
+        } break;
+        case O_BR: {
+            av_value *c = &f->vals[in->a];
+            av_cs_(&body, C, "    if (");
+            av_cval_(&F, in->a, av_crep_(c->type) == CR_U64 || c->kind == V_SYM || c->kind == V_SLOT ? CR_U64 : CR_U32);
+            av_fmt_(m, &body, ") goto L%d;\n", in->b);
+            if (!av_cfalls_(f, F.emit, i, in->imm)) av_fmt_(m, &body, "    goto L%D;\n", in->imm);
+        } break;
+        case O_SWITCH: {
+            if (in->sub == 1) { av_cerr_(C, f, "asm goto"); break; }
+            av_type t = f->vals[in->a].type;
+            i32 r = av_crep_(t) == CR_U64 ? CR_U64 : CR_U32;
+            av_cs_(&body, C, "    switch (");
+            av_cval_(&F, in->a, r);
+            av_cs_(&body, C, ") {\n");
+            i64 n = f->pool[in->imm];
+            for (i64 k = 0; k < n; k++) {
+                u64 v = (u64)av_canon_(t, f->pool[in->imm + 1 + 2*k]);
+                av_cs_(&body, C, "    case ");
+                av_cint_(C, &body, r, r == CR_U32 ? (u32)v : v);
+                av_fmt_(m, &body, ": goto L%D;\n", f->pool[in->imm + 2 + 2*k]);
+            }
+            av_fmt_(m, &body, "    default: goto L%d;\n    }\n", in->b);
+        } break;
+        case O_RET:
+            if (!in->a || f->ret == AV_VOID) {
+                if (f->ret == AV_VOID) av_cs_(&body, C, "    return;\n");
+                else {   // no value: any
+                    av_cs_(&body, C, "    return ");
+                    if (av_isagg_(f->ret)) { av_cs_(&body, C, "avc_ret;\n"); F.noval = 1; }
+                    else { av_put1_(m, &body, '('); av_cifty_(C, &body, f->ret); av_cs_(&body, C, ")0;\n"); }
+                }
+                break;
+            }
+            av_cs_(&body, C, "    return ");
+            if ((i32)f->sym == C->mainsym && f->ret == AV_I32) av_cs_(&body, C, "(int)");
+            av_cargto_(&F, in->a, f->ret);
+            av_cs_(&body, C, ";\n");
+            break;
+        case O_UNREACH:
+            av_cs_(&body, C, "    AVC_TRAP();\n");
+            break;
+        default:
+            av_cerr_(C, f, "this instruction");
+        }
+    }
+    // the head: the prototype, locals, then parameters into them
+    b32 declat = lines && f->declline > 0 && f->declfile > 0 && f->declfile <= m->nfiles;
+    if (declat) av_cline_(C, &C->code, f->declfile, f->declline);
+    av_buf head = {0}, *b = &head;
+    av_cproto_(C, b, f->sym, &F);
+    av_cs_(b, C, declat ? " {\n" : "\n{\n");
+    iz hstart = head.len;   // (the locals: on the first statement's line)
+    char const *vol = F.sj ? "volatile " : "";
+    for (i32 v = 1; v < f->nvals; v++) {
+        av_value *x = &f->vals[v];
+        if (!F.needv[v] || x->kind != V_REG || av_isagg_(x->type) || F.parlocal[v]) continue;
+        i32 r = av_crep_(x->type);
+        if (r == CR_NONE || r == CR_AGG) continue;
+        av_fmt_(m, b, "    %s", vol);
+        if (F.typed[v]) {
+            av_cifty_(C, b, x->type);
+            if (x->type != AV_PTR) av_put1_(m, b, ' ');
+        } else {
+            av_fmt_(m, b, "%s ", av_crepname_[r]);
+        }
+        av_clocal_(&F, b, v);
+        if (F.typed[v]) av_cs_(b, C, " = 0;\n");
+        else if (r == CR_U32) av_cs_(b, C, " = 0u;\n");
+        else if (r == CR_U64) av_cs_(b, C, " = 0ull;\n");
+        else av_fmt_(m, b, " = (%s)0;\n", av_crepname_[r]);
+    }
+    for (i32 s = 0; s < f->nslots; s++) {
+        av_slot *sl = &f->slots[s];
+        if (!F.uslot[s]) continue;
+        if (sl->type == AV_VALIST) {
+            av_cs_(b, C, "    va_list ");
+            C->va = 1;
+        } else {
+            av_fmt_(m, b, "    AVC_ALIGN(%d) unsigned char ", sl->align < 16 ? 16 : sl->align);
+        }
+        av_cslot_(&F, b, s);
+        if (sl->type != AV_VALIST) av_fmt_(m, b, "[%D]", sl->size ? sl->size : 1);
+        av_cs_(b, C, ";\n");
+    }
+    if (F.noval) {   // returned when a return has no value: zeros
+        av_cs_(b, C, "    ");
+        av_caggname_(C, b, f->ret);
+        av_cs_(b, C, " avc_ret;\n    {\n        unsigned char *p = (unsigned char *)&avc_ret;\n"
+                     "        uint64_t i;\n        for (i = 0; i < sizeof avc_ret; i++) p[i] = 0;\n    }\n");
+    }
+    for (i32 p = 0; p < f->nparams; p++) {
+        i32 v = f->params[p];
+        av_value *x = &f->vals[v];
+        if (x->kind == V_SLOT) {
+            if (F.uslot[x->ref]) {
+                av_cs_(b, C, "    AVC_CPY(");
+                av_cslot_(&F, b, x->ref);
+                av_fmt_(m, b, ", &a%d, sizeof a%d);\n", v, v);
+            } else av_fmt_(m, b, "    (void)a%d;\n", v);
+            continue;
+        }
+        if (!F.needv[v]) {
+            av_cs_(b, C, "    (void)");
+            av_cparam_(&F, b, v);
+            av_cs_(b, C, ";\n");
+            continue;
+        }
+        if (F.parlocal[v]) continue;
+        av_cs_(b, C, "    ");
+        av_clocal_(&F, b, v);
+        av_cs_(b, C, " = ");
+        if (F.typed[v]) {
+            av_fmt_(m, b, "a%d;\n", v);
+            continue;
+        }
+        switch (x->type) {
+        case AV_I8: case AV_I16: case AV_I32: av_fmt_(m, b, "(uint32_t)(int32_t)a%d;\n", v); break;
+        case AV_U8: case AV_U16: av_fmt_(m, b, "(uint32_t)a%d;\n", v); break;
+        case AV_I64: av_fmt_(m, b, "(uint64_t)a%d;\n", v); break;
+        case AV_PTR: av_fmt_(m, b, "(uint64_t)(uintptr_t)a%d;\n", v); break;
+        default: av_fmt_(m, b, "a%d;\n", v); break;
+        }
+    }
+    if (declat) {   // the prototype on the declaration's line; the locals
+        // on the first statement's, so a breakpoint on the function stops there
+        for (iz k = hstart; k < head.len; k++) if (head.data[k] == '\n') head.data[k] = ' ';
+        av_put1_(m, &head, '\n');
+        av_put_(m, &C->code, head.data, hstart);
+        if (F.fline > 0) av_cline_(C, &C->code, F.ffile, F.fline);
+        av_put_(m, &C->code, head.data + hstart, head.len - hstart);
+    } else {
+        av_put_(m, &C->code, head.data, head.len);
+    }
+    if (lines && F.lline > 0) {   // a source line's C on one line, the brace on the last
+        iz ls = 0;   // where the line starts (a directive's ends with its newline)
+        for (iz k = 0; k < body.len; k++) {
+            if (body.data[k] != '\n') continue;
+            if (body.data[ls] != '#' && (k + 1 == body.len || body.data[k + 1] != '#')) body.data[k] = ' ';
+            else ls = k + 1;
+        }
+    }
+    av_put_(m, &C->code, body.data, body.len);
+    av_cs_(&C->code, C, "}\n\n");
+}
+
+// ---- declarations
+
+// sym's function prototype, with parameter names a<value> (names) or not
+// (F: the definition, with its parameters' names)
+static void av_cproto_(av_cout *C, av_buf *b, i32 sym, av_cfn *F)
+{
+    av_module *m = C->m;
+    av_symbol *s = &m->syms[sym];
+    av_csig *sg = &C->sig[sym];
+    b32 ismain = sym == C->mainsym;
+    if ((s->flags & AV_STATIC) && s->kind == SK_FUNC) av_cs_(b, C, "static ");
+    if (s->flags & AV_NOINLINE) av_cs_(b, C, "AVC_NOINLINE ");
+    if (ismain) av_cs_(b, C, "int");
+    else av_cifty_(C, b, sg->ret);
+    av_put1_(m, b, ' ');
+    av_putstr_(m, b, C->cname[sym]);
+    av_put1_(m, b, '(');
+    av_fn *f = s->kind == SK_FUNC ? s->fn : 0;
+    for (i32 i = 0; i < sg->n; i++) {
+        if (i) av_cs_(b, C, ", ");
+        if (ismain && i == 0 && sg->ps[i] == AV_I32) av_cs_(b, C, "int");
+        else if (ismain && sg->ps[i] == AV_PTR) av_cs_(b, C, "char **");
+        else av_cifty_(C, b, sg->ps[i]);
+        if (F && f) {
+            av_put1_(m, b, ' ');
+            av_cparam_(F, b, f->params[i]);
+        }
+    }
+    if (sg->variadic) av_cs_(b, C, sg->n ? ", ..." : "...");
+    else if (!sg->n) av_cs_(b, C, "void");
+    av_put1_(m, b, ')');
+}
+
+// The attributes of sym's declaration (after the declarator).
+static void av_cattrs_(av_cout *C, av_buf *b, i32 sym, b32 def)
+{
+    av_module *m = C->m;
+    av_symbol *s = &m->syms[sym];
+    if (C->asmname[sym]) {
+        C->gnu = 1;
+        av_cs_(b, C, " AVC_ASMNAME(\"");
+        av_putstr_(m, b, s->name);   // (names with quotes or backslashes: not expressible)
+        av_cs_(b, C, "\")");
+    }
+    if (s->flags & AV_WEAK) { av_cs_(b, C, " AVC_WEAK"); C->weak = 1; }
+    if (def && (s->flags & AV_STATIC)) av_cs_(b, C, " AVC_UNUSED");
+    if (def && s->section.len && s->kind == SK_DATA) {
+        C->gnu = 1;
+        av_cs_(b, C, " AVC_SECTION(\"");
+        av_putstr_(m, b, s->section);
+        av_cs_(b, C, "\")");
+    }
+}
+
+// The signatures of the module's functions and of what it calls.
+static void av_csigs_(av_cout *C)
+{
+    av_module *m = C->m;
+    C->sig = NEW(m, m->nsyms + 1, av_csig);
+    C->hassig = NEW(m, m->nsyms + 1, u8);
+    for (i32 i = 0; i < m->nsyms; i++) {
+        av_symbol *s = &m->syms[i];
+        if (s->kind == SK_FUNC && s->fn) {
+            av_fn *f = s->fn;
+            av_csig *g = &C->sig[i];
+            g->ret = f->ret;
+            g->n = f->nparams;
+            g->variadic = f->variadic;
+            g->ps = NEW(m, f->nparams + 1, av_type);
+            for (i32 p = 0; p < f->nparams; p++) {
+                g->ps[p] = f->vals[f->params[p]].type;
+                if (f->vals[f->params[p]].flags & VF_CHAIN) av_cerr_(C, f, "a static chain (av_chain)");
+            }
+            C->hassig[i] = 1;
+        } else if (s->kind == SK_DATA) {
+            C->hassig[i] = 2;
+        }
+    }
+    for (i32 k = 0; k < m->nwsigs; k++) {
+        struct av_wsig *w = &m->wsigs[k];
+        if (C->hassig[w->sym] || m->syms[w->sym].kind != SK_UNDEF) continue;
+        av_csig *g = &C->sig[w->sym];
+        g->ret = w->ret;
+        g->n = w->nparams;
+        g->ps = w->params;
+        g->variadic = w->variadic;
+        C->hassig[w->sym] = 1;
+    }
+    for (av_fn *f = m->fns; f; f = f->next) {   // from the first call
+        for (i32 i = 0; i < f->nins; i++) {
+            av_ins *in = &f->ins[i];
+            if (in->op != O_CALL) continue;
+            av_value *c = &f->vals[in->a];
+            if (c->kind != V_SYM || c->imm || C->hassig[c->ref] || m->syms[c->ref].kind != SK_UNDEF) continue;
+            av_cfn F = {0};
+            F.C = C; F.m = m; F.f = f;
+            C->sig[c->ref] = av_ccallsig_(&F, in);
+            C->hassig[c->ref] = 1;
+        }
+    }
+    for (i32 i = 0; i < m->nsyms; i++) {   // the rest: data (or a function only named)
+        av_symbol *s = &m->syms[i];
+        if (s->kind == SK_ALIAS) C->hassig[i] = C->hassig[s->alias];
+        else if (!C->hassig[i] && s->kind == SK_UNDEF && s->used) C->hassig[i] = 3;
+    }
+    for (i32 i = 0; i < m->nsyms; i++) {
+        av_symbol *s = &m->syms[i];
+        if (s->kind == SK_ALIAS) C->sig[i] = C->sig[s->alias];
+    }
+}
+
+// ---- data
+
+// A data object's C type: struct avc_d<sym> of byte runs and pointers.
+static void av_cdtype_(av_cout *C, av_data *d)
+{
+    av_module *m = C->m;
+    av_buf *b = &C->types;
+    b32 packed = 0;
+    for (i32 r = 0; r < d->nrels; r++) packed |= d->rels[r].off & 7;
+    if (packed) C->gnu = C->packed = 1;
+    av_fmt_(m, b, "struct %savc_d%d {\n", packed ? "AVC_PACKED " : "", d->sym);
+    iz at = 0;
+    i32 k = 0;
+    for (i32 r = 0; r <= d->nrels; r++) {
+        iz end = r < d->nrels ? d->rels[r].off : d->bytes.len;
+        if (end > at) av_fmt_(m, b, "    unsigned char b%d[%D];\n", k++, (i64)(end - at));
+        if (r == d->nrels) break;
+        av_symbol *t = &m->syms[d->rels[r].sym];
+        if (C->hassig[d->rels[r].sym] == 1 && !d->rels[r].add) av_fmt_(m, b, "    void (*r%d)(void);\n", k++);
+        else av_fmt_(m, b, "    void *r%d;\n", k++);
+        (void)t;
+        at = end + 8;
+    }
+    if (!k) av_cs_(b, C, "    unsigned char b0[1];\n");
+    av_cs_(b, C, "};\n");
+}
+
+// Data d's definition (static data is declared ahead in C, and in C++ in
+// an unnamed namespace, so any order works).
+static void av_cdatadef_(av_cout *C, av_data *d)
+{
+    av_module *m = C->m;
+    av_buf *b = &C->data;
+    av_symbol *s = &m->syms[d->sym];
+    if (C->ddone[d->sym]) return;
+    C->ddone[d->sym] = 1;
+    b32 zero = !d->nonzero && !d->nrels;
+    b32 st = (s->flags & AV_STATIC) != 0;
+    av_cs_(b, C, st ? "AVC_SDEF_BEGIN " : "");
+    if (s->flags & AV_TLS) { av_cs_(b, C, "AVC_TLS "); C->tls = 1; }
+    if ((s->flags & AV_RDONLY) && !zero) av_cs_(b, C, "const ");
+    if (d->align > 8 || (d->align > 1 && !d->nrels)) av_fmt_(m, b, "AVC_ALIGN(%d) ", d->align);
+    av_fmt_(m, b, "struct avc_d%d ", d->sym);
+    av_putstr_(m, b, C->cname[d->sym]);
+    av_cattrs_(C, b, d->sym, 1);
+    if (s->section.len) av_cs_(b, C, " AVC_USED");
+    if (!zero) {
+        av_cs_(b, C, " = {");
+        iz at = 0;
+        i32 k = 0;
+        for (i32 r = 0; r <= d->nrels; r++) {
+            iz end = r < d->nrels ? d->rels[r].off : d->bytes.len;
+            if (end > at) {
+                if (k++) av_put1_(m, b, ',');
+                av_cs_(b, C, "\n    {");
+                for (iz i = at; i < end; i++) {
+                    if (i > at) av_put1_(m, b, ',');
+                    if ((i - at) % 24 == 23) av_cs_(b, C, "\n     ");
+                    av_putdec_(m, b, d->bytes.data[i]);
+                }
+                av_put1_(m, b, '}');
+            }
+            if (r == d->nrels) break;
+            if (k++) av_put1_(m, b, ',');
+            i32 ts = d->rels[r].sym;
+            i64 add = d->rels[r].add;
+            if (C->hassig[ts] == 1 && !add) {
+                av_cs_(b, C, "\n    (void (*)(void))");
+                av_putstr_(m, b, C->cname[ts]);
+            } else {
+                av_cs_(b, C, "\n    (void *)((char *)");
+                if (C->hassig[ts] == 1) av_cs_(b, C, "(void (*)(void))");
+                av_put1_(m, b, '&');
+                av_putstr_(m, b, C->cname[ts]);
+                if (add) av_fmt_(m, b, " + %D", add);
+                av_put1_(m, b, ')');
+            }
+            at = end + 8;
+        }
+        if (!k) av_cs_(b, C, "{0}");
+        av_cs_(b, C, "\n}");
+    }
+    av_cs_(b, C, st ? "; AVC_SDEF_END\n" : ";\n");
+}
+
+// sym's declaration (functions, data, undefined symbols) ahead of use
+static void av_cdecl_(av_cout *C, i32 sym)
+{
+    av_module *m = C->m;
+    av_buf *b = &C->decl;
+    av_symbol *s = &m->syms[sym];
+    i32 k = C->hassig[sym];
+    if (!k || (s->kind == SK_UNDEF && !s->used)) return;
+    if (s->kind == SK_ALIAS) {
+        av_symbol *t = &m->syms[s->alias];
+        C->gnu = 1;
+        if (t->kind != SK_FUNC && t->kind != SK_DATA) {
+            av_merr_(m, "alias %S: %S is not defined in this module", s->name, t->name);
+            return;
+        }
+        if (t->kind == SK_FUNC) {
+            C->sig[sym] = C->sig[s->alias];
+            av_cs_(b, C, (s->flags & AV_STATIC) ? "static " : "extern ");
+            av_symbol save = *s;
+            s->kind = SK_UNDEF;
+            av_cproto_(C, b, sym, 0);
+            *s = save;
+        } else {
+            av_cs_(b, C, (s->flags & AV_STATIC) ? "static " : "extern ");
+            if (t->flags & AV_TLS) av_cs_(b, C, "AVC_TLS ");
+            av_fmt_(m, b, "struct avc_d%d ", s->alias);
+            av_putstr_(m, b, C->cname[sym]);
+        }
+        av_cattrs_(C, b, sym, 0);
+        av_cs_(b, C, " AVC_ALIAS(\"");
+        av_putstr_(m, b, C->cname[s->alias]);
+        av_cs_(b, C, "\");\n");
+        return;
+    }
+    if (sym == C->mainsym && s->kind == SK_FUNC) return;   // (after the extern "C" block)
+    if (k == 1) {
+        if (s->kind != SK_FUNC) av_cs_(b, C, "extern ");
+        av_cproto_(C, b, sym, 0);
+        av_cattrs_(C, b, sym, 0);
+        if (s->kind == SK_FUNC && (s->flags & AV_STATIC)) av_cs_(b, C, " AVC_UNUSED");
+        av_cs_(b, C, ";\n");
+        return;
+    }
+    if (k == 2) {
+        b32 st = (s->flags & AV_STATIC) != 0;
+        av_cs_(b, C, st ? "AVC_SDECL_BEGIN " : "extern ");
+        if (s->flags & AV_TLS) { av_cs_(b, C, "AVC_TLS "); C->tls = 1; }
+        if ((s->flags & AV_RDONLY) && (s->data->nonzero || s->data->nrels)) av_cs_(b, C, "const ");
+        av_fmt_(m, b, "struct avc_d%d ", sym);
+        av_putstr_(m, b, C->cname[sym]);
+        av_cattrs_(C, b, sym, 0);
+        av_cs_(b, C, st ? "; AVC_SDECL_END\n" : ";\n");
+        return;
+    }
+    if (s->flags & AV_STATIC) {
+        av_merr_(m, "static symbol %S is used but never defined", s->name);
+        return;
+    }
+    av_cs_(b, C, "extern ");
+    if (s->flags & AV_TLS) { av_cs_(b, C, "AVC_TLS "); C->tls = 1; }
+    av_cs_(b, C, "unsigned char ");
+    av_putstr_(m, b, C->cname[sym]);
+    av_cs_(b, C, "[]");
+    av_cattrs_(C, b, sym, 0);
+    av_cs_(b, C, ";\n");
+}
+
+static void av_cprelude_(av_cout *C, av_buf *b)
+{
+    av_cs_(b, C,
+        "/* C from anvil (av_object, AV_C): C99 that is also C++11.\n"
+        "   Data layout: LP64, little endian, x87 long double (x86-64 System V). */\n"
+        "#include <stdint.h>\n");
+    if (C->va) av_cs_(b, C, "#include <stdarg.h>\n");
+    av_cs_(b, C,
+        "#if defined(__GNUC__) || defined(__clang__) || defined(__TINYC__)\n"
+        "#define AVC_ATTR(x) __attribute__(x)\n"
+        "#define AVC_CPY(d, s, n) __builtin_memcpy(d, s, n)\n"
+        "#define AVC_MOVE(d, s, n) __builtin_memmove(d, s, n)\n"
+        "#define AVC_ASMNAME(n) __asm__(n)\n"
+        "#define AVC_ALLOCA(n) __builtin_alloca(n)\n"
+        "#else\n"
+        "#define AVC_ATTR(x)\n"
+        "static void avc_move(void *d, const void *s, uint64_t n)\n"
+        "{\n"
+        "    unsigned char *p = (unsigned char *)d;\n"
+        "    const unsigned char *q = (const unsigned char *)s;\n"
+        "    if (p < q) while (n--) *p++ = *q++;\n"
+        "    else while (n--) p[n] = q[n];\n"
+        "}\n"
+        "#define AVC_CPY(d, s, n) avc_move(d, s, n)\n"
+        "#define AVC_MOVE(d, s, n) avc_move(d, s, n)\n"
+        "#ifdef _MSC_VER\n"
+        "#include <malloc.h>\n"
+        "#define AVC_ALLOCA(n) _alloca(n)\n"
+        "#endif\n"
+        "#endif\n"
+        "#if defined(_MSC_VER) && !defined(__clang__)\n"
+        "#define AVC_ALIGN(n) __declspec(align(n))\n"
+        "#define AVC_NOINLINE __declspec(noinline)\n"
+        "#define AVC_TLS __declspec(thread)\n"
+        "#define AVC_TRAP() __debugbreak()\n"
+        "#elif defined(__TINYC__)\n"
+        "#define AVC_ALIGN(n) __attribute__((aligned(n)))\n"
+        "#define AVC_TRAP() __builtin_unreachable()\n"
+        "#define AVC_NOINLINE __attribute__((noinline))\n"
+        "#else\n"
+        "#define AVC_ALIGN(n) AVC_ATTR((aligned(n)))\n"
+        "#define AVC_TLS __thread\n"
+        "#define AVC_NOINLINE __attribute__((noinline))\n"
+        "#define AVC_TRAP() __builtin_trap()\n"
+        "#endif\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "#define AVC_LIBM(f) __builtin_##f\n"
+        "#else\n"
+        "#include <math.h>\n"
+        "#define AVC_LIBM(f) f\n"
+        "#endif\n"
+        "#define AVC_UNUSED AVC_ATTR((unused))\n"
+        "#define AVC_USED AVC_ATTR((used))\n"
+        "#define AVC_WEAK AVC_ATTR((weak))\n"
+        "#define AVC_PACKED AVC_ATTR((packed))\n"
+        "#define AVC_SECTION(s) AVC_ATTR((section(s)))\n"
+        "#define AVC_ALIAS(s) AVC_ATTR((alias(s)))\n"
+        "#ifdef __cplusplus\n"
+        "#define AVC_SDECL_BEGIN namespace { extern\n"
+        "#define AVC_SDECL_END }\n"
+        "#define AVC_SDEF_BEGIN namespace {\n"
+        "#define AVC_SDEF_END }\n"
+        "#else\n"
+        "#define AVC_SDECL_BEGIN static\n"
+        "#define AVC_SDECL_END\n"
+        "#define AVC_SDEF_BEGIN static\n"
+        "#define AVC_SDEF_END\n"
+        "#endif\n"
+        "typedef char avc_lp64[sizeof(void *) == 8 && sizeof(uint64_t) == 8 ? 1 : -1];\n"
+        "#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+        "#error \"anvil's C output is for little-endian machines\"\n"
+        "#endif\n"
+        "#if defined(__clang__)\n"
+        "#pragma clang diagnostic ignored \"-Wincompatible-library-redeclaration\"\n"
+        "#pragma clang diagnostic ignored \"-Wunknown-warning-option\"\n"
+        "#pragma clang diagnostic ignored \"-Winfinite-recursion\"\n"
+        "#pragma clang diagnostic ignored \"-Wframe-address\"\n"
+        "#pragma clang diagnostic ignored \"-Wbuiltin-requires-header\"\n"
+        "#elif defined(__GNUC__)\n"
+        "#pragma GCC diagnostic ignored \"-Wpragmas\"\n"
+        "#pragma GCC diagnostic ignored \"-Wbuiltin-declaration-mismatch\"\n"
+        "#pragma GCC diagnostic ignored \"-Winfinite-recursion\"\n"
+        "#pragma GCC diagnostic ignored \"-Wframe-address\"\n"
+        "#endif\n");
+    if (C->gnu || C->weak || C->tls) av_cs_(b, C,
+        "#if !defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__)\n"
+        "#error \"this module needs GNU C (weak symbols, aliases, sections, asm labels or packed data)\"\n"
+        "#endif\n");
+    if (C->tls) av_cs_(b, C, "#ifdef __TINYC__\n#error \"tcc has no thread-local storage\"\n#endif\n");
+    if (C->alloca_) av_cs_(b, C, "#ifndef AVC_ALLOCA\n#error \"this module needs alloca\"\n#endif\n");
+}
+
+static av_str av_cobj_(av_module *m)
+{
+    av_str none = {0, 0};
+    // lowering and optimizing change the module itself: its home arena
+    av_arena *outa = m->arena;
+    m->arena = m->home;
+    m->inplace = 1;
+    for (av_fn *f = m->errors ? 0 : m->fns; f; f = f->next) {
+        if (f->nctl) av_merr_(m, "%S: a structured construct is never closed with av_end", m->syms[f->sym].name);
+        b32 vec = f->hasvec || av_isvec_(f->ret);
+        for (i32 v = 1; v < f->nvals && !vec; v++) vec = av_isvec_(f->vals[v].type);
+        if (vec) av_merr_(m, "%S: vector values and av_x86 are only for x86-64 Linux", m->syms[f->sym].name);
+        if (f->has128) {
+            f->has128 = 0;
+            av_lower128_(f);
+        }
+    }
+    if (m->opt && !m->errors) av_optall_(m);
+    m->inplace = 0;
+    m->arena = outa;
+    if (m->errors) return none;
+    av_cout C = {0};
+    C.m = m;
+    C.tdone = NEW(m, m->ntypes + 1, u8);
+    C.tld = NEW(m, m->ntypes + 1, u8);
+    C.tst = NEW(m, m->ntypes + 1, u8);
+    C.ddone = NEW(m, m->nsyms + 1, u8);
+    av_cnames_(&C);
+    av_csigs_(&C);
+    if (m->errors) return none;
+    // types of signatures and data first; declarations; data; code
+    for (av_data *d = m->datas; d; d = d->next) av_cdtype_(&C, d);
+    for (i32 i = 0; i < m->nsyms; i++) av_cdecl_(&C, i);
+    for (av_data *d = m->datas; d; d = d->next) av_cdatadef_(&C, d);
+    for (av_fn *f = m->fns; f; f = f->next) {
+        if (m->syms[f->sym].fn != f) continue;   // detached
+        iz at = C.code.len;
+        av_cgenfn_(&C, f);
+        if (f->sym == C.mainsym) {   // main: after the extern "C" block
+            av_put_(m, &C.tail, C.code.data + at, C.code.len - at);
+            C.code.len = at;
+        }
+    }
+    if (m->errors) return none;
+    av_buf out = {0};
+    av_buf help = {0};
+    av_chelpers_(&C, &help);
+    av_cprelude_(&C, &out);
+    av_cs_(&out, &C, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    if (C.cld) av_cs_(&out, &C, "#if defined(__GNUC__) || defined(__clang__)\ntypedef __complex__ long double avc_cld;\n"
+                                "#else\n#error \"complex long double needs GCC or clang\"\n#endif\n");
+    av_put_(m, &out, C.types.data, C.types.len);
+    if (C.types.len) av_put1_(m, &out, '\n');
+    av_put_(m, &out, help.data, help.len);
+    if (help.len) av_put1_(m, &out, '\n');
+    av_put_(m, &out, C.decl.data, C.decl.len);
+    if (C.decl.len) av_put1_(m, &out, '\n');
+    av_put_(m, &out, C.data.data, C.data.len);
+    if (C.data.len) av_put1_(m, &out, '\n');
+    av_put_(m, &out, C.code.data, C.code.len);
+    av_cs_(&out, &C, "#ifdef __cplusplus\n}\n#endif\n");
+    if (C.tail.len) {
+        av_put1_(m, &out, '\n');
+        av_put_(m, &out, C.tail.data, C.tail.len);
+    }
     return av_bufstr_(m, &out);
 }
 
