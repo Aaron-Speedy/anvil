@@ -39,10 +39,13 @@ later they are in libc, older systems need `-ldl -lpthread`.
 
 ### avcc
 
-avcc needs [cparse](../cparse) checked out next to anvil (it includes
-`../../cparse/cparse.h` from `cc/`), or the path given with
-`-DAVCC_CPARSE='"path/cparse.h"'`:
+avcc needs [cparse](https://github.com/Aaron-Speedy/cparse) 1.1.0
+checked out next to anvil (it includes `../../cparse/cparse.h` from
+`cc/`), or the path given with `-DAVCC_CPARSE='"path/cparse.h"'`:
 
+    git clone https://github.com/Aaron-Speedy/anvil
+    git clone --branch v1.1.0 https://github.com/Aaron-Speedy/cparse
+    cd anvil
     cc -O2 -o avcc cc/avcc.c -lm
     ./avcc -O2 -o prog main.c util.c
     ./avcc -run prog.c arg1 arg2
@@ -302,8 +305,9 @@ and leaves out the frame pointer where nothing needs it. See
 
 ## A C compiler
 
-`cc/avcc.c` is a C compiler made of [cparse](../cparse) as the front end
-and anvil as the back end, to show what the API takes. It compiles with
+`cc/avcc.c` is a C compiler made of
+[cparse](https://github.com/Aaron-Speedy/cparse) as the front end and
+anvil as the back end, to show what the API takes. It compiles with
 system headers and gcc-like flags, to objects, executables, shared
 libraries, or straight into memory with `-run`:
 
