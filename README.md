@@ -395,3 +395,7 @@ They run under node, wasmtime or a browser's WASI shim:
   itself: it keeps `.L` local symbols only with `as -L`, may add its own
   `.note.gnu.property`, and may compress debug sections. Compressed debug
   sections in the input are left out.
+
+## License
+
+anvil is in the public domain (the Unlicense; see `UNLICENSE`).
