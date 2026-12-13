@@ -8,6 +8,14 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- Programs in parts (`docs/parts.md`): `av_part`, `av_partfn`,
+  `av_partbytes`, `av_partmanifest`. A part is a module with its own
+  target; functions placed on other parts are left out, shared ones go
+  where they are used, and calls across parts go only through boundary
+  functions, for which anvil writes the stubs (to the host's
+  `av_part_post` and `av_part_call`) and the receiver (`av_part_recv`),
+  in a versioned byte encoding. avcc `-part server|client` and
+  `-manifest`; `parts/parts.h` and `parts/parts.js`; `examples/parts`.
 - wasm32 `av_link` links relocatable wasm objects and ar archives of them
   (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
   does: symbols resolved across them, data, the function table, globals

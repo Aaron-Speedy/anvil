@@ -579,14 +579,14 @@ int main(int argc, char **argv)
     e = build(&a, 1, BAD_DATA);
     CHECK(!av_link(&a, e, &lo).data && strstr(errs(e), "c_tab holds the address of s_total, which runs on part server"),
           "data across:\n%s", errs(e));
-    {   // a boundary function placed here but not defined; a bytes result
+    {   // a bytes result; a boundary function defined in another object is no error
         av_module *q = av_new(&a);
         av_part(q, AV_S("server"), AV_PART_HOME);
-        av_partfn(q, AV_S("nowhere"), AV_S("server"), AV_PART_BOUNDARY);
+        av_partfn(q, AV_S("elsewhere"), AV_S("server"), AV_PART_BOUNDARY);
         av_partfn(q, AV_S("give"), AV_S("server"), AV_PART_BOUNDARY);
         av_fn *f = av_func(q, AV_S("give"), av_partbytes(q));
         av_ret(f, av_load(f, av_partbytes(q), av_local(f, av_partbytes(q))));
-        CHECK(!av_object(&a, q).data && strstr(errs(q), "nowhere: a boundary function placed on part server is not defined in it")
+        CHECK(!av_object(&a, q).data && !strstr(errs(q), "elsewhere")
               && strstr(errs(q), "give: the result is bytes inside an aggregate or as a result"), "%s", errs(q));
     }
     av_freechain(&a);

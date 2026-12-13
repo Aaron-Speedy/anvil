@@ -30587,9 +30587,6 @@ static b32 av_partsresolve_(av_module *m)
         if (plc[s] >= 0 && k != SK_FUNC && k != SK_UNDEF) {
             av_merr_(m, "%S is placed on a part (av_partfn) but is not a function", m->syms[s].name);
         }
-        if (plc[s] == 0 && bnd[s] && k != SK_FUNC) {
-            av_merr_(m, "%S: a boundary function placed on part %S is not defined in it", m->syms[s].name, P->self);
-        }
         b32 root = k != SK_UNDEF && (plc[s] == 0 || (P->home && plc[s] < 0));
         if (root) { kept[s] = 1; work[nw++] = s; }
     }
@@ -30648,7 +30645,7 @@ static b32 av_partsresolve_(av_module *m)
     // the boundary functions: their signatures, checked; kept from definitions about to go
     for (i32 i = 0; i < P->nfns; i++) {
         i32 s = P->fns[i].sym;
-        if (!P->fns[i].boundary) continue;
+        if (!P->fns[i].boundary || (plc[s] == 0 && m->syms[s].kind != SK_FUNC)) continue;   // (defined in another object)
         av_pwinfo I;
         char const *why = 0;
         i32 arg = 0;
@@ -30723,7 +30720,7 @@ static b32 av_partsresolve_(av_module *m)
     b32 stubs = 0, recv = 0;
     for (i32 i = 0; i < P->nfns; i++) {
         i32 s = P->fns[i].sym;
-        if (!P->fns[i].boundary) continue;
+        if (!P->fns[i].boundary || (plc[s] == 0 && m->syms[s].kind != SK_FUNC)) continue;   // (defined in another object)
         av_pwinfo I;
         char const *why = 0;
         i32 arg = 0;
@@ -30731,7 +30728,7 @@ static b32 av_partsresolve_(av_module *m)
             if (!av_pinfo_(m, s, &I, &why, &arg)) continue;
             av_pstub_(m, s, &I);
             stubs = 1;
-        } else if (plc[s] == 0) {
+        } else if (plc[s] == 0 && m->syms[s].kind == SK_FUNC) {
             av_pinfo_(m, s, &I, &why, &arg);
             av_buf b = {0};
             av_fmt_(m, &b, "av_part_h.%S", m->syms[s].name);
