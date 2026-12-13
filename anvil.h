@@ -30154,6 +30154,14 @@ typedef struct {
 } av_llfn;
 
 static void av_lls_(av_buf *b, av_module *m, char const *s) { av_putstr_(m, b, av_cstr_(s)); }
+// a buffer's text, NUL-terminated past its end (its length unchanged: it can grow on)
+static av_str av_llbs_(av_module *m, av_buf *b)
+{
+    av_put1_(m, b, 0);
+    b->len--;
+    av_str r = {(char *)b->data, b->len};
+    return r;
+}
 
 static void av_llerr_(av_llout *L, av_fn *f, char const *what)
 {
@@ -30168,7 +30176,7 @@ static av_str av_llstr_(av_module *m, char const *fmt, ...)
     va_start(ap, fmt);
     av_vfmt_(m, &b, fmt, ap);
     va_end(ap);
-    return av_bufstr_(m, &b);
+    return av_llbs_(m, &b);
 }
 
 // A string constant's characters (c"..." and metadata strings): \XX escapes
@@ -30202,7 +30210,7 @@ static av_str av_llgname_(av_module *m, av_str s)
         av_llesc_(m, &b, (u8 const *)s.data, s.len);
         av_put1_(m, &b, '"');
     }
-    return av_bufstr_(m, &b);
+    return av_llbs_(m, &b);
 }
 
 static void av_llintr_(av_llout *L, char const *decl)
@@ -30260,7 +30268,7 @@ static void av_llabi_(av_llout *L, av_type ret, i32 n, av_type const *ps, av_lla
                 for (i32 k = 0; k < c.n; k++) av_fmt_(m, &b, k ? ", %s" : "%s", e);
                 av_lls_(&b, m, " }");
                 ra->kind = LA_COERCE;
-                ra->ty = (char const *)av_bufstr_(m, &b).data;
+                ra->ty = (char const *)av_llbs_(m, &b).data;
             } else {
                 ra->kind = LA_COERCE;
                 ra->ty = c.n == 1 ? "i64" : c.al16 ? "i128" : "[2 x i64]";
@@ -30442,7 +30450,7 @@ static av_str av_llfconst_(av_module *m, i32 r, u64 bits, u16 se)
         av_lls_(&b, m, "0x");
         for (i32 k = 60; k >= 0; k -= 4) av_put1_(m, &b, "0123456789ABCDEF"[(bits >> k) & 15]);
     }
-    return av_bufstr_(m, &b);
+    return av_llbs_(m, &b);
 }
 
 // An integer k as a float constant of representation r (exactly for F80)
@@ -31021,18 +31029,18 @@ static void av_llcall_(av_llfn *F, av_ins *in)
         av_lls_(&tys, m, tys.len ? ", ..." : "...");
     }
     char const *rty = ra.kind == LA_DIRECT || ra.kind == LA_COERCE ? ra.ty : "void";
-    av_str fty = av_llstr_(m, "%s (%S)", rty, av_bufstr_(m, &tys));
+    av_str fty = av_llstr_(m, "%s (%S)", rty, av_llbs_(m, &tys));
     if (direct && !L->isfn[c->ref]) {
         L->isfn[c->ref] = 1;
-        L->callty[c->ref] = av_llstr_(m, "%s %S(%S)", rty, L->name[c->ref], av_bufstr_(m, &tys));
+        L->callty[c->ref] = av_llstr_(m, "%s %S(%S)", rty, L->name[c->ref], av_llbs_(m, &tys));
     }
     b32 twice = direct && av_llreturnstwice_(m->syms[c->ref].name);
     av_str r = {0, 0};
     if (*rty != 'v') {
         r = av_lltmp_(F);
-        av_lli_(F, "%S = %scall %S %S(%S)%s", r, F->frame ? "notail " : "", fty, callee, av_bufstr_(m, &args), twice ? " returns_twice" : "");
+        av_lli_(F, "%S = %scall %S %S(%S)%s", r, F->frame ? "notail " : "", fty, callee, av_llbs_(m, &args), twice ? " returns_twice" : "");
     } else {
-        av_lli_(F, "%scall %S %S(%S)%s", F->frame ? "notail " : "", fty, callee, av_bufstr_(m, &args), twice ? " returns_twice" : "");
+        av_lli_(F, "%scall %S %S(%S)%s", F->frame ? "notail " : "", fty, callee, av_llbs_(m, &args), twice ? " returns_twice" : "");
     }
     if (!in->dst) return;
     if (ra.kind == LA_DIRECT) {
@@ -31272,7 +31280,7 @@ static av_str av_llasmtext_(av_module *m, av_str s)
         if (c == '$') { av_lls_(&b, m, "$$"); continue; }
         av_llesc_(m, &b, &c, 1);
     }
-    return av_bufstr_(m, &b);
+    return av_llbs_(m, &b);
 }
 
 static b32 av_llasmmem_(av_str c)
@@ -31407,7 +31415,7 @@ static void av_llasm_(av_llfn *F, av_ins *in, i32 at)
     #undef CSEP
     #undef ASEP
     av_str text = av_llasmtext_(m, r->text);
-    av_str ty = nret == 0 ? S("void") : nret == 1 ? av_cstr_(rt1) : av_llstr_(m, "{ %S }", av_bufstr_(m, &rty));
+    av_str ty = nret == 0 ? S("void") : nret == 1 ? av_cstr_(rt1) : av_llstr_(m, "{ %S }", av_llbs_(m, &rty));
     if (r->nlabels) {   // asm goto: callbr, to the switch's labels after it
         i32 sw = -1;
         for (i32 k = at + 1; k < f->nins && sw < 0; k++) {
@@ -31420,14 +31428,14 @@ static void av_llasm_(av_llfn *F, av_ins *in, i32 at)
         av_buf lb = {0};
         i64 nc = f->pool[s->imm];
         for (i64 k = 0; k < nc; k++) av_fmt_(m, &lb, "%slabel %%L%D", k ? ", " : "", f->pool[s->imm + 2 + 2*k]);
-        av_lli_(F, "callbr void asm sideeffect \"%S\", \"%S\"(%S) to label %%L%d [%S]", text, av_bufstr_(m, &cons),
-               av_bufstr_(m, &args), s->b, av_bufstr_(m, &lb));
+        av_lli_(F, "callbr void asm sideeffect \"%S\", \"%S\"(%S) to label %%L%d [%S]", text, av_llbs_(m, &cons),
+               av_llbs_(m, &args), s->b, av_llbs_(m, &lb));
         F->open = 0;
         return;
     }
     av_str res = nret ? av_lltmp_(F) : S("");
-    if (nret) av_lli_(F, "%S = call %S asm sideeffect \"%S\", \"%S\"(%S)", res, ty, text, av_bufstr_(m, &cons), av_bufstr_(m, &args));
-    else av_lli_(F, "call void asm sideeffect \"%S\", \"%S\"(%S)", text, av_bufstr_(m, &cons), av_bufstr_(m, &args));
+    if (nret) av_lli_(F, "%S = call %S asm sideeffect \"%S\", \"%S\"(%S)", res, ty, text, av_llbs_(m, &cons), av_llbs_(m, &args));
+    else av_lli_(F, "call void asm sideeffect \"%S\", \"%S\"(%S)", text, av_llbs_(m, &cons), av_llbs_(m, &args));
     i32 k = 0;
     for (i32 i = 0; i < r->nout; i++) {
         if (!outty[i]) continue;
@@ -31461,7 +31469,7 @@ static av_str av_llmstr_(av_module *m, av_str s)   // a metadata string's text
     av_put1_(m, &b, '"');
     av_llesc_(m, &b, (u8 const *)s.data, s.len);
     av_put1_(m, &b, '"');
-    return av_bufstr_(m, &b);
+    return av_llbs_(m, &b);
 }
 
 // The node for anvil type t, as the debugger shows a value with no debug
@@ -31485,7 +31493,7 @@ static i32 av_lltydi_(av_llout *L, av_type t)
         av_buf el = {0};
         for (i32 k = 0; k < ti->nfields; k++) av_fmt_(m, &el, k ? ", !%d" : "!%d", fm[k]);
         av_llmeta_(L, id, "distinct !DICompositeType(tag: %s, size: %D, elements: !{%S})",
-                  ti->kind == TK_STRUCT ? "DW_TAG_structure_type" : "DW_TAG_union_type", ti->size * 8, av_bufstr_(m, &el));
+                  ti->kind == TK_STRUCT ? "DW_TAG_structure_type" : "DW_TAG_union_type", ti->size * 8, av_llbs_(m, &el));
         for (i32 k = 0; k < ti->nfields; k++) {
             av_type ft = ti->ftype[k];
             i32 fd = av_lltydi_(L, ft);
@@ -31556,7 +31564,7 @@ static i32 av_lldtdi_(av_llout *L, av_dtype d)
         av_buf nm = {0};
         if (t->name.len) av_fmt_(m, &nm, "name: %S, ", av_llmstr_(m, t->name));
         av_llmeta_(L, id, "distinct !DICompositeType(tag: %s, %Ssize: %D, elements: !{%S})",
-                  t->isunion ? "DW_TAG_union_type" : "DW_TAG_structure_type", av_bufstr_(m, &nm), t->count * 8, av_bufstr_(m, &el));
+                  t->isunion ? "DW_TAG_union_type" : "DW_TAG_structure_type", av_llbs_(m, &nm), t->count * 8, av_llbs_(m, &el));
         for (i32 k = 0; k < t->nfields; k++) {
             av_dtfield *fl = &t->fields[k];
             i32 b = av_lldtdi_(L, fl->dt);
@@ -31564,11 +31572,11 @@ static i32 av_lldtdi_(av_llout *L, av_dtype d)
             if (fl->name.len) av_fmt_(m, &nf, "name: %S, ", av_llmstr_(m, fl->name));
             if (fl->bits) {
                 av_llmeta_(L, fm[k], "!DIDerivedType(tag: DW_TAG_member, %Sscope: !%d, baseType: !%d, size: %d, offset: %D, "
-                          "flags: DIFlagBitField, extraData: i64 %D)", av_bufstr_(m, &nf), id, b, fl->bits,
+                          "flags: DIFlagBitField, extraData: i64 %D)", av_llbs_(m, &nf), id, b, fl->bits,
                           fl->off * 8 + fl->boff, fl->off * 8);
             } else {
                 av_llmeta_(L, fm[k], "!DIDerivedType(tag: DW_TAG_member, %Sscope: !%d, baseType: !%d, size: %D, offset: %D)",
-                          av_bufstr_(m, &nf), id, b, av_lldtsize_(m, fl->dt) * 8, fl->off * 8);
+                          av_llbs_(m, &nf), id, b, av_lldtsize_(m, fl->dt) * 8, fl->off * 8);
             }
         }
     } break;
@@ -31640,7 +31648,7 @@ static void av_llgenfn_(av_llout *L, av_fn *f)
         if (rd) av_fmt_(m, &tl, "!%d", rd);
         else av_lls_(&tl, m, "null");
         for (i32 k = 0; k < np; k++) av_fmt_(m, &tl, ", !%d", av_llvardi_(L, f, pv[k], f->vals[pv[k]].type));
-        av_llmeta_(L, st, "!DISubroutineType(types: !{%S})", av_bufstr_(m, &tl));
+        av_llmeta_(L, st, "!DISubroutineType(types: !{%S})", av_llbs_(m, &tl));
         av_llmeta_(L, F.sp, "distinct !DISubprogram(name: %S, scope: !%d, file: !%d, line: %d, type: !%d, scopeLine: %d, "
                   "flags: DIFlagPrototyped, spFlags: DISPFlagDefinition%s%s, unit: !%d, retainedNodes: !%d)",
                   av_llmstr_(m, sym->name), dfile, dfile, dline, st, dline, sym->flags & AV_STATIC ? " | DISPFlagLocalToUnit" : "",
@@ -31777,7 +31785,7 @@ static void av_llgenfn_(av_llout *L, av_fn *f)
                 if (r == LR_I32) c = (i32)(u32)(u64)c;
                 av_fmt_(m, &cs, " %s %D, label %%L%D", av_llrty_[r], c, f->pool[in->imm + 2 + 2*k]);
             }
-            av_lli_(&F, "switch %s %S, label %%L%d [%S ]", av_llrty_[r], v, in->b, av_bufstr_(m, &cs));
+            av_lli_(&F, "switch %s %S, label %%L%d [%S ]", av_llrty_[r], v, in->b, av_llbs_(m, &cs));
             F.open = 0;
         } break;
         case O_RET: {
@@ -31998,7 +32006,7 @@ static void av_lldata_(av_llout *L, av_data *d)
         av_lls_(&init, m, " }>");
     }
     av_fmt_(m, b, "%S = %s%s%s %S %S", L->name[d->sym], av_lllink_(s), s->flags & AV_TLS ? "thread_local " : "",
-            s->flags & AV_RDONLY ? "constant" : "global", av_bufstr_(m, &ty), av_bufstr_(m, &init));
+            s->flags & AV_RDONLY ? "constant" : "global", av_llbs_(m, &ty), av_llbs_(m, &init));
     if (s->section.len) {
         av_lls_(b, m, ", section ");
         av_putstr_(m, b, av_llmstr_(m, s->section));
@@ -32078,7 +32086,7 @@ static av_str av_llvmobj_(av_module *m)
         if (m->syms[d->sym].section.len) av_fmt_(m, &kept, "%sptr %S", n++ ? ", " : "", L.name[d->sym]);
     }
     if (n) {
-        av_fmt_(m, &L.data, "@llvm.compiler.used = appending global [%d x ptr] [%S], section \"llvm.metadata\"\n", n, av_bufstr_(m, &kept));
+        av_fmt_(m, &L.data, "@llvm.compiler.used = appending global [%d x ptr] [%S], section \"llvm.metadata\"\n", n, av_llbs_(m, &kept));
     }
     // what the module uses and does not define, and aliases
     for (i32 i = 0; i < m->nsyms; i++) {
@@ -32119,12 +32127,12 @@ static av_str av_llvmobj_(av_module *m)
         av_fmt_(m, &out, "!llvm.module.flags = !{!%d, !%d}\n", f1, f2);
         av_fmt_(m, &out, "!%d = distinct !DICompileUnit(language: DW_LANG_C99, file: !%d, producer: \"anvil %s\", "
                 "isOptimized: %s, runtimeVersion: 0, emissionKind: FullDebug%s%S%s)\n", L.cu, L.file[0], ANVIL_VERSION,
-                m->opt ? "true" : "false", L.gvlist.len ? ", globals: !{" : "", av_bufstr_(m, &L.gvlist), L.gvlist.len ? "}" : "");
+                m->opt ? "true" : "false", L.gvlist.len ? ", globals: !{" : "", av_llbs_(m, &L.gvlist), L.gvlist.len ? "}" : "");
         av_fmt_(m, &out, "!%d = !{i32 7, !\"Dwarf Version\", i32 4}\n", f1);
         av_fmt_(m, &out, "!%d = !{i32 2, !\"Debug Info Version\", i32 3}\n", f2);
         av_put_(m, &out, L.meta.data, L.meta.len);
     }
-    return av_bufstr_(m, &out);
+    return av_llbs_(m, &out);
 }
 
 // ----------------------------------------------------------------------

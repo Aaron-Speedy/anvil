@@ -2,11 +2,11 @@
 # The LLVM target (AV_LLVM, AV_LLVM_AARCH64): tests/llvm.sh AVCC [quick]
 # Needs opt and clang (lli, gdb, qemu-aarch64-static: their parts are
 # skipped without them).
-# - each cc/tests/lang/*.c through avcc -target llvm -S at -O0 and -O2:
-#   opt -passes=verify, then clang -O0 and -O2, run: output equal to gcc's
-#   (NAME.out for avcc-only tests). A test that needs what the target
-#   lacks (vectors, x86 intrinsics, __builtin_setjmp) is counted as
-#   skipped when avcc says so. By design: hasbuiltin is skipped (it lists
+# - each cc/tests/lang/*.c through avcc -target llvm -S at -O0 and at
+#   -O2 -g: opt -passes=verify, then clang -O0 and -O2, run: output equal
+#   to gcc's (NAME.out for avcc-only tests). A test that needs what the
+#   target lacks (vectors, x86 intrinsics, __builtin_setjmp) is counted
+#   as skipped when avcc says so. By design: hasbuiltin is skipped (it lists
 #   the x86 target's builtins, those the LLVM target lacks among them), and
 #   unwind and vector run at clang -O0 only (unwind counts frames, and at
 #   -O2 LLVM makes a tail call a jump, as for clang's own C; vector prints
@@ -46,7 +46,7 @@ for f in *.c; do
     fi
     r=""
     for o in 0 2; do
-        if ! $AVCC -target llvm -O$o -S -o $T/$n.ll $f 2> $T/err; then
+        if ! $AVCC -target llvm -O$o $([ $o = 2 ] && echo -g) -S -o $T/$n.ll $f 2> $T/err; then
             if grep -q "not supported" $T/err; then r=skip; break; fi
             r="$r O$o:avcc"; head -3 $T/err; continue
         fi
