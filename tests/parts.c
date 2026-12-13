@@ -435,7 +435,9 @@ int main(int argc, char **argv)
     }
     CHECK(strstr(ms.data, "\"name\": \"s_note\", \"part\": \"server\", \"kind\": \"post\"") != 0, "post kind");
     CHECK(!strstr(ms.data, "s_secret") && !strstr(ms.data, "s_total"), "non-boundary functions in the manifest");
-    av_writefile(strcat(strcpy((char[512]){0}, dir), "/parts.json"), mc, 0);
+    char mpath[512];
+    snprintf(mpath, sizeof mpath, "%s/parts.json", dir);
+    av_writefile(mpath, mc, 0);
 
     av_linkopts lo = {0};
     lo.shared = 1;
