@@ -7,7 +7,8 @@
 # built by avcc -target jvm at -O0 and -O2 and run by java -Xverify:all,
 # their output compared with gcc -m32's (ILP32 as the JVM's C, SSE math)
 # or NAME.out; one built with -g, its LineNumberTable and
-# LocalVariableTable checked with javap. Needs java, javac and javap
+# LocalVariableTable checked with javap; files (tests/jvmfiles.c) as
+# gcc's build has them. Needs java, javac and javap
 # (OpenJDK); skips without them.
 cd "$(dirname "$0")/.." || exit 1
 AVCC=${1:-$PWD/avcc}
@@ -74,6 +75,12 @@ if $AVCC -g -target jvm -O0 -c -o $T/dbg.class $T/dbg.c && javap -l -p $T/dbg.cl
    grep -q "line 3: " $T/l && grep -q "x   I" $T/l && grep -q "y   I" $T/l && grep -q "total   I" $T/l &&
    javap -v $T/dbg.class | grep -q 'SourceFile: "dbg.c"'; then pass=$((pass+1))
 else note "debug information: $(head -c 300 $T/l)"; fi
+# files: stdio and POSIX I/O in a scratch directory, against gcc's build
+mkdir -p $T/fg $T/fj
+if gcc -w -o $T/fg/g tests/jvmfiles.c && (cd $T/fg && ./g) > $T/want 2>&1 &&
+   $AVCC -target jvm -O1 -o $T/fj/f.jar tests/jvmfiles.c && (cd $T/fj && $J -jar f.jar) > $T/got 2>&1 &&
+   cmp -s $T/want $T/got && [ -z "$(ls $T/fj | grep -v f.jar)" ]; then pass=$((pass+1))
+else note "files: $(diff $T/want $T/got | head -5)"; fi
 rm -rf $T
 echo "jvm tests: $pass passed ($lang language), $fail failed"
 [ $fail = 0 ]

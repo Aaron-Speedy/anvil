@@ -34469,6 +34469,8 @@ static i32 av_jlspec_(av_jld *L, av_str key, av_str cls, av_str name, av_str des
 static char const *const av_jrtfns_[][2] = {
     {"__jvm_write", "(III)I"}, {"__jvm_read", "(III)I"}, {"__jvm_exit", "(I)V"},
     {"__jvm_nanotime", "()J"}, {"__jvm_millis", "()J"}, {"__jvm_strtod", "(II)D"}, {"__jvm_memmove", "(III)V"},
+    {"__jvm_open", "(III)I"}, {"__jvm_close", "(I)I"}, {"__jvm_seek", "(IJI)J"}, {"__jvm_remove", "(II)I"},
+    {"__jvm_rename", "(IIII)I"},
     {"fmod", "(DD)D"}, {"fmodf", "(FF)F"},
 };
 static char const *const av_jmath_[][2] = {
@@ -34671,6 +34673,7 @@ static void av_jmbegin_(av_jasm *a, av_jcls *c, char const *params)
         else if (*p == 'M') av_jlocal_(a, 'L', av_jclass_(c, S("[J")));
         else if (*p == 'S') av_jlocal_(a, 'L', av_jclass_(c, S("[Ljava/lang/String;")));
         else if (*p == 's') av_jlocal_(a, 'L', av_jclass_(c, S("java/lang/String")));
+        else if (*p == 'R') av_jlocal_(a, 'L', av_jclass_(c, S("java/io/RandomAccessFile")));
         else av_jlocal_(a, (u8)*p, 0);
     }
 }
@@ -35039,19 +35042,91 @@ static void av_jmaccess_(av_jmc *M)
     av_jmend_(c, a, "getString", "(I)Ljava/lang/String;", 1);
 }
 
+// Files (__jvm_open and the rest): java.io.RandomAccessFile objects in the
+// main class's fd$ (256, made by the first open); descriptor k is
+// fd$[k], 0 to 2 the standard streams. An exception is a result of -1.
+#define AV_JRAF "java/io/RandomAccessFile"
+static void av_jfieldadd_(av_jcls *c, u16 flags, av_str name, av_str desc);
+static b32 av_jmfiles_(av_jld *L)   // whether the program opens files
+{
+    for (i32 i = 0; i < L->nspec; i++) {
+        av_jent *e = &L->ents[L->specent[i]];
+        if (av_eq_(e->cls, L->main) && av_eq_(e->name, S("__jvm_open"))) return 1;
+    }
+    return 0;
+}
+static void av_jmstr_(av_jmc *M, av_jasm *a, i32 p, i32 n)   // new String(rd$(p, n), "UTF-8")
+{
+    av_jcls *c = M->c;
+    i32 sc = av_jclass_(c, S("java/lang/String"));
+    av_jo2_(a, 0xbb, sc); av_jstack_(a, 1); av_jo_(a, 0x59);
+    av_jload_(a, 'I', p); av_jload_(a, 'I', n); av_jmcall_(M, a, "rd$", "(II)[B");
+    av_jo2_(a, 0x13, av_jref1_(c, JC_STRING, av_jutf8_(c, S("UTF-8"), 1)));
+    av_jcall_(a, 0xb7, av_jmref_(c, sc, S("<init>"), S("([BLjava/lang/String;)V")), S("([BLjava/lang/String;)V"));
+}
+static void av_jmfile_(av_jmc *M, av_jasm *a, i32 p, i32 n)   // new File(that string)
+{
+    i32 fc = av_jclass_(M->c, S("java/io/File"));
+    av_jo2_(a, 0xbb, fc); av_jstack_(a, 1); av_jo_(a, 0x59);
+    av_jmstr_(M, a, p, n);
+    av_jcall_(a, 0xb7, av_jmref_(M->c, fc, S("<init>"), S("(Ljava/lang/String;)V")), S("(Ljava/lang/String;)V"));
+}
+static void av_jmfd_(av_jmc *M, av_jasm *a, i32 fd, i32 r, i32 bad)   // local r = fd$[fd], else to bad
+{
+    char const *fdd = "[L" AV_JRAF ";";
+    av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jbr_(a, 0xc6, bad);
+    av_jload_(a, 'I', fd); av_jbr_(a, 0x9b, bad);
+    av_jload_(a, 'I', fd); av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jo_(a, 0xbe); av_jbr_(a, 0xa2, bad);
+    av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jload_(a, 'I', fd); av_jo_(a, 0x32); av_jstore_(a, 'L', r);
+    av_jload_(a, 'L', r); av_jbr_(a, 0xc6, bad);
+}
+// An exception table entry: [from, to) to label x, catching java.lang.Exception
+static void av_jmcatch_(av_jasm *a, av_buf *h, i32 from, i32 to, i32 x)
+{
+    av_jbe_(a->m, h, (u64)from, 2);
+    av_jbe_(a->m, h, (u64)to, 2);
+    av_jbe_(a->m, h, (u64)a->lbl[x], 2);
+    av_jbe_(a->m, h, (u64)av_jclass_(a->c, S("java/lang/Exception")), 2);
+}
+static void av_jmret_(av_jasm *a, i32 v, u8 t)   // return constant v
+{
+    if (t == 'J') { av_jlconst_(a, v); av_jo_(a, 0xad); }
+    else { av_jiconst_(a, v); av_jo_(a, 0xac); }
+}
+
 // The default host imports and fmod, as the code calls them.
 static void av_jmrtfns_(av_jmc *M)
 {
     av_jld *L = M->L;
     av_jcls *c = M->c;
     av_jasm A, *a = &A;
+    b32 files = av_jmfiles_(L);
+    i32 exc = av_jclass_(c, S("java/lang/Exception"));
+    char const *fdd = "[L" AV_JRAF ";";
+    if (files) av_jfieldadd_(c, 0x0009, S("fd$"), av_cstr_(fdd));
     for (i32 i = 0; i < L->nspec; i++) {
         av_jent *e = &L->ents[L->specent[i]];
         if (!av_eq_(e->cls, L->main)) continue;
         av_str n = e->name;
-        if (av_eq_(n, S("__jvm_write"))) {   // (fd, p, n): System.out or System.err
-            av_jmbegin_(a, c, "III");
+        av_buf h = {0};
+        if (av_eq_(n, S("__jvm_write"))) {   // (fd, p, n): System.out or System.err, or a file
+            av_jmbegin_(a, c, files ? "IIIR" : "III");
             i32 out = av_jnewlbl_(a, 0, 0), w = av_jnewlbl_(a, 'L', av_jclass_(c, S("java/io/PrintStream")));
+            if (files) {
+                i32 std = av_jnewlbl_(a, 0, 0), bad = av_jnewlbl_(a, 0, 0), x = av_jnewlbl_(a, 'L', exc);
+                av_jo_(a, 0x01); av_jstore_(a, 'L', 3);
+                av_jload_(a, 'I', 0); av_jiconst_(a, 3); av_jbr_(a, 0xa1, std);
+                av_jmfd_(M, a, 0, 3, bad);
+                i32 from = (i32)a->b.len;
+                av_jload_(a, 'L', 3); av_jload_(a, 'I', 1); av_jload_(a, 'I', 2); av_jmcall_(M, a, "rd$", "(II)[B");
+                av_jo_(a, 0x03); av_jload_(a, 'I', 2); av_jvirtual_(a, AV_JRAF, "write", "([BII)V");
+                av_jload_(a, 'I', 2); av_jo_(a, 0xac);
+                i32 to = (i32)a->b.len;
+                av_jplace_(a, x); av_jo_(a, 0x57); av_jmret_(a, -1, 'I');
+                av_jplace_(a, bad); av_jmret_(a, -1, 'I');
+                av_jplace_(a, std);
+                av_jmcatch_(a, &h, from, to, x);
+            }
             av_jload_(a, 'I', 0); av_jiconst_(a, 2); av_jbr_(a, 0xa0, out);
             av_jfield_(a, 0xb2, av_jfref_(c, av_jclass_(c, S("java/lang/System")), S("err"), S("Ljava/io/PrintStream;")), 'L');
             av_jbr_(a, 0xa7, w);
@@ -35064,21 +35139,160 @@ static void av_jmrtfns_(av_jmc *M)
             av_jvirtual_(a, "java/io/PrintStream", "write", "([BII)V");
             av_jvirtual_(a, "java/io/PrintStream", "flush", "()V");
             av_jload_(a, 'I', 2); av_jo_(a, 0xac);
-            av_jmend_(c, a, "__jvm_write", "(III)I", 3);
-        } else if (av_eq_(n, S("__jvm_read"))) {   // (fd, p, n): System.in, 0 at its end
-            av_jmbegin_(a, c, "IIIBI");   // fd, p, n; b, k
-            i32 ok = av_jnewlbl_(a, 0, 0);
+            av_jaddmethod_(c, 0x0009, S("__jvm_write"), S("(III)I"), a, 3, &h, files);
+        } else if (av_eq_(n, S("__jvm_read"))) {   // (fd, p, n): System.in or a file, 0 at its end
+            av_jmbegin_(a, c, files ? "IIIBIR" : "IIIBI");   // fd, p, n; b, k, f
+            i32 ok = av_jnewlbl_(a, 0, 0), chk = av_jnewlbl_(a, 0, 0);
+            if (files) {
+                i32 std = av_jnewlbl_(a, 0, 0), bad = av_jnewlbl_(a, 0, 0), x = av_jnewlbl_(a, 'L', exc);
+                av_jo_(a, 0x01); av_jstore_(a, 'L', 3);
+                av_jo_(a, 0x03); av_jstore_(a, 'I', 4);
+                av_jo_(a, 0x01); av_jstore_(a, 'L', 5);
+                av_jload_(a, 'I', 0); av_jiconst_(a, 3); av_jbr_(a, 0xa1, std);
+                av_jmfd_(M, a, 0, 5, bad);
+                i32 from = (i32)a->b.len;
+                av_jload_(a, 'I', 2); av_jo1_(a, 0xbc, 8); av_jstore_(a, 'L', 3);
+                av_jload_(a, 'L', 5); av_jload_(a, 'L', 3); av_jo_(a, 0x03); av_jload_(a, 'I', 2);
+                av_jvirtual_(a, AV_JRAF, "read", "([BII)I");
+                av_jstore_(a, 'I', 4);
+                av_jbr_(a, 0xa7, chk);
+                i32 to = (i32)a->b.len;
+                av_jplace_(a, x); av_jo_(a, 0x57); av_jmret_(a, -1, 'I');
+                av_jplace_(a, bad); av_jmret_(a, -1, 'I');
+                av_jplace_(a, std);
+                av_jmcatch_(a, &h, from, to, x);
+            }
             av_jload_(a, 'I', 2); av_jo1_(a, 0xbc, 8); av_jstore_(a, 'L', 3);
             av_jfield_(a, 0xb2, av_jfref_(c, av_jclass_(c, S("java/lang/System")), S("in"), S("Ljava/io/InputStream;")), 'L');
             av_jload_(a, 'L', 3); av_jo_(a, 0x03); av_jload_(a, 'I', 2);
             av_jvirtual_(a, "java/io/InputStream", "read", "([BII)I");
             av_jstore_(a, 'I', 4);
+            av_jplace_(a, chk);
             av_jload_(a, 'I', 4); av_jbr_(a, 0x9d, ok);
             av_jo_(a, 0x03); av_jo_(a, 0xac);
             av_jplace_(a, ok);
             av_jload_(a, 'L', 3); av_jload_(a, 'I', 1); av_jload_(a, 'I', 4); av_jmcall_(M, a, "wr$", "([BII)V");
             av_jload_(a, 'I', 4); av_jo_(a, 0xac);
-            av_jmend_(c, a, "__jvm_read", "(III)I", 3);
+            av_jaddmethod_(c, 0x0009, S("__jvm_read"), S("(III)I"), a, 3, &h, files);
+        } else if (av_eq_(n, S("__jvm_open"))) {   // (path, n, flags): a descriptor, -1, -2 (exists)
+            // flags: 1 write, 2 create, 4 truncate, 8 exclusive
+            av_jmbegin_(a, c, "IIIsRIs");   // p, n, flags; path, f, i, mode
+            i32 bad = av_jnewlbl_(a, 0, 0), exists = av_jnewlbl_(a, 0, 0), x = av_jnewlbl_(a, 'L', exc);
+            i32 l1 = av_jnewlbl_(a, 0, 0), l2 = av_jnewlbl_(a, 0, 0), l3 = av_jnewlbl_(a, 0, 0), l4 = av_jnewlbl_(a, 0, 0);
+            i32 l5 = av_jnewlbl_(a, 0, 0), loop = av_jnewlbl_(a, 0, 0), found = av_jnewlbl_(a, 0, 0), full = av_jnewlbl_(a, 0, 0);
+            i32 rc = av_jclass_(c, S(AV_JRAF));
+            av_jo_(a, 0x01); av_jstore_(a, 'L', 3);
+            av_jo_(a, 0x01); av_jstore_(a, 'L', 4);
+            av_jo_(a, 0x03); av_jstore_(a, 'I', 5);
+            av_jo_(a, 0x01); av_jstore_(a, 'L', 6);
+            i32 from = (i32)a->b.len;
+            av_jmstr_(M, a, 0, 1); av_jstore_(a, 'L', 3);
+            av_jload_(a, 'I', 2); av_jiconst_(a, 8); av_jo_(a, 0x7e); av_jbr_(a, 0x99, l1);   // exclusive: not there
+            av_jmfile_(M, a, 0, 1); av_jvirtual_(a, "java/io/File", "exists", "()Z"); av_jbr_(a, 0x9a, exists);
+            av_jplace_(a, l1);   // writing without creating: there
+            av_jload_(a, 'I', 2); av_jiconst_(a, 3); av_jo_(a, 0x7e); av_jiconst_(a, 1); av_jbr_(a, 0xa0, l2);
+            av_jmfile_(M, a, 0, 1); av_jvirtual_(a, "java/io/File", "exists", "()Z"); av_jbr_(a, 0x99, bad);
+            av_jplace_(a, l2);
+            av_jo2_(a, 0x13, av_jref1_(c, JC_STRING, av_jutf8_(c, S("r"), 1))); av_jstore_(a, 'L', 6);
+            av_jload_(a, 'I', 2); av_jiconst_(a, 1); av_jo_(a, 0x7e); av_jbr_(a, 0x99, l3);
+            av_jo2_(a, 0x13, av_jref1_(c, JC_STRING, av_jutf8_(c, S("rw"), 1))); av_jstore_(a, 'L', 6);
+            av_jplace_(a, l3);
+            av_jo2_(a, 0xbb, rc); av_jstack_(a, 1); av_jo_(a, 0x59); av_jload_(a, 'L', 3); av_jload_(a, 'L', 6);
+            av_jcall_(a, 0xb7, av_jmref_(c, rc, S("<init>"), S("(Ljava/lang/String;Ljava/lang/String;)V")), S("(Ljava/lang/String;Ljava/lang/String;)V"));
+            av_jstore_(a, 'L', 4);
+            av_jload_(a, 'I', 2); av_jiconst_(a, 4); av_jo_(a, 0x7e); av_jbr_(a, 0x99, l4);
+            av_jload_(a, 'L', 4); av_jo_(a, 0x09); av_jvirtual_(a, AV_JRAF, "setLength", "(J)V");
+            av_jplace_(a, l4);
+            av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jbr_(a, 0xc7, l5);
+            av_jiconst_(a, 256); av_jo2_(a, 0xbd, rc); av_jmfield_(M, a, 0xb3, "fd$", fdd);
+            av_jplace_(a, l5);
+            av_jiconst_(a, 3); av_jstore_(a, 'I', 5);
+            av_jplace_(a, loop);
+            av_jload_(a, 'I', 5); av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jo_(a, 0xbe); av_jbr_(a, 0xa2, full);
+            av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jload_(a, 'I', 5); av_jo_(a, 0x32); av_jbr_(a, 0xc6, found);
+            av_put1_(c->m, &a->b, 0x84); av_put1_(c->m, &a->b, 5); av_put1_(c->m, &a->b, 1);
+            av_jbr_(a, 0xa7, loop);
+            av_jplace_(a, found);
+            av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jload_(a, 'I', 5); av_jload_(a, 'L', 4); av_jo_(a, 0x53);
+            av_jload_(a, 'I', 5); av_jo_(a, 0xac);
+            av_jplace_(a, full);
+            av_jload_(a, 'L', 4); av_jvirtual_(a, AV_JRAF, "close", "()V");
+            av_jbr_(a, 0xa7, bad);
+            i32 to = (i32)a->b.len;
+            av_jplace_(a, x); av_jo_(a, 0x57); av_jmret_(a, -1, 'I');
+            av_jplace_(a, bad); av_jmret_(a, -1, 'I');
+            av_jplace_(a, exists); av_jmret_(a, -2, 'I');
+            av_jmcatch_(a, &h, from, to, x);
+            av_jaddmethod_(c, 0x0009, S("__jvm_open"), S("(III)I"), a, 3, &h, 1);
+        } else if ((av_eq_(n, S("__jvm_close")) || av_eq_(n, S("__jvm_seek"))) && !files) {   // no files: 0, -1
+            b32 cl = n.data[6] == 'c';
+            av_jmbegin_(a, c, cl ? "I" : "IJI");
+            if (cl) {
+                i32 bad = av_jnewlbl_(a, 0, 0);
+                av_jload_(a, 'I', 0); av_jiconst_(a, 3); av_jbr_(a, 0xa2, bad);
+                av_jmret_(a, 0, 'I');
+                av_jplace_(a, bad); av_jmret_(a, -1, 'I');
+            } else av_jmret_(a, -1, 'J');
+            av_jaddmethod_(c, 0x0009, n, cl ? S("(I)I") : S("(IJI)J"), a, cl ? 1 : 4, 0, 0);
+        } else if (av_eq_(n, S("__jvm_close"))) {   // (fd): 0, or -1
+            av_jmbegin_(a, c, "IR");
+            i32 bad = av_jnewlbl_(a, 0, 0), zero = av_jnewlbl_(a, 0, 0), x = av_jnewlbl_(a, 'L', exc);
+            av_jo_(a, 0x01); av_jstore_(a, 'L', 1);
+            av_jload_(a, 'I', 0); av_jiconst_(a, 3); av_jbr_(a, 0xa1, zero);
+            av_jmfd_(M, a, 0, 1, bad);
+            av_jmfield_(M, a, 0xb2, "fd$", fdd); av_jload_(a, 'I', 0); av_jo_(a, 0x01); av_jo_(a, 0x53);
+            i32 from = (i32)a->b.len;
+            av_jload_(a, 'L', 1); av_jvirtual_(a, AV_JRAF, "close", "()V");
+            av_jmret_(a, 0, 'I');
+            i32 to = (i32)a->b.len;
+            av_jplace_(a, x); av_jo_(a, 0x57); av_jmret_(a, -1, 'I');
+            av_jplace_(a, bad); av_jmret_(a, -1, 'I');
+            av_jplace_(a, zero); av_jmret_(a, 0, 'I');
+            av_jmcatch_(a, &h, from, to, x);
+            av_jaddmethod_(c, 0x0009, S("__jvm_close"), S("(I)I"), a, 1, &h, 1);
+        } else if (av_eq_(n, S("__jvm_seek"))) {   // (fd, offset, whence 0 1 2): the position, or -1
+            av_jmbegin_(a, c, "IJIRJ");   // fd, off, whence; f, pos
+            i32 bad = av_jnewlbl_(a, 0, 0), x = av_jnewlbl_(a, 'L', exc), cur = av_jnewlbl_(a, 0, 0);
+            i32 end = av_jnewlbl_(a, 0, 0), go = av_jnewlbl_(a, 0, 0);
+            av_jo_(a, 0x01); av_jstore_(a, 'L', 4);
+            av_jo_(a, 0x09); av_jstore_(a, 'J', 5);
+            av_jmfd_(M, a, 0, 4, bad);
+            i32 from = (i32)a->b.len;
+            av_jload_(a, 'I', 3); av_jbr_(a, 0x9a, cur);
+            av_jload_(a, 'J', 1); av_jstore_(a, 'J', 5); av_jbr_(a, 0xa7, go);
+            av_jplace_(a, cur);
+            av_jload_(a, 'I', 3); av_jiconst_(a, 1); av_jbr_(a, 0xa0, end);
+            av_jload_(a, 'L', 4); av_jvirtual_(a, AV_JRAF, "getFilePointer", "()J");
+            av_jload_(a, 'J', 1); av_jo_(a, 0x61); av_jstore_(a, 'J', 5); av_jbr_(a, 0xa7, go);
+            av_jplace_(a, end);
+            av_jload_(a, 'L', 4); av_jvirtual_(a, AV_JRAF, "length", "()J");
+            av_jload_(a, 'J', 1); av_jo_(a, 0x61); av_jstore_(a, 'J', 5);
+            av_jplace_(a, go);
+            av_jload_(a, 'J', 5); av_jo_(a, 0x09); av_jo_(a, 0x94); av_jbr_(a, 0x9b, bad);
+            av_jload_(a, 'L', 4); av_jload_(a, 'J', 5); av_jvirtual_(a, AV_JRAF, "seek", "(J)V");
+            av_jload_(a, 'J', 5); av_jo_(a, 0xad);
+            i32 to = (i32)a->b.len;
+            av_jplace_(a, x); av_jo_(a, 0x57); av_jmret_(a, -1, 'J');
+            av_jplace_(a, bad); av_jmret_(a, -1, 'J');
+            av_jmcatch_(a, &h, from, to, x);
+            av_jaddmethod_(c, 0x0009, S("__jvm_seek"), S("(IJI)J"), a, 4, &h, 1);
+        } else if (av_eq_(n, S("__jvm_remove")) || av_eq_(n, S("__jvm_rename"))) {   // (path, n[, to, n]): 0 or -1
+            b32 mv = n.data[8] == 'n';
+            av_jmbegin_(a, c, mv ? "IIII" : "II");
+            i32 bad = av_jnewlbl_(a, 0, 0), x = av_jnewlbl_(a, 'L', exc);
+            i32 from = (i32)a->b.len;
+            av_jmfile_(M, a, 0, 1);
+            if (mv) {
+                av_jmfile_(M, a, 2, 3);
+                av_jvirtual_(a, "java/io/File", "renameTo", "(Ljava/io/File;)Z");
+            } else av_jvirtual_(a, "java/io/File", "delete", "()Z");
+            av_jbr_(a, 0x99, bad);
+            av_jmret_(a, 0, 'I');
+            i32 to = (i32)a->b.len;
+            av_jplace_(a, x); av_jo_(a, 0x57); av_jmret_(a, -1, 'I');
+            av_jplace_(a, bad); av_jmret_(a, -1, 'I');
+            av_jmcatch_(a, &h, from, to, x);
+            av_jaddmethod_(c, 0x0009, mv ? S("__jvm_rename") : S("__jvm_remove"), mv ? S("(IIII)I") : S("(II)I"), a, mv ? 4 : 2, &h, 1);
         } else if (av_eq_(n, S("__jvm_exit"))) {   // throws the main class's Exit
             av_buf xb = {0};
             av_putstr_(c->m, &xb, L->main);

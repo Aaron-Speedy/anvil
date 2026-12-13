@@ -1,10 +1,14 @@
 // A small C library for avcc -target jvm: compiled C in the program's
 // memory, against glibc's headers (32-bit), its only ties to the host the
 // main class's imports (__jvm_write, __jvm_read, __jvm_exit, the clocks,
-// __jvm_strtod, __jvm_memmove), which a host may replace (av_wasmimport).
+// __jvm_strtod, __jvm_memmove, and for files __jvm_open, __jvm_close,
+// __jvm_seek, __jvm_remove, __jvm_rename), which a host may replace
+// (av_wasmimport).
 // stdio, string, stdlib (malloc, qsort, strtol, strtod, glibc's rand),
 // ctype (glibc's tables), the math functions java.lang.Math lacks, time.
-// No files but stdin, stdout and stderr; no setjmp, signals or threads.
+// Files through java.io.RandomAccessFile (stdio's and open, read, write,
+// lseek, close; no stat, directories or tmpfile); no setjmp, signals or
+// threads.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +25,7 @@
 #include <unistd.h>
 #include <assert.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <complex.h>
 
 #undef memchr   // (C23 glibc: const-preserving macros)
@@ -38,6 +43,11 @@ long long __jvm_nanotime(void);
 long long __jvm_millis(void);
 double __jvm_strtod(char const *p, int n);
 void __jvm_memmove(void *d, void const *s, int n);
+int __jvm_open(char const *p, int n, int flags);   // flags: 1 write, 2 create, 4 truncate, 8 exclusive; -2: it exists
+int __jvm_close(int fd);
+long long __jvm_seek(int fd, long long off, int whence);
+int __jvm_remove(char const *p, int n);
+int __jvm_rename(char const *p, int n, char const *q, int k);
 
 // ---------------------------------------------------------------- errno
 
@@ -953,11 +963,15 @@ int usleep(useconds_t u) { struct timespec t = {(time_t)(u / 1000000), (long)(u 
 // glibc's FILE: the read buffer [_IO_read_ptr, _IO_read_end), the write
 // one [_IO_write_base, _IO_write_ptr) of [.., _IO_write_end) (so its
 // getc and putc macros work), _fileno, _flags: 1 error, 2 eof, 4
-// unbuffered, 8 line buffered.
-enum { F_ERR = 1, F_EOF = 2, F_NBF = 4, F_LBF = 8 };
+// unbuffered, 8 line buffered. A file's (F_FILE) one buffer is for
+// reading or, with F_WR, writing; the other side's pointers sit at its
+// start, so glibc's getc and putc macros call __uflow and __overflow to
+// switch. Open files are a list through _chain.
+enum { F_ERR = 1, F_EOF = 2, F_NBF = 4, F_LBF = 8, F_FILE = 16, F_WR = 32, F_APP = 64, F_OWN = 128, F_OBJ = 256 };
 static char ibuf[4096], obuf[4096];
 static FILE files[3];
 FILE *stdin = &files[0], *stdout = &files[1], *stderr = &files[2];
+static FILE *openfiles;
 static void finit(void)
 {
     static int done;
@@ -974,6 +988,7 @@ static void finit(void)
 static int fflush1(FILE *f)
 {
     char *p = f->_IO_write_base;
+    if ((f->_flags & F_APP) && p < f->_IO_write_ptr) __jvm_seek(f->_fileno, 0, SEEK_END);
     while (p < f->_IO_write_ptr) {
         int n = __jvm_write(f->_fileno, p, (int)(f->_IO_write_ptr - p));
         if (n <= 0) { f->_flags |= F_ERR; f->_IO_write_ptr = f->_IO_write_base; return EOF; }
@@ -986,12 +1001,32 @@ int fflush(FILE *f)
 {
     finit();
     if (f) return f->_IO_write_base ? fflush1(f) : 0;
-    return fflush1(stdout) | (stderr->_IO_write_base ? fflush1(stderr) : 0);
+    int r = 0;
+    for (FILE *g = openfiles; g; g = g->_chain) if (g->_flags & F_WR) r |= fflush1(g);
+    return r | fflush1(stdout) | (stderr->_IO_write_base ? fflush1(stderr) : 0);
+}
+static void toread(FILE *f)   // a file: from writing to reading
+{
+    if (!(f->_flags & F_WR)) return;
+    fflush1(f);
+    f->_flags &= ~F_WR;
+    f->_IO_write_base = f->_IO_write_ptr = f->_IO_write_end = f->_IO_buf_base;
+}
+static void towrite(FILE *f)   // and back: what was read ahead is given back
+{
+    if (f->_flags & F_WR) return;
+    long long ahead = f->_IO_read_end - f->_IO_read_ptr;
+    if (ahead) __jvm_seek(f->_fileno, -ahead, SEEK_CUR);
+    f->_IO_read_ptr = f->_IO_read_end = f->_IO_buf_base;
+    f->_IO_write_base = f->_IO_write_ptr = f->_IO_buf_base;
+    f->_IO_write_end = f->_IO_buf_end;
+    f->_flags |= F_WR;
 }
 int fflush_unlocked(FILE *f) { return fflush(f); }
 static size_t fwrite1(void const *p, size_t n, FILE *f)
 {
     finit();
+    if (f->_flags & F_FILE) towrite(f);
     if (!f->_IO_write_base || (f->_flags & F_NBF)) {
         if (f->_IO_write_base) fflush1(f);
         char const *c = p;
@@ -1043,6 +1078,7 @@ int puts(char const *s) { finit(); return fputs(s, stdout) == EOF || fputc('\n',
 int __uflow(FILE *f)
 {
     finit();
+    if (f->_flags & F_FILE) toread(f);
     if (f->_IO_read_ptr < f->_IO_read_end) return (unsigned char)*f->_IO_read_ptr++;
     if (!f->_IO_buf_base || (f->_flags & F_EOF)) return EOF;
     if (f == stdin) fflush(stdout);
@@ -1140,24 +1176,199 @@ int setvbuf(FILE *f, char *b, int mode, size_t n)
 }
 void setbuf(FILE *f, char *b) { setvbuf(f, b, b ? _IOFBF : _IONBF, BUFSIZ); }
 void setlinebuf(FILE *f) { setvbuf(f, 0, _IOLBF, 0); }
-FILE *fopen(char const *p, char const *m) { (void)p; (void)m; errno = ENOENT; return 0; }
-FILE *fdopen(int fd, char const *m) { (void)m; finit(); return fd >= 0 && fd < 3 ? &files[fd] : 0; }
-FILE *freopen(char const *p, char const *m, FILE *f) { (void)p; (void)m; (void)f; errno = ENOENT; return 0; }
+// open's flags for __jvm_open, or -1
+static int jflags(int fl)
+{
+    int acc = fl & O_ACCMODE;
+    return (acc != O_RDONLY ? 1 : 0) | (fl & O_CREAT ? 2 : 0) | (fl & O_TRUNC ? 4 : 0) | ((fl & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) ? 8 : 0);
+}
+static int jopen(char const *p, int f)
+{
+    int fd = __jvm_open(p, (int)strlen(p), f);
+    if (fd < 0) errno = fd == -2 ? EEXIST : (f & 2) ? EACCES : ENOENT;
+    return fd < 0 ? -1 : fd;
+}
+static void fileinit(FILE *f, int fd, char *b, int fl)
+{
+    memset(f, 0, sizeof *f);
+    f->_fileno = fd;
+    f->_flags = F_FILE | fl;
+    f->_IO_buf_base = b;
+    f->_IO_buf_end = b + BUFSIZ;
+    f->_IO_read_ptr = f->_IO_read_end = b;
+    f->_IO_write_base = f->_IO_write_ptr = f->_IO_write_end = b;
+    f->_chain = openfiles;
+    openfiles = f;
+}
+static FILE *fdopen1(int fd, int app)
+{
+    FILE *f = malloc(sizeof *f);
+    char *b = malloc(BUFSIZ);
+    if (!f || !b) { free(f); free(b); errno = ENOMEM; return 0; }
+    fileinit(f, fd, b, F_OWN | F_OBJ | (app ? F_APP : 0));
+    return f;
+}
+static int fmode(char const *m, int *app)   // __jvm_open's flags for fopen's mode, or -1
+{
+    int f = *m == 'r' ? 0 : *m == 'w' ? 1 | 2 | 4 : *m == 'a' ? 1 | 2 : -1;
+    *app = *m == 'a';
+    if (f < 0) { errno = EINVAL; return -1; }
+    for (char const *c = m + 1; *c; c++) f |= *c == '+' ? 1 : *c == 'x' ? 8 : 0;
+    return f;
+}
+FILE *fopen(char const *p, char const *m)
+{
+    int app, f = fmode(m, &app);
+    if (f < 0) return 0;
+    int fd = jopen(p, f);
+    if (fd < 0) return 0;
+    FILE *r = fdopen1(fd, app);
+    if (!r) __jvm_close(fd);
+    return r;
+}
+FILE *fopen64(char const *p, char const *m) { return fopen(p, m); }
+FILE *fdopen(int fd, char const *m)
+{
+    finit();
+    if (fd >= 0 && fd < 3) return &files[fd];
+    return fd < 0 ? 0 : fdopen1(fd, *m == 'a');
+}
+// flushes and closes f's file, takes it off the list, frees its buffer: not f
+static int fclose1(FILE *f)
+{
+    finit();
+    if (!(f->_flags & F_FILE)) return fflush(f);
+    int r = (f->_flags & F_WR) ? fflush1(f) : 0;
+    if (__jvm_close(f->_fileno)) r = EOF;
+    for (FILE **g = &openfiles; *g; g = &(*g)->_chain) if (*g == f) { *g = f->_chain; break; }
+    if (f->_flags & F_OWN) free(f->_IO_buf_base);
+    return r;
+}
+int fclose(FILE *f)
+{
+    int r = fclose1(f);
+    if (f->_flags & F_OBJ) free(f);
+    return r;
+}
+FILE *freopen(char const *p, char const *m, FILE *f)
+{
+    finit();
+    if (!p) { errno = EINVAL; return 0; }   // (a new mode for the same file)
+    FILE *g = fopen(p, m);
+    if (!g) return 0;
+    int obj = f->_flags & F_OBJ;
+    fclose1(f);
+    for (FILE **h = &openfiles; *h; h = &(*h)->_chain) if (*h == g) { *h = g->_chain; break; }
+    *f = *g;
+    f->_flags = (g->_flags & ~F_OBJ) | obj;
+    f->_chain = openfiles;
+    openfiles = f;
+    free(g);
+    return f;
+}
+FILE *freopen64(char const *p, char const *m, FILE *f) { return freopen(p, m, f); }
 FILE *tmpfile(void) { errno = ENOENT; return 0; }
-int fclose(FILE *f) { return fflush(f); }
-int fseek(FILE *f, long o, int w) { (void)f; (void)o; (void)w; errno = ESPIPE; return -1; }
-long ftell(FILE *f) { (void)f; errno = ESPIPE; return -1; }
-void rewind(FILE *f) { clearerr(f); }
-int remove(char const *p) { (void)p; errno = ENOENT; return -1; }
-int rename(char const *a, char const *b) { (void)a; (void)b; errno = ENOENT; return -1; }
+static int fseek1(FILE *f, long long o, int w)
+{
+    finit();
+    if (!(f->_flags & F_FILE)) { errno = ESPIPE; return -1; }
+    if (f->_flags & F_WR) { if (fflush1(f)) return -1; }
+    else if (w == SEEK_CUR) o -= f->_IO_read_end - f->_IO_read_ptr;
+    f->_IO_read_ptr = f->_IO_read_end = f->_IO_buf_base;
+    if (__jvm_seek(f->_fileno, o, w) < 0) { errno = EINVAL; return -1; }
+    f->_flags &= ~F_EOF;
+    return 0;
+}
+static long long ftell1(FILE *f)
+{
+    finit();
+    if (!(f->_flags & F_FILE)) { errno = ESPIPE; return -1; }
+    if ((f->_flags & F_WR) && fflush1(f)) return -1;
+    long long p = __jvm_seek(f->_fileno, 0, SEEK_CUR);
+    if (p < 0) { errno = EINVAL; return -1; }
+    return (f->_flags & F_WR) ? p : p - (f->_IO_read_end - f->_IO_read_ptr);
+}
+int fseek(FILE *f, long o, int w) { return fseek1(f, o, w); }
+int fseeko(FILE *f, off_t o, int w) { return fseek1(f, o, w); }
+int fseeko64(FILE *f, off64_t o, int w) { return fseek1(f, o, w); }
+long ftell(FILE *f)
+{
+    long long p = ftell1(f);
+    if (p > LONG_MAX) { errno = EOVERFLOW; return -1; }
+    return (long)p;
+}
+off_t ftello(FILE *f) { return ftell(f); }
+off64_t ftello64(FILE *f) { return ftell1(f); }
+void rewind(FILE *f) { fseek1(f, 0, SEEK_SET); clearerr(f); }
+int fgetpos(FILE *f, fpos_t *p) { long long x = ftell1(f); if (x < 0) return -1; p->__pos = (__off_t)x; return 0; }
+int fsetpos(FILE *f, fpos_t const *p) { return fseek1(f, p->__pos, SEEK_SET); }
+int fgetpos64(FILE *f, fpos64_t *p) { long long x = ftell1(f); if (x < 0) return -1; p->__pos = x; return 0; }
+int fsetpos64(FILE *f, fpos64_t const *p) { return fseek1(f, p->__pos, SEEK_SET); }
+int remove(char const *p)
+{
+    if (__jvm_remove(p, (int)strlen(p))) { errno = ENOENT; return -1; }
+    return 0;
+}
+int unlink(char const *p) { return remove(p); }
+int rmdir(char const *p) { return remove(p); }
+int rename(char const *a, char const *b)
+{
+    if (__jvm_rename(a, (int)strlen(a), b, (int)strlen(b))) { errno = ENOENT; return -1; }
+    return 0;
+}
 void perror(char const *s)
 {
     if (s && *s) fprintf(stderr, "%s: %s\n", s, strerror(errno));
     else fprintf(stderr, "%s\n", strerror(errno));
 }
-ssize_t write(int fd, void const *p, size_t n) { return __jvm_write(fd, p, (int)n); }
-ssize_t read(int fd, void *p, size_t n) { return __jvm_read(fd, p, (int)n); }
-int close(int fd) { (void)fd; return 0; }
+static unsigned char fdapp[256];   // opened with O_APPEND
+int open(char const *p, int fl, ...)
+{
+    int fd = jopen(p, jflags(fl));
+    if (fd >= 0 && fd < 256) fdapp[fd] = (fl & O_APPEND) != 0;
+    return fd;
+}
+int open64(char const *p, int fl, ...) { return open(p, fl); }
+int creat(char const *p, mode_t m) { (void)m; return open(p, O_WRONLY | O_CREAT | O_TRUNC); }
+int access(char const *p, int m)
+{
+    int fd = jopen(p, (m & W_OK) ? 1 : 0);
+    if (fd < 0) return -1;
+    __jvm_close(fd);
+    return 0;
+}
+ssize_t write(int fd, void const *p, size_t n)
+{
+    if (fd >= 3 && fd < 256 && fdapp[fd]) __jvm_seek(fd, 0, SEEK_END);
+    int r = __jvm_write(fd, p, (int)n);
+    if (r < 0) errno = EBADF;
+    return r;
+}
+ssize_t read(int fd, void *p, size_t n)
+{
+    int r = __jvm_read(fd, p, (int)n);
+    if (r < 0) errno = EBADF;
+    return r;
+}
+static long long lseek1(int fd, long long o, int w)
+{
+    long long r = __jvm_seek(fd, o, w);
+    if (r < 0) errno = fd < 3 ? ESPIPE : EINVAL;
+    return r;
+}
+off_t lseek(int fd, off_t o, int w)
+{
+    long long r = lseek1(fd, o, w);
+    if (r > LONG_MAX) { errno = EOVERFLOW; return -1; }
+    return (off_t)r;
+}
+off64_t lseek64(int fd, off64_t o, int w) { return lseek1(fd, o, w); }
+int close(int fd)
+{
+    if (fd >= 3 && fd < 256) fdapp[fd] = 0;
+    if (__jvm_close(fd)) { errno = EBADF; return -1; }
+    return 0;
+}
 int isatty(int fd) { (void)fd; return 0; }
 pid_t getpid(void) { return 1; }
 
