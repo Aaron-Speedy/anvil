@@ -84,6 +84,8 @@ static int cpufeat;     // av_cpu features: -march=, -mavx2 and the like
 static int a64;         // -target aarch64: AArch64 code, freestanding static links
 static int win;         // -target x86_64-windows-gnu: Windows (mingw-w64's headers and libraries)
 static int wasm;        // -target wasm32-wasi: WebAssembly, WASI (wasi-libc's headers and libraries)
+static char *partname;  // -part server|client: build that part of the program (docs/parts.md)
+static char *manifest;  // -manifest file: its boundary functions, as JSON
 static char const *wasiroot;   // its sysroot: --sysroot, AVCC_WASI_SYSROOT, /usr/share/wasi-sysroot
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
@@ -404,6 +406,12 @@ static av_type rect(cp_type *t, cp_node *where)
     if (isbig(t)) {
         av_type a = av_array(M, AV_I64, (t->len + 63) / 64);
         r = av_struct(M, 1, &a);
+        mapput(&typemap, t, (void *)(intptr_t)(r + 1));
+        return r;
+    }
+    if (t->kind == CP_T_STRUCT && t->name.len == 8 && !memcmp(t->name.data, "av_bytes", 8)
+        && t->size == 2 * av_sizeof(M, AV_PTR)) {   // parts/parts.h's: bytes that cross parts
+        r = av_partbytes(M);
         mapput(&typemap, t, (void *)(intptr_t)(r + 1));
         return r;
     }
@@ -857,10 +865,10 @@ static void deadend(void) { av_place(F, av_newlabel(F)); }
 
 static void loc(cp_node *n)
 {
-    if (!gdebug || !n) return;
+    if (!(gdebug || partname) || !n) return;   // -part: lines for anvil's errors (no debug info)
     cp_loc l = cp_locof(U, n);
     if (!l.line) return;
-    av_srcfile(M, (av_str){l.file.data, l.file.len});
+    if (gdebug) av_srcfile(M, (av_str){l.file.data, l.file.len});
     av_loc(F, l.line, l.col);
 }
 
@@ -6238,10 +6246,28 @@ static int32_t vapackwalk(void *ctx, cp_node *n, cp_node *parent)
 static int inlineonly(cp_sym *s);
 static int gnuinline(cp_node *d);
 
+// Parts (-part): __attribute__((client)) or ((server)) places a function
+// on that part; ((boundary)) lets the other part call it (parts/parts.h
+// spells them __client__, __server__, __boundary__). Without -part they
+// mean nothing: one native program, boundary calls plain calls.
+static char const *placement(cp_sym *s)
+{
+    if (!s || s->kind != CP_SYM_FUNC) return 0;
+    int c = symattr(s, "client") != 0, v = symattr(s, "server") != 0;
+    return c && v ? 0 : c ? "client" : v ? "server" : 0;   // (both: an error, from compileunit)
+}
+
+// placed on the part not being built: only declared here
+static int elsewhere(cp_sym *s)
+{
+    char const *pl = partname ? placement(s) : 0;
+    return pl && strcmp(pl, partname);
+}
+
 static void need(cp_sym *s)
 {
     if (!s || s->kind != CP_SYM_FUNC || !s->def || s->def->kind != CP_D_FUNC) return;
-    if (mapget(&needed, s)) return;
+    if (mapget(&needed, s) || elsewhere(s)) return;
     // an inline-only definition (GNU extern inline) passing on its variadic
     // arguments (glibc's error.h and fortified printf): calls go to the
     // external function, as gcc may also do
@@ -6365,6 +6391,19 @@ static int compileunit(void)
         }
         if (!(s->flags & CP_YF_DEFINED) && symattr(s, "weak")) av_symflags(M, avs(linkname(s)), AV_WEAK);
         if (wasm && s->kind == CP_SYM_FUNC && !mapget(&needed, s)) externfn(s);
+        else if (partname && elsewhere(s)) externfn(s);   // a boundary function's stub needs its type
+        char const *pl = placement(s);
+        if (partname && s->kind == CP_SYM_FUNC && symattr(s, "client") && symattr(s, "server")) {
+            error(s->decl, "'%.*s' is marked both client and server", (int)s->name.len, s->name.data);
+        }
+        if (partname && pl) {
+            if (symattr(s, "boundary") && s->linkage == CP_LINK_INTERNAL) {
+                error(s->decl, "boundary function '%.*s' is static: it is called from another part", (int)s->name.len, s->name.data);
+            }
+            av_partfn(M, avs(linkname(s)), avs(pl), symattr(s, "boundary") ? AV_PART_BOUNDARY : 0);
+        } else if (partname && symattr(s, "boundary")) {
+            error(s->decl, "boundary function '%.*s' has no part: mark it client or server", (int)s->name.len, s->name.data);
+        }
     }
     if (wasm) {   // what avcc calls itself
         av_type ps[3] = {AV_PTR, AV_I32, AV_I32};
@@ -6721,6 +6760,14 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-E")) preprocess = 1;
         else if (!strcmp(a, "-run")) run = 1;
         else if (!strcmp(a, "-dump-ir")) dumpir = 1;
+        else if (!strcmp(a, "-part") && i + 1 < argc) {
+            partname = argv[++i];
+            if (strcmp(partname, "server") && strcmp(partname, "client")) {
+                fprintf(stderr, "avcc: -part %s: the parts are server and client\n", partname);
+                return 1;
+            }
+        }
+        else if (!strcmp(a, "-manifest") && i + 1 < argc) manifest = argv[++i];
         else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
@@ -6977,12 +7024,21 @@ int main(int argc, char **argv)
         if (!a64 && !wasm) av_cpu(M, cpufeat);
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
+        if (partname) av_part(M, avs(partname), strcmp(partname, "server") ? 0 : AV_PART_HOME);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
         mapclear(&dtmap);
         t0 = now();
         if (!compileunit() || av_printerrors(M)) return 1;
+        if (manifest) {   // (the last file's: a header shared by them declares every boundary function)
+            av_str j = av_partmanifest(&aa, M);
+            if (!j.data) return av_printerrors(M) ? 1 : 1;
+            if (!av_writefile(manifest, j, 0)) {
+                fprintf(stderr, "avcc: cannot write %s\n", manifest);
+                return 1;
+            }
+        }
         if (timing) fprintf(stderr, "avcc: build IR %.0f ms\n", now() - t0);
         t0 = now();
         if (dumpir) {   // the IR as the code generator gets it
