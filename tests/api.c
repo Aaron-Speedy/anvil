@@ -885,6 +885,78 @@ static void x86ops(void)
     }
 }
 
+// The shorthands, and docs/tutorial.md's snippets as it shows them: they
+// run, the dump and the error read as shown, an open construct is an error.
+static void shorthands(void)
+{
+    av_arena a = av_newarena(1 << 16);
+    av_module *m = av_new(&a);
+    av_fn *f = av_func(m, AV_S("add3"), AV_I64);
+    av_val x = av_param(f, AV_I64);
+    av_ret(f, av_add(f, x, av_i64(f, 3)));
+
+    f = av_func(m, AV_S("fact"), AV_I64);
+    av_val n = av_param(f, AV_I64);
+    av_val r = av_var(f, AV_I64);
+    av_set(f, r, av_i64(f, 1));
+    av_loop(f);
+        av_breakif(f, av_le(f, n, av_i64(f, 1)));
+        av_set(f, r, av_mul(f, r, n));
+        av_set(f, n, av_sub(f, n, av_i64(f, 1)));
+    av_end(f);
+    av_ret(f, r);
+    av_str d = av_dump(&a, m);
+    CHECK(d.data && strstr(d.data, "function i64 $fact(i64 %1)\n@0:\n  #0  %2 =i64 copy 1\n@1:\n"
+                           "  #2  %5 =i32 le i64 %1, 1\n  #3  br %5, @2, @4\n"), "the tutorial's dump");
+
+    av_type point = av_struct(m, 2, (av_type[]){AV_F64, AV_F64});
+    f = av_func(m, AV_S("norm2"), AV_F64);
+    av_val p = av_addrof(f, av_param(f, point));
+    av_val px = av_load(f, AV_F64, av_field(f, p, point, 0));
+    av_val py = av_load(f, AV_F64, av_field(f, p, point, 1));
+    av_ret(f, av_add(f, av_mul(f, px, px), av_mul(f, py, py)));
+
+    // int shorts(long v): labs(v) + (int)0.5f*4 + (null == 0) + (int)1.5 + 0
+    f = av_func(m, AV_S("shorts"), AV_I32);
+    av_val v = av_param(f, AV_I64);
+    av_val s = av_cast(f, AV_I32, av_callsym(f, av_cstr("labs"), AV_I64, AV_ARGS(v)));
+    s = av_add(f, s, av_cast(f, AV_I32, av_mul(f, av_f32(f, 0.5f), av_f32(f, 4))));
+    s = av_add(f, s, av_eq(f, av_null(f), av_int(f, AV_PTR, 0)));
+    s = av_add(f, s, av_cast(f, AV_I32, av_f64(f, 1.5)));
+    av_ret(f, av_add(f, s, av_i32(f, 0)));
+
+    av_jit *j = jit(&a, m, 1);
+    if (j) {
+        struct point { double x, y; };
+        long (*add3)(long) = (long (*)(long))av_jit_fn(j, AV_S("add3"));
+        long (*fact)(long) = (long (*)(long))av_jit_fn(j, AV_S("fact"));
+        double (*norm2)(struct point) = (double (*)(struct point))av_jit_fn(j, AV_S("norm2"));
+        int (*shorts)(long) = (int (*)(long))av_jit_fn(j, AV_S("shorts"));
+        CHECK(add3(4) == 7 && fact(10) == 3628800 && norm2((struct point){3, 4}) == 25, "tutorial functions");
+        CHECK(shorts(-10) == 14, "shorthands: %d, want 14", shorts(-10));
+        av_jit_free(j);
+    }
+    CHECK(av_cstr(0).data == 0 && av_cstr(0).len == 0 && av_cstr("abc").len == 3, "av_cstr");
+
+    av_module *e = av_new(&a);
+    f = av_func(e, AV_S("bad"), AV_I32);
+    x = av_param(f, AV_I32);
+    av_ret(f, av_add(f, x, av_f64(f, 1)));
+    CHECK(av_errors(e) && av_errors(e)->msg.len == 44 &&
+          !memcmp(av_errors(e)->msg.data, "bad: @0, #0: add: type mismatch, i32 and f64", 44), "the tutorial's error");
+    av_module *o = av_new(&a);   // brainfuck's "[[": loops never closed, a return inside
+    f = av_func(o, AV_S("run"), AV_VOID);
+    av_loop(f);
+    av_breakif(f, av_param(f, AV_I32));
+    av_loop(f);
+    av_ret(f, AV_NONE);
+    CHECK(!av_jit_new(&a, o, 0, 0) && av_errors(o) && strstr(av_errors(o)->msg.data, "run: av_loop is never closed"),
+          "an open loop is an error, not a crash");
+    av_optlevel(o, 1);
+    CHECK(!av_object(&a, o).data, "an open loop is an error, optimized");
+    av_freechain(&a);
+}
+
 // Mistakes are reported, not crashes.
 static void errors(void)
 {
@@ -1145,6 +1217,7 @@ int main(int argc, char **argv)
     vcalls();
     x86ops();
     errors();
+    shorthands();
     if (argc > 1 && !strcmp(argv[1], "oom")) oom();   // slow: run.sh runs it under ASan
     if (!fails) printf("api ok\n");
     return fails != 0;
