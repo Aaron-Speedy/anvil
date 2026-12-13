@@ -565,6 +565,7 @@ int main(int argc, char **argv)
     if (a64) av_target(M, AV_AARCH64);
     if (tgt && !strcmp(tgt, "win64")) av_target(M, AV_X86_64_WIN);
     if (tgt && !strcmp(tgt, "wasm32")) av_target(M, AV_WASM32);
+    if (tgt && !strcmp(tgt, "c")) av_target(M, AV_C);   // o: the C source
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
     if (getenv("ANVIL_OPTSTOP")) av_optstop_ = atoi(getenv("ANVIL_OPTSTOP"));
     if (getenv("ANVIL_OPTBITS")) av_optbits_ = atoi(getenv("ANVIL_OPTBITS"));

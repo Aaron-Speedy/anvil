@@ -62,6 +62,20 @@ quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 
+### 2026-12-04 (the C target, branch ctarget)
+
+- AV_C: av_object writes C (C99 that is also C++11), warning-free at
+  -Wall -Wextra under gcc and clang (C99, C11), tcc, g++ and clang++
+  (C++11, C++20). tests/c.sh: the lang tests and progen programs through
+  it, by every compiler; with -g, #line and av_name names (gdb shows the
+  source). avcc -target c.
+- Core3: c3c's programs as C (an experiment, not in Core3): tests/lang
+  lang, lib, modules, threads, keys run right through all five
+  compilers; c3c.c itself through avcc -target c is warning-free under
+  all nine configurations and the C-built c3c works.
+- Not yet: inline asm, vectors, static chains; VLA space is freed only at
+  the return (stack restore is a no-op).
+
 ### 2026-12-03 (avcc links wasm with av_link; Core3 fixes, branch wasm-avld)
 
 - avcc's wasm32 path links through av_link (crt1-command.o, the objects,
