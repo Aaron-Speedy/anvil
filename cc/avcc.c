@@ -6784,9 +6784,14 @@ int main(int argc, char **argv)
         if ((!strcmp(a, "-target") && i + 1 < argc) || !strncmp(a, "--target=", 9)) {
             char *t = a[1] == '-' ? a + 9 : argv[++i];
             win = wasm = cgen = jvm = 0;
-            if (!strcmp(t, "c") || !strcmp(t, "C")) {
+            if (!strcmp(t, "c") || !strcmp(t, "C") || !strncmp(t, "c-", 2)) {   // c-windows: for Windows' headers
                 a64 = 0;
                 cgen = 1;
+                win = t[1] && (strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32"));
+                if (t[1] && !win) {
+                    fprintf(stderr, "avcc: unsupported target %s (c, or c-windows)\n", t);
+                    return 2;
+                }
             } else if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
             else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) {
                 a64 = 0;

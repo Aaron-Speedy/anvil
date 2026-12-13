@@ -62,6 +62,25 @@ quoted once, retried); suites live in ~/anvil-m there.
 
 ## Journal
 
+### 2026-12-13 (C and JVM targets together, branch targets)
+
+- targets = main + ctarget + jvm: enum AV_C, AV_JVM (appended); the C
+  and JVM sections side by side before the hosted layer; avcc takes
+  -target c, c-windows and jvm.
+- JVM files: RandomAccessFile behind __jvm_open/close/seek/remove/
+  rename and read/write on descriptors from 3; cc/jvm/libc.c's fopen,
+  freopen, fseek, ftell, remove, rename, open, lseek, close, access.
+  tests/jvmfiles.c against gcc in tests/jvm.sh.
+- C target: the file names what it needs (64-bit pointers, little
+  endian, va_list <= 24 bytes, x87 long double where used). MSVC dialect:
+  clang-cl with __clang__ undefined compiles 56 of 58 lang-test files
+  (C and C++; atomics need GNU C); MSVC itself untested.
+- avcc -target c-windows (experimental): 28 of 35 lang tests right
+  through mingw-w64 gcc under wine; not yet: constructors (.init_array),
+  __int128 helpers, errno, MSVC thread-locals.
+- Not done: JVM methods over 64 KiB (an error, no splitting); C target
+  ILP32.
+
 ### 2026-12-04 (the C target, branch ctarget)
 
 - AV_C: av_object writes C (C99 that is also C++11), warning-free at

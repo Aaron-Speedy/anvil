@@ -30,6 +30,17 @@ Added:
   and `jvmversion` (class file version, default 50).
 - avcc `-target jvm`: glibc's 32-bit headers and `cc/jvm/libc.c`, a small
   C library for the JVM; `java -jar` runs the result.
+- JVM files: the main class's `__jvm_open`, `__jvm_close`, `__jvm_seek`,
+  `__jvm_remove` and `__jvm_rename` (over `java.io.RandomAccessFile`), and
+  `__jvm_read` and `__jvm_write` on their descriptors; `cc/jvm/libc.c`
+  has `fopen`, `freopen`, `fseek`, `ftell`, `fgetpos`, `remove`,
+  `rename`, `open`, `lseek`, `close` and `access` on them
+  (tests/jvmfiles.c).
+- The C target's file checks what it depends on by name: 64-bit
+  pointers, little endian, `va_list` of at most 24 bytes (with variadic
+  functions), x87's `long double` (where it has one). avcc
+  `-target c-windows` (experimental): the C against mingw-w64's headers
+  (LLP64), for Windows' C compilers.
 - wasm32 `av_link` links relocatable wasm objects and ar archives of them
   (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
   does: symbols resolved across them, data, the function table, globals

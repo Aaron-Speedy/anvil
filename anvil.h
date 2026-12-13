@@ -30142,7 +30142,7 @@ typedef struct {
     u8        *tld, *tst;  // per type: aggregate load and store helpers wanted
     u8        *ddone;      // per symbol: data written (2), being written (1)
     u8         need[CH_N];
-    b32        va, alloca_, tls, weak, gnu, packed, cld;
+    b32        va, alloca_, tls, weak, gnu, packed, cld, f80;
     i32        mainsym;
     av_str    *gnames;     // the global C names: an open-addressed set
     i32        ngnames;    // its size (a power of 2)
@@ -32021,7 +32021,8 @@ static void av_cprelude_(av_cout *C, av_buf *b)
 {
     av_cs_(b, C,
         "/* C from anvil (av_object, AV_C): C99 that is also C++11.\n"
-        "   Data layout: LP64, little endian, x87 long double (x86-64 System V). */\n"
+        "   Data layout: x86-64 System V's sizes and alignment: 64-bit pointers,\n"
+        "   little endian; long double, where used, x87's 80-bit type. */\n"
         "#include <stdint.h>\n");
     if (C->va) av_cs_(b, C, "#include <stdarg.h>\n");
     av_cs_(b, C,
@@ -32085,7 +32086,7 @@ static void av_cprelude_(av_cout *C, av_buf *b)
         "#define AVC_SDEF_BEGIN static\n"
         "#define AVC_SDEF_END\n"
         "#endif\n"
-        "typedef char avc_lp64[sizeof(void *) == 8 && sizeof(uint64_t) == 8 ? 1 : -1];\n"
+        "typedef char avc_needs_64_bit_pointers[sizeof(void *) == 8 && sizeof(uint64_t) == 8 ? 1 : -1];\n"
         "#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
         "#error \"anvil's C output is for little-endian machines\"\n"
         "#endif\n"
@@ -32106,6 +32107,11 @@ static void av_cprelude_(av_cout *C, av_buf *b)
         "#error \"this module needs GNU C (weak symbols, aliases, sections, asm labels or packed data)\"\n"
         "#endif\n");
     if (C->tls) av_cs_(b, C, "#ifdef __TINYC__\n#error \"tcc has no thread-local storage\"\n#endif\n");
+    if (C->va) av_cs_(b, C, "typedef char avc_needs_va_list_of_at_most_24_bytes[sizeof(va_list) <= 24 ? 1 : -1];\n");
+    if (C->f80) av_cs_(b, C,
+        "#if (defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ != 64) || (defined(_MSC_VER) && !defined(__clang__))\n"
+        "#error \"this module's long double is x87's 80-bit type (x86-64 System V, mingw-w64)\"\n"
+        "#endif\n");
     if (C->alloca_) av_cs_(b, C, "#ifndef AVC_ALLOCA\n#error \"this module needs alloca\"\n#endif\n");
 }
 
@@ -32156,6 +32162,10 @@ static av_str av_cobj_(av_module *m)
     av_buf out = {0};
     av_buf help = {0};
     av_chelpers_(&C, &help);
+    // long double in memory is x87's: the file says so where it has one
+    av_buf const *bs[] = {&C.types, &help, &C.decl, &C.data, &C.code, &C.tail};
+    for (i32 k = 0; k < (i32)countof(bs) && !C.f80; k++)
+        for (iz i = 0; i + 11 <= bs[k]->len && !C.f80; i++) C.f80 = !av_wcmpmem_(bs[k]->data + i, "long double", 11);
     av_cprelude_(&C, &out);
     av_cs_(&out, &C, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     if (C.cld) av_cs_(&out, &C, "#if defined(__GNUC__) || defined(__clang__)\ntypedef __complex__ long double avc_cld;\n"

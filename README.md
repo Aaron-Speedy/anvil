@@ -9,8 +9,9 @@ source locations and gdb can step through the result. It also makes
 AArch64 code (AAPCS64), as objects and static executables, and Windows
 x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
-modules, linked with wasm objects and archives, and the Java virtual
-machine, as class files and jars that `java -jar` runs.
+modules, linked with wasm objects and archives, the Java virtual
+machine, as class files and jars that `java -jar` runs, and C: source
+that C and C++ compilers build, with `#line` for their debuggers.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -308,7 +309,15 @@ and leaves out the frame pointer where nothing needs it. See
   through the accessors, a program as class file version 49, the error
   for a method too large), avcc `-target jvm` on the language tests at
   -O0 and -O2 against gcc `-m32`, every class under `java
-  -Xverify:all`, and `-g`'s line and local variable tables.
+  -Xverify:all`, `-g`'s line and local variable tables, and files
+  (`tests/jvmfiles.c`) against gcc's build.
+- The C target (`tests/c.sh`): the language tests at -O0 and -O2 and
+  random programs (tests/progen.c, against gcc's build of the same code)
+  through `avcc -target c`, compiled by every C and C++ compiler found
+  (gcc and clang as C99 and C11, tcc, g++ and clang++ as C++11 and
+  C++20) with no warning at `-Wall -Wextra`, each program's output the
+  same as gcc's; gdb on `-g`'s C stopping on the source's lines with its
+  variables' names.
 
 ## A C compiler
 
@@ -361,15 +370,87 @@ They run under node, wasmtime or a browser's WASI shim:
 With `-target jvm` it makes class files (`-c`) and jars for the Java
 virtual machine, with glibc's headers in 32-bit mode (gcc `-m32`'s
 macros less x86's, `long double` as `double`) and a small C library of
-its own, `cc/jvm/libc.c` (stdio on stdin, stdout and stderr, printf
-exact as musl's, malloc, strings, qsort, glibc's `rand`, the math
-`java.lang.Math` lacks, complex and `__int128` helpers; no files,
-setjmp, signals or threads). The jar's main class is named after the
+its own, `cc/jvm/libc.c` (stdio, printf exact as musl's, files through
+`java.io.RandomAccessFile` with `fopen`, `fseek`, `freopen`, `remove`,
+`rename` and POSIX `open`, `read`, `write`, `lseek`, `close`, malloc,
+strings, qsort, glibc's `rand`, the math `java.lang.Math` lacks, complex
+and `__int128` helpers; no `stat`, directories, setjmp, signals or
+threads). The jar's main class is named after the
 output; `-g` adds line numbers and local variables, so jdb and IDE
 debuggers step through the C source:
 
     ./avcc -target jvm -O2 -o hello.jar hello.c && java -jar hello.jar
     ./avcc -g -target jvm -o prog.jar prog.c && jdb -classpath prog.jar -sourcepath . prog
+
+With `-target c` it writes C (anvil's C target, below) against x86-64
+Linux's headers, macros and layout: `-c` gives the C file (`-o` names
+it, else `prog.avc.c`), and without `-c` the C files, objects and
+libraries are built by `$AVCC_CCC` (default `cc -O2`). `-target
+c-windows` (experimental) compiles against mingw-w64's headers (LLP64:
+32-bit `long`) for Windows' C compilers: 28 of the 35 language tests it
+takes run right through mingw-w64 gcc under wine; constructors (ELF
+`.init_array` sections), `__int128`'s helpers, `errno` and MSVC-style
+thread-locals do not yet. With `-g` the C has the source's lines and
+variable names, so the debugger of the compiled program shows `prog.c`;
+`-fno-c-lines` leaves the lines out, to step through the C itself:
+
+    ./avcc -target c -O2 -c -o prog_c.c prog.c && g++ -std=c++11 -O2 -o prog prog_c.c
+    ./avcc -g -target c -o prog prog.c && gdb ./prog
+    ./avcc -target c-windows -O2 -c -o prog_w.c prog.c && x86_64-w64-mingw32-gcc -o prog.exe prog_w.c
+
+    cc/tests/lang.sh ./avcc        one test per language feature, against gcc
+    cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
+    cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
+    cc/corpus/pmu record OUT CMD...        samples for cc/corpus/prof.py profiles
+    cc/tests/fnbisect.sh ./avcc prog.c     which function is miscompiled
+    cc/tests/creduce.py ./avcc prog.c out.c   shrink a miscompiled program
+
+## The C target
+
+`AV_C` (`av_target(m, AV_C)`) makes `av_object` write C instead of an
+object: one file per module, in the subset of C99 that is also C++11, so
+C compilers (C99 to C23) and C++ compilers (C++11 to C++20) take it, with
+no warning at `-Wall -Wextra` from gcc, clang, tcc, g++ or clang++. It
+runs anvil's code where anvil has no code generator, and lets a C or C++
+compiler check and optimize it:
+
+- Each function is a C function with C's types at its interface
+  (`int32_t`, `double`, `void *`, structs by value, `...`), so the C
+  compiler passes and returns everything by its platform's ABI and the
+  file links with C and C++ code (its symbols in an `extern "C"` block,
+  `main` after it).
+- Values are locals: integers as `uint32_t` or `uint64_t` holding what
+  anvil's registers hold, so arithmetic wraps exactly as anvil's does
+  (signed division overflow and division by zero stay undefined, as in
+  C). Stack slots are aligned byte arrays, blocks are labels and
+  `goto`s, and memory is reached through `memcpy` (any alignment, no
+  strict-aliasing assumptions), volatile pointers or `__atomic`
+  builtins. Data is structs of byte arrays and pointer fields with
+  address constants as initializers (static data in an unnamed
+  namespace under C++).
+- The layout is x86-64 System V's sizes and alignment. The file checks
+  what it depends on: 64-bit pointers, little endian, a `va_list` of at
+  most 24 bytes where it has variadic functions, and x87's 80-bit
+  `long double` where it uses one; a compiler without them stops with
+  an error that says which. Nothing else in it is platform-specific, so
+  it builds for LP64 and LLP64 machines alike (x86-64 Linux and
+  Windows, by gcc, clang, mingw-w64 or MSVC). What it calls in the C
+  library has the prototypes its front end saw: avcc's `-target c` is
+  for Linux's headers, `-target c-windows` for Windows'.
+- What needs GNU C (weak symbols, aliases, sections, renamed globals,
+  atomics, packed data, complex `long double`) is written for gcc, clang
+  and tcc, and says so with `#error` elsewhere; the rest is also in
+  MSVC's dialect (`__declspec(align)`, `_alloca`).
+- Debugging: with source locations (`av_srcfile`, `av_loc`) the file
+  has `#line` directives, so gdb, lldb or Visual Studio on the compiled
+  program show the original source and step through its lines, and
+  variables keep their `av_name` names and declared types (`info
+  locals`, `p n`). `av_clines(m, 0)` leaves the directives out.
+- Not supported: inline assembly, vector values and `av_x86`, static
+  chains (`av_chain`: nested functions whose address escapes), GCC's
+  `__builtin_setjmp` (C's `setjmp` works), the JIT and `av_link` (the C
+  compiler links). Stack save and restore keep `alloca`'s memory until
+  the function returns.
 
 ## The JVM target
 
@@ -412,8 +493,11 @@ version 50 (Java 6) with stack map frames by default
   names one (module: the class in internal form, field: the method; its
   descriptor from the C prototype), else one of the main class's host
   functions (`__jvm_write`, `__jvm_read`, `__jvm_exit`, the clocks,
-  `__jvm_strtod`, `__jvm_memmove`) or a `java.lang.Math` method of the
-  same name (`sin`, `pow` and the like). The C library's I/O goes only
+  `__jvm_strtod`, `__jvm_memmove`, and for files `__jvm_open`,
+  `__jvm_close`, `__jvm_seek`, `__jvm_remove`, `__jvm_rename`: files are
+  `RandomAccessFile`s in the main class's `fd$`, descriptors from 3) or
+  a `java.lang.Math` method of the same name (`sin`, `pow` and the
+  like). The C library's I/O goes only
   through those, so a host (Android, a server, a sandbox) that maps them
   to its own static methods by `av_wasmimport` runs it unchanged.
 - `exit` throws `Main$Exit` (a `RuntimeException`), caught by `main`.
@@ -422,18 +506,11 @@ version 50 (Java 6) with stack map frames by default
   scalar variables in JVM locals; variables in memory (address taken,
   arrays, structs) are not shown.
 
-    cc/tests/lang.sh ./avcc        one test per language feature, against gcc
-    cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
-    cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
-    cc/corpus/pmu record OUT CMD...        samples for cc/corpus/prof.py profiles
-    cc/tests/fnbisect.sh ./avcc prog.c     which function is miscompiled
-    cc/tests/creduce.py ./avcc prog.c out.c   shrink a miscompiled program
-
 ## Limits
 
-- Five targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
-  x86-64 Windows (Win64), WebAssembly (wasm32, clang's C ABI) and the
-  JVM (wasm32's C ABI). On
+- Six targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
+  x86-64 Windows (Win64), WebAssembly (wasm32, clang's C ABI), the JVM
+  (wasm32's C ABI) and C (x86-64 System V's layout). On
   AArch64: no
   JIT (it runs on the host, x86-64), static executables only (no dynamic
   linking or shared libraries), no inline assembly, no `long double`
@@ -459,6 +536,13 @@ version 50 (Java 6) with stack map frames by default
   memory bounds are the array's (an access past it throws
   `ArrayIndexOutOfBoundsException`); fma is not fused. Untested on
   Android and GraalVM.
+- On the C target: 64-bit little-endian machines only (no ILP32: anvil's
+  `PTR` is 8 bytes there); `long double` only where it is x87's 80-bit
+  type (not MSVC's or AArch64's); GNU C for weak symbols, aliases,
+  sections, atomics and packed data; no inline assembly, vector values,
+  static chains or `__builtin_setjmp`. MSVC is untested (no MSVC here):
+  its dialect is checked by clang-cl with `__clang__` undefined, and the
+  Windows build runs under wine through mingw-w64.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by
