@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+shared int partial[64];
+void main()   // reduce_args { int *in, *out; int n; }, launched for whole groups
+{
+    uint i = item(), l = gl_LocalInvocationID.x, group = gl_WorkGroupID.x + gl_WorkGroupID.y * gx;
+    if (group >= (n + 63u) / 64u) return;   // groups past the last (the grid is gx wide)
+    int count = int(at(args + 16u));
+    partial[l] = int(i) < count ? int(w[ptr(args) + i]) : 0;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (l < s) partial[l] += partial[l + s];
+        barrier();
+    }
+    if (l == 0u) w[ptr(args + 8u) + group] = uint(partial[0]);
+}

@@ -1,0 +1,15 @@
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+void main()   // hist_args { unsigned *data, *hist; }
+{
+    uint i = item();
+    if (i >= n) return;
+    uint v = w[ptr(args) + i];
+    uint64_t x = uint64_t(v) * 0x9e3779b97f4a7c15UL + uint64_t(i);
+    x ^= x >> 31;
+    x = (x << (v & 63u)) - (x >> (v >> 26));
+    uint bin = uint(x ^ (x >> 40)) + (x > 0x8000000000000000UL ? 1u : 0u) + (int64_t(x) < -5L ? 1u : 0u);
+    atomicAdd(w[ptr(args + 8u) + bin % 64u], 1u);
+}

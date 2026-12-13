@@ -74,7 +74,9 @@ for o in 0 1 2; do
 done
 # avcc -target aarch64: the language tests that need no more of a C library
 # than tests/a64rt.c has (and no constructors: anvil's _start runs none)
-if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
+CP=${CPARSE_H:-../cparse/cparse.h}   # (tests/run.sh's)
+case "$CP" in /*) ;; *) CP=$PWD/$CP;; esac
+if [ -f "$CP" ] && cc -std=c99 -O1 -w "-DAVCC_CPARSE=\"$CP\"" -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
     for n in agginline bigcopy bitfield_assign bitint bitint_big bitops bitpromote cold ctmask deadconst \
              divconst divshare fconst frameaddr gotomany initrange ldfwd msvc overflow ovfconst rangecheck switch tailrec x87union; do
         f=cc/tests/lang/$n.c

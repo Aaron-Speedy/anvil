@@ -1,0 +1,10 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+void main()   // saxpy_args { float a; float *x, *y; }
+{
+    uint i = item();
+    if (i >= n) return;
+    uint x = ptr(args + 8u), y = ptr(args + 16u);
+    f[y + i] = uintBitsToFloat(at(args)) * f[x + i] + f[y + i];
+}

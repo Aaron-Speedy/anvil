@@ -830,6 +830,7 @@ static void runcleanups(int downto)
     }
 }
 static int returns_twice, nanon;
+static int gpustage(cp_sym *s);
 static int simderr;   // the unit used a SIMD intrinsic (reported once)
 static int builtin_setjmp;   // the function calls __builtin_setjmp: never inlined
 static cp_type *fnret;
@@ -855,12 +856,14 @@ static av_label lbl(cp_node *n)
 // a fresh label placed now: code after a jump becomes reachable again
 static void deadend(void) { av_place(F, av_newlabel(F)); }
 
+static int gpuloc;   // the unit has GPU functions: lines for their errors, even without -g
+
 static void loc(cp_node *n)
 {
-    if (!gdebug || !n) return;
+    if ((!gdebug && !gpuloc) || !n) return;
     cp_loc l = cp_locof(U, n);
     if (!l.line) return;
-    av_srcfile(M, (av_str){l.file.data, l.file.len});
+    if (gdebug) av_srcfile(M, (av_str){l.file.data, l.file.len});
     av_loc(F, l.line, l.col);
 }
 
@@ -6204,6 +6207,7 @@ static void globals(void)
         int fl = 0;
         if (s->linkage == CP_LINK_INTERNAL) fl |= AV_STATIC;
         if ((s->flags & CP_YF_THREADDUR) || symattr(s, "thread")) fl |= AV_TLS;
+        if (symattr(s, "shared")) fl |= AV_SHARED;   // a GPU group's (gpu.h's __shared__)
         if (cp_typeis(s->ty, CP_IS_CONST)) fl |= AV_RDONLY;
         fl = symattrflags(s, fl);
         cp_attr *al = symattr(s, "aligned");
@@ -6314,6 +6318,7 @@ static int gnuinline(cp_node *d)
 }
 
 static void externfn(cp_sym *s);
+static void gpudesc(cp_sym *s);
 
 static int compileunit(void)
 {
@@ -6329,7 +6334,7 @@ static int compileunit(void)
             // gnu_inline: extern inline is an inline definition only
             int inl = inlineonly(s) || ((d->flags & CP_SC_INLINE) && (d->flags & CP_SC_EXTERN) && gnuinline(d));
             if (s->linkage != CP_LINK_INTERNAL && !inl) need(s);
-            if (symattr(s, "constructor") || symattr(s, "destructor") || symattr(s, "used")) need(s);
+            if (symattr(s, "constructor") || symattr(s, "destructor") || symattr(s, "used") || gpustage(s) >= 0) need(s);
         } else if (d->kind == CP_D_DECL) {
             for (cp_node *m = d->list; m; m = m->next) {
                 if (m->kind == CP_D_DECLARATOR && m->a) cp_walk(m->a, needwalk, 0);
@@ -6348,6 +6353,10 @@ static int compileunit(void)
     usebig = 0;
     useblocks = 0;
     mapclear(&envs);
+    gpuloc = 0;
+    for (cp_node *d = U->decls; d; d = d->next) {
+        if (d->kind == CP_D_FUNC && d->list && d->list->sym && gpustage(d->list->sym) >= 0) gpuloc = 1;
+    }
     for (cp_node *d = U->decls; d; d = d->next) {
         if (d->kind == CP_D_FUNC && d->list && mapget(&needed, d->list->sym)) funcdef(d);
     }
@@ -6370,7 +6379,95 @@ static int compileunit(void)
         av_type ps[3] = {AV_PTR, AV_I32, AV_I32};
         av_extern(M, AV_S("memset"), AV_PTR, 3, ps, 0);
     }
+    for (cp_node *d = U->decls; d && !nerrors; d = d->next) {
+        if (d->kind == CP_D_FUNC && d->list && d->list->sym && gpustage(d->list->sym) >= 0) gpudesc(d->list->sym);
+    }
     return !nerrors;
+}
+
+// GPU functions: __attribute__((kernel)), ((vertex)) or ((pixel)) (gpu.h
+// spells them __kernel__, __vertex__, __pixel__). Each gets a descriptor
+// name__gpu, gpu.h's gpu_fn: its code for Vulkan, WebGPU and WebGL2 (or
+// why it cannot run there), and its CPU entry point.
+static int gpustage(cp_sym *s)
+{
+    if (symattr(s, "kernel")) return AV_GPU_KERNEL;
+    if (symattr(s, "vertex")) return AV_GPU_VERTEX;
+    if (symattr(s, "pixel")) return AV_GPU_PIXEL;
+    return -1;
+}
+
+static void gpubytes(char const *name, av_str b, int text)   // read-only bytes, 0-terminated text
+{
+    av_data *d = av_global(M, avs(name), AV_STATIC | AV_RDONLY);
+    av_dalign(d, 4);
+    av_dbytes(d, b.data, b.len);
+    if (text) av_dzero(d, 1);
+}
+
+static void gpudesc(cp_sym *s)
+{
+    char const *name = linkname(s);
+    int stage = gpustage(s);
+    cp_type *ft = ST(s->ty);
+    int64_t argsize = 0;
+    if (ft && ft->kind == CP_T_FUNC && ft->nargs > 0 && isptr(ft->args[0])) {
+        cp_type *b = ST(ST(ft->args[0])->base);
+        if (b && !isvoid(b) && b->size > 0) argsize = b->size;
+    }
+    static av_arena ga;   // the compiled code, until it is copied into the module
+    static int gamade;
+    if (!gamade) { ga = av_newarena(1 << 22); gamade = 1; }
+    av_mark mk = av_save(&ga);
+    av_gpuout o[3];
+    char const *code[3] = {0, 0, 0}, *why[3] = {0, 0, 0};
+    for (int k = 0; k < 3; k++) {
+        double t0 = timing ? now() : 0;
+        o[k] = av_gpu(&ga, M, avs(name), stage, k);
+        if (timing) fprintf(stderr, "avcc: %s for %s %.2f ms\n", name, k == 0 ? "SPIR-V" : k == 1 ? "WGSL" : "GLSL", now() - t0);
+        if (o[k].code.data) {
+            code[k] = fmt("%s__gpu%d", name, k);
+            gpubytes(code[k], o[k].code, k > 0);
+        } else {   // "name (line N): ..." with the file's name for "line "
+            why[k] = fmt("%s__gpuwhy%d", name, k);
+            av_str w = o[k].why;
+            char const *pre = fmt("%s (line ", name);
+            size_t pl = strlen(pre);
+            if (!gdebug && (size_t)w.len > pl && !memcmp(w.data, pre, pl)) {
+                cp_loc l = cp_locof(U, s->def);
+                char const *f = fmt("%s (%.*s:%.*s", name, (int)l.file.len, l.file.data, (int)((size_t)w.len - pl), w.data + pl);
+                w = avs(f);
+            }
+            gpubytes(why[k], w, 1);
+        }
+    }
+    int ok = o[0].code.data ? 0 : o[1].code.data ? 1 : 2;
+    int32_t flags = o[ok].flags, records = o[2].records, spvlen = o[0].code.data ? (int32_t)o[0].code.len : 0;
+    int64_t flat = (int64_t)o[ok].flat;
+    av_reset(&ga, mk);
+    int words = av_gpucpu(M, avs(name), stage);
+    if (words < 0) return;
+    char const *nm = fmt("%s__gpuname", name);
+    gpubytes(nm, avs(name), 1);
+    av_data *d = av_global(M, avs(fmt("%s__gpu", name)), 0);
+    av_dalign(d, 8);
+    av_daddr(d, avs(nm), 0);
+    av_daddr(d, avs(stage == AV_GPU_KERNEL ? name : fmt("%s__cpu", name)), 0);
+    for (int k = 0; k < 3; k++) {
+        if (code[k]) av_daddr(d, avs(code[k]), 0);
+        else av_dint(d, AV_PTR, 0);
+    }
+    for (int k = 0; k < 3; k++) {
+        if (why[k]) av_daddr(d, avs(why[k]), 0);
+        else av_dint(d, AV_PTR, 0);
+    }
+    av_dint(d, AV_I32, spvlen);
+    av_dint(d, AV_I32, stage);
+    av_dint(d, AV_I32, flags);
+    av_dint(d, AV_I32, words);
+    av_dint(d, AV_I64, flat);
+    av_dint(d, AV_I32, records);
+    av_dint(d, AV_I32, argsize);
 }
 
 // WebAssembly imports a function with its type: an external function's

@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+float bounce(inout float x, float v)
+{
+    if (x < -1.0) { x = -2.0 - x; return -v * 0.9; }
+    if (x > 1.0) { x = 2.0 - x; return -v * 0.9; }
+    return v;
+}
+void main()   // sim_args { particle *p; float dt; }, particle { x, y, z, vx, vy, vz }
+{
+    uint i = item();
+    if (i >= n) return;
+    uint p = ptr(args) + i * 6u;
+    float dt = uintBitsToFloat(at(args + 8u));
+    vec3 pos = vec3(f[p], f[p + 1u], f[p + 2u]), vel = vec3(f[p + 3u], f[p + 4u], f[p + 5u]);
+    vel.y -= 9.8 * dt;
+    pos += vel * dt;
+    vel.x = bounce(pos.x, vel.x);
+    vel.y = bounce(pos.y, vel.y);
+    vel.z = bounce(pos.z, vel.z);
+    f[p] = pos.x; f[p + 1u] = pos.y; f[p + 2u] = pos.z;
+    f[p + 3u] = vel.x; f[p + 4u] = vel.y; f[p + 5u] = vel.z;
+}
