@@ -355,6 +355,10 @@ enum {
     AV_TLS    = 1<<3,  // data: thread-local
     AV_NOINLINE = 1<<4,  // function: never inlined
     AV_INLINE = 1<<5,  // function: inlined whenever possible (level 1 up)
+    // data: shared by a GPU group (see av_gpu): one copy per group of 64
+    // on a GPU; on the CPU targets it is thread-local (AV_TLS, which it
+    // implies), as the CPU device runs a group on one thread
+    AV_SHARED = 1<<6,
 };
 // Set a symbol's flags, replacing the ones it had (to add one, pass the
 // old flags with it), before or after it is defined. Unknown bits are an
@@ -416,8 +420,9 @@ av_error *av_errors(av_module *);
 // Global data is built item by item, packed with no padding between
 // items (use av_dzero for padding). Data that is all zeros goes to .bss
 // (.tbss for AV_TLS), AV_RDONLY data to .rodata, the rest to .data. flags
-// (AV_STATIC, AV_WEAK, AV_RDONLY, AV_TLS; others are an error) are added
-// to the symbol's (see av_symflags). Defining a name twice is an
+// (AV_STATIC, AV_WEAK, AV_RDONLY, AV_TLS, AV_SHARED; others are an
+// error) are added to the symbol's (see av_symflags). Defining a name
+// twice is an
 // error; the second av_global then returns an object whose items go
 // nowhere. The av_d functions take a null av_data and do nothing.
 typedef struct av_data av_data;
@@ -811,9 +816,12 @@ void av_continueif(av_fn *, av_val cond);
 // locations that follow (any number of files per module); av_loc sets
 // the line and column of the following instructions. The first av_loc in
 // a function is its declaration line. A module with no av_srcfile gets
-// no debug info.
+// no debug info. Errors name the file and line of their instruction.
 void av_srcfile(av_module *, av_str path);
 void av_loc(av_fn *, int32_t line, int32_t col);
+// Whether outputs carry debug info (default: when av_srcfile named a
+// file). Off, the files and lines serve only the errors.
+void av_debuginfo(av_module *, int32_t on);
 
 // The current block (from the last label, or structured construct, to the
 // next) rarely runs (an error path, say): optimized code lays it out after
@@ -903,8 +911,11 @@ av_str av_listing(av_arena *, av_module *, av_str obj);
 // Unless entry is given, a built-in _start calls main(argc, argv, envp)
 // and exits with its result (through __libc_start_main when linked
 // dynamically); main must be defined. opt may be null for the defaults.
-// For AArch64 only static executables, with a _start that also sets up
-// thread-local storage.
+// For AArch64 static executables, with a _start that also sets up
+// thread-local storage, and shared libraries (Android's lib<name>.so):
+// imported functions called through PLT stubs bound at load time
+// (DF_BIND_NOW), no TLS descriptors, IFUNCs or copy relocations; libs
+// name the DT_NEEDED libraries (libc.so.6 if none: give Android's).
 //
 // Windows (AV_X86_64_WIN): objs are COFF objects, archives (static
 // libraries and import libraries: mingw's libkernel32.a, libmsvcrt.a and
@@ -977,6 +988,16 @@ typedef struct {
     // For debugging, and for hosts that call functions by table index:
     // every defined function then has a table slot.
     int32_t       wasmkeepall;
+    // A shared library binding its own global symbols to its own
+    // definitions (ld -Bsymbolic): no other library or the executable
+    // can interpose them, and references to them need no symbol lookup
+    // at load time (R_*_RELATIVE). For a program packaged as a library
+    // (Android's lib<name>.so), whose names must not meet the process's.
+    int32_t       symbolic;
+    // The ELF segments' alignment (ld -z max-page-size): 0 is 4 KiB on
+    // x86-64 and 64 KiB on AArch64; else a power of two from 4 KiB to
+    // 64 KiB. Android wants 16 KiB on both (its 16 KiB-page devices).
+    int32_t       maxpage;
     // JavaScript (AV_JS): when jsmap is not null, *jsmap is set to a
     // source map (version 3) of the module's source locations (av_srcfile,
     // av_loc; empty without them), and the module ends with a
@@ -986,6 +1007,73 @@ typedef struct {
     av_str        jsmapurl;
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
+
+// GPU code. A function of the module, and every function it calls
+// (inlined into it), compiled as a GPU entry point: a kernel, run once
+// per item, or a vertex or pixel stage of a draw. The module's target
+// stays the host's: the same functions also compile to native code (the
+// CPU device of the GPU runtime runs them so, docs/gpu.md). The forms:
+//
+//   kernel  void k(PTR args, I32 i): item i of a launch
+//   vertex  V v(PTR args, I32 vertex, I32 instance): V an aggregate of
+//           4-byte F32 and integer fields, its first four F32 the clip
+//           position (x right, y up, z from 0 near to 1 far, w)
+//   pixel   C p(PTR args, V in): C four F32 (red, green, blue, alpha, 0
+//           to 1); in has V's layout, its first four the pixel's window
+//           x and y (pixel centers at .5, y down from the top), depth z
+//           and 1/w, the others interpolated (integers flat)
+//
+// args points to a struct the program fills: GPU memory is one flat
+// space, and a pointer in registers is an offset into it (32 bits), in
+// memory the host's address; loads and stores are plain av_load and
+// av_store, of any scalar or aggregate. Built-ins are calls to these
+// undefined functions: __gpu_barrier() (void; wait for the whole group
+// of 64 and see its memory), __gpu_local() and __gpu_group() (I32: the
+// item's index in its group, and the group's), and the C library's math
+// functions on F32 and F64 (sinf, sqrt, powf and the like). Data with
+// AV_SHARED is the group's shared memory. Anything else a GPU lacks is an
+// error, naming the line: other calls, recursion, data, function
+// addresses, inline assembly, I128, F80, vector values, varargs, alloca.
+//
+// lang is the language: SPIR-V for Vulkan (1.3 binary, little-endian
+// words; Shader, and Float64 when used), WGSL for WebGPU, or GLSL ES
+// 3.00 for WebGL2, which has no shared memory, barriers, atomics other
+// than adds, nor stores from draw stages: there a kernel is a vertex
+// shader whose stores are captured by transform feedback, at most
+// AV_GPU_RECORDS per item, none in a loop and no load after one, and its
+// atomic adds (without using the old value) are added by blending (exact
+// for 32-bit integer totals below 2^24 per launch). I64 arithmetic is
+// done on pairs of 32-bit words on every target (GPUs have no 64-bit
+// integer units to speak of); I64 division and conversions between I64
+// and floats keep Int64 on Vulkan and are errors on WebGPU and WebGL2, as
+// is F64. Where an I64 value only ever feeds 32-bit results (array
+// indexes on 64-bit hosts) it is computed in 32 bits.
+enum { AV_GPU_KERNEL, AV_GPU_VERTEX, AV_GPU_PIXEL };   // stage
+enum { AV_SPIRV, AV_WGSL, AV_GLSL };                   // lang
+enum { AV_GPU_BARRIER = 1, AV_GPU_ATOMIC = 2 };        // av_gpuout's flags
+#define AV_GPU_RECORDS 32
+typedef struct {
+    av_str   code;    // SPIR-V or the source text; null if it cannot run
+    av_str   why;     // then why, as "name (file:line): reason"
+    int32_t  flags;   // AV_GPU_BARRIER: calls __gpu_barrier, so it runs
+                      // for whole groups (i up to n rounded up to 64);
+                      // AV_GPU_ATOMIC: uses atomics
+    int32_t  vary;    // vertex and pixel: words of V (4 bytes each)
+    uint64_t flat;    // bit k: word k of V is an integer (not interpolated)
+    int32_t  records; // GLSL kernels: the stores captured per item
+} av_gpuout;
+// Compile function name for a stage in a language. The module is not
+// changed and gets no errors (the reason a function cannot run on a
+// target is av_gpuout's why), so it can be compiled for every target and
+// still be output. The memory comes from the arena.
+av_gpuout av_gpu(av_arena *, av_module *, av_str name, int32_t stage, int32_t lang);
+// The CPU's entry point of a vertex or pixel stage, added to the module
+// as name__cpu: void (void *args, int32_t vertex, int32_t instance,
+// float *out) for a vertex stage (V's words to out), void (void *args,
+// float const *in, float *color) for a pixel stage. A kernel needs none:
+// it is called as it is. Returns V's words (0 for a kernel), or -1 after
+// an error on the module.
+int32_t av_gpucpu(av_module *, av_str name, int32_t stage);
 
 // Load the module (and extra ELF objects and archives) into memory that
 // the caller maps, for running in process; the JIT is built on this.
@@ -1512,6 +1600,7 @@ struct av_module {
     struct av_wexp *wexps; i32 nwexps, cwexps;   // av_wasmexport
     struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
     struct av_parts *parts;  // av_part, av_partfn (Parts, below); null if none
+    b32         nodebug;     // av_debuginfo(m, 0)
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -2173,10 +2262,11 @@ void av_symflags(av_module *m, av_str name, int32_t flags)
         av_merr_(m, "av_symflags: bad symbol name");
         return;
     }
-    if (flags & ~(AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS|AV_NOINLINE|AV_INLINE)) {
+    if (flags & ~(AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS|AV_NOINLINE|AV_INLINE|AV_SHARED)) {
         av_merr_(m, "av_symflags: unknown flags %d for %S", flags, name);
         return;
     }
+    if (flags & AV_SHARED) flags |= AV_TLS;   // a group runs on one CPU thread
     i32 s = av_intern_(m, name);
     m->syms[s].flags = flags;
 }
@@ -2301,6 +2391,12 @@ void av_srcfile(av_module *m, av_str path)
     }
     *PUSH(m, m->files, m->nfiles, m->cfiles) = av_strdup_(m, path);
     m->curfile = m->nfiles;
+}
+
+void av_debuginfo(av_module *m, int32_t on)
+{
+    GUARD(m, );
+    m->nodebug = !on;
 }
 
 // ----------------------------------------------------------------------
@@ -2456,10 +2552,11 @@ static b32 av_define_(av_module *m, av_str name, u8 kind, i32 *sym)
 av_data *av_global(av_module *m, av_str name, int32_t flags)
 {
     GUARD(m, 0);
-    if (flags & ~(AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS)) {
+    if (flags & ~(AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS|AV_SHARED)) {
         av_merr_(m, "av_global: unknown flags %d for %S", flags, name);
-        flags &= AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS;
+        flags &= AV_STATIC|AV_WEAK|AV_RDONLY|AV_TLS|AV_SHARED;
     }
+    if (flags & AV_SHARED) flags |= AV_TLS;   // a group runs on one CPU thread
     av_data *d = NEW(m, 1, av_data);
     d->m = m;
     d->align = 8;
@@ -20972,7 +21069,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 {
     out->m = m;
     out->jit = jit;
-    out->debug = m->nfiles > 0;   // the JIT's goes to gdb (the hosted layer)
+    out->debug = m->nfiles > 0 && !m->nodebug;   // the JIT's goes to gdb (the hosted layer)
     for (av_fn *f = m->fns; f; f = f->next) {
         if (f->nctl) {
             static char const *names[] = {"av_if", "av_else", "av_loop", "av_switch"};
@@ -23455,7 +23552,8 @@ struct av_image {
     u64         size, textsize, rend, rxend;
     iz          pltfde;
     b32         placed;
-    b32         a64;        // AArch64 objects (static links only)
+    b32         a64;        // AArch64 objects (static links and shared libraries)
+    b32         symbolic;   // a shared library binding to itself (-Bsymbolic)
     u64         page;       // segment alignment
     u64         tlsblk;     // AArch64, built-in _start: the TLS block in .bss
 };
@@ -23576,7 +23674,7 @@ static b32 av_preempt_(av_image *L, av_gsym *g)
 {
     if (!g) return 0;
     if (g->import) return !g->copy;
-    return L->shared && g->exp && (L->objs[g->obj].syms[g->sym].vis & 3) != 3;
+    return L->shared && !L->symbolic && g->exp && (L->objs[g->obj].syms[g->sym].vis & 3) != 3;
 }
 
 static i32 av_gotslot_(av_image *L, i32 oi, i32 si, b32 add);
@@ -23671,6 +23769,88 @@ static b32 av_istls_(av_image *L, i32 oi, i32 si)
     return 0;
 }
 
+// ----------------------------------------------------------------------
+// AArch64 shared libraries (mobile: Android's lib<name>.so)
+// ----------------------------------------------------------------------
+// From position-independent code (av_pic): calls to imported functions
+// go through 16-byte PLT stubs that jump through their GOT slots, which
+// the loader fills at load time (DF_BIND_NOW: no lazy binding, so no
+// PLT0 and no .rela.plt); addresses in data are R_AARCH64_RELATIVE, or
+// R_AARCH64_ABS64 for preemptible symbols. The linker records dynamic
+// relocations by their x86-64 numbers (av_drel) and writes AArch64's.
+// Thread-locals reached by initial exec become R_AARCH64_TLS_TPREL64
+// (Android's loader refuses those in a library it dlopens: avoid TLS).
+// Not supported: IFUNCs, TLS descriptors and local exec in a library.
+static void av_wr_(u8 *p, u64 v, i32 n);
+static iz av_pltsz_(av_image *L) { return L->a64 ? 16 : 8; }
+
+static b32 av_isabs64_(av_image *L, u32 t)
+{
+    return L->a64 ? t == R_AARCH64_ABS64 : t == R_X86_64_64;
+}
+
+static u32 av_adyntype_(u32 t)
+{
+    switch (t) {
+    case R_X86_64_64:        return R_AARCH64_ABS64;
+    case R_X86_64_COPY:      return 1024;   // R_AARCH64_COPY
+    case R_X86_64_GLOB_DAT:  return 1025;   // R_AARCH64_GLOB_DAT
+    case R_X86_64_JUMP_SLOT: return 1026;   // R_AARCH64_JUMP_SLOT
+    case R_X86_64_RELATIVE:  return 1027;   // R_AARCH64_RELATIVE
+    case R_X86_64_DTPMOD64:  return 1028;   // R_AARCH64_TLS_DTPMOD64
+    case R_X86_64_DTPOFF64:  return 1029;   // R_AARCH64_TLS_DTPREL64
+    case R_X86_64_TPOFF64:   return 1030;   // R_AARCH64_TLS_TPREL64
+    case R_X86_64_IRELATIVE: return 1032;   // R_AARCH64_IRELATIVE
+    default:                 return t;
+    }
+}
+
+// The PLT stub at p (address at) for the GOT slot at slot.
+static void av_aplt_(u8 *p, u64 at, u64 slot)
+{
+    i64 pd = (i64)((slot & ~(u64)0xfff) - (at & ~(u64)0xfff)) >> 12;
+    u32 lo = (u32)slot & 0xfff;
+    av_wr_(p, 0x90000010u | ((u32)pd & 3) << 29 | (((u32)pd >> 2) & 0x7ffffu) << 5, 4);   // adrp x16
+    av_wr_(p + 4, 0xf9400211u | (lo >> 3) << 10, 4);   // ldr x17, [x16, #lo]
+    av_wr_(p + 8, 0x91000210u | lo << 10, 4);          // add x16, x16, #lo
+    av_wr_(p + 12, 0xd61f0220u, 4);                    // br x17
+}
+
+// A relocation in an allocated section of an AArch64 shared library: a
+// call to an import gets a PLT stub; what position-dependent code does
+// (absolute addresses narrower than 64 bits, direct references to
+// symbols that may bind elsewhere, local exec TLS) is an error.
+static void av_ashared_(av_image *L, av_obj *o, av_osec *s, av_orel *r, av_osym *sym, av_gsym *g)
+{
+    u32 t = r->type;
+    if (t == R_AARCH64_CALL26 || t == R_AARCH64_JUMP26) {
+        if (g && g->import && g->plt < 0) {
+            *PUSH(L->m, L->plt, L->nplt, L->cplt) = sym->glob;
+            g->plt = L->nplt - 1;
+        }
+        return;
+    }
+    b32 abs = sym->sec == SEC_ABS || (g && g->obj >= 0 && L->objs[g->obj].syms[g->sym].sec == SEC_ABS);
+    b32 direct = t == R_AARCH64_ADR_PREL_PG_HI21 || t == R_AARCH64_ADR_PREL_PG_HI21_NC
+              || t == R_AARCH64_ADD_ABS_LO12_NC || t == R_AARCH64_ADR_PREL_LO21
+              || t == R_AARCH64_LD_PREL_LO19 || t == R_AARCH64_PREL32 || t == R_AARCH64_PREL64
+              || t == R_AARCH64_LDST8_ABS_LO12_NC || t == R_AARCH64_LDST16_ABS_LO12_NC
+              || t == R_AARCH64_LDST32_ABS_LO12_NC || t == R_AARCH64_LDST64_ABS_LO12_NC
+              || t == R_AARCH64_LDST128_ABS_LO12_NC;
+    b32 fixed = t == R_AARCH64_ABS32 || t == R_AARCH64_ABS16 || (t >= 263 && t <= 269)
+             || t == R_AARCH64_TLSLE_ADD_TPREL_HI12 || t == R_AARCH64_TLSLE_ADD_TPREL_LO12
+             || t == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC;
+    if (t == R_AARCH64_TLSDESC_ADR_PAGE21 || t == R_AARCH64_TLSDESC_LD64_LO12
+            || t == R_AARCH64_TLSDESC_ADD_LO12 || t == R_AARCH64_TLSDESC_CALL) {
+        av_lerr_(L, "%S: TLS descriptors (%S in %S) are not supported in an aarch64 shared library",
+                 o->name, sym->name, s->name);
+    } else if (!abs && (fixed || (direct && av_preempt_(L, g)))) {
+        av_lerr_(L, "%S: relocation to %S in %S cannot be used in a shared library:"
+                 " compile with -fPIC", o->name, sym->name, s->name);
+    }
+}
+// ---- end of AArch64 shared libraries -----------------------------------
+
 // Placement class of an input section (see av_linkprep_ placement); for
 // class 1 the priority of .init_array.N or .fini_array.N.
 static i32 av_secclass_(av_str n, i64 *prio)
@@ -23764,7 +23944,7 @@ static b32 av_linkprep_(av_image *L)
             // a shared library's read-only data that holds addresses is
             // relocated by the loader, so it is written
             for (i32 k = 0; k < s->nrels && L->shared && s->out == LS_RODATA; k++) {
-                if (s->rels[k].type == R_X86_64_64) s->out = LS_DATA;
+                if (av_isabs64_(L, s->rels[k].type)) s->out = LS_DATA;   // (aarch64 too)
             }
         }
         for (i32 i = 1; i < o->nsecs; i++) {
@@ -23918,6 +24098,7 @@ static b32 av_linkprep_(av_image *L)
                 if (L->a64) {
                     if ((s->flags & SHF_ALLOC) && (sym->type == STT_GNU_IFUNC || (g && g->type == STT_GNU_IFUNC)))
                         av_lerr_(L, "%S: IFUNC %S is not supported on aarch64", o->name, sym->name);
+                    else if (L->shared && (s->flags & SHF_ALLOC)) av_ashared_(L, o, s, r, sym, g);   // mobile
                     continue;
                 }
                 if ((s->flags & SHF_ALLOC) && (sym->type == STT_GNU_IFUNC
@@ -24169,7 +24350,7 @@ static b32 av_linkprep_(av_image *L)
         g->copy = 2;
         ls[LS_BSS].size += g->libsize;
     }
-    if (L->nplt) {
+    if (L->nplt && !L->a64) {   // (aarch64's stubs have none: they keep the caller's frame)
         // unwind info for the PLT: the CIE's initial rules (CFA = rsp+8)
         static const u8 cie[24] = {
             20, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, 16, 1, 0x1b,
@@ -24203,7 +24384,7 @@ static b32 av_linkprep_(av_image *L)
         }
     }
     // PLT and GOT contents are filled when relocating
-    av_putz_(m, &ls[LS_PLT].b, 8*(iz)L->nplt);
+    av_putz_(m, &ls[LS_PLT].b, av_pltsz_(L)*(iz)L->nplt);
     av_putz_(m, &ls[LS_GOT].b, 8*(iz)(L->ngot + L->nplt));   // the PLT's slots last
     ls[LS_PLT].align = ls[LS_GOT].align = 8;
     if (ls[LS_TDATA].b.len || ls[LS_TBSS].size) {
@@ -24399,7 +24580,7 @@ static b32 av_linkprep_(av_image *L)
                 for (i32 k = 0; k < s->nrels; k++) {
                     av_orel *r = &s->rels[k];
                     av_osym *sym = &o->syms[r->sym];
-                    if (r->type != R_X86_64_64) continue;
+                    if (!av_isabs64_(L, r->type)) continue;
                     av_gsym *g = sym->glob >= 0 && sym->bind != STB_LOCAL ? &L->g[sym->glob] : 0;
                     b32 pre = av_preempt_(L, g);
                     b32 abs = sym->sec == SEC_ABS || (g && g->obj >= 0
@@ -24495,7 +24676,7 @@ static b32 av_linkprep_(av_image *L)
     for (i32 gi = 0; gi < L->ng; gi++) {
         av_gsym *g = &L->g[gi];
         if (g->obj >= 0 && g->plt >= 0) {
-            g->addr = ls[LS_PLT].addr + 8*(u64)g->plt;   // an IFUNC
+            g->addr = ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)g->plt;   // an IFUNC
         } else if (g->obj >= 0 && L->objs[g->obj].syms[g->sym].sec != SEC_COMMON) {
             av_osym *s = &L->objs[g->obj].syms[g->sym];
             if (s->sec == SEC_ABS) g->addr = (u64)s->value;   // absolute: fixed later
@@ -24511,7 +24692,7 @@ static b32 av_linkprep_(av_image *L)
         } else if (g->copy) {
             continue;
         } else if (g->obj < 0 && g->plt >= 0) {
-            g->addr = ls[LS_PLT].addr + 8*(u64)g->plt;   // calls go through the PLT
+            g->addr = ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)g->plt;   // calls go through the PLT
         } else if (g->obj < 0 && !L->jit) {
             g->addr = 0;
         }
@@ -24682,16 +24863,17 @@ static b32 av_linkapply_(av_image *L, u64 base)
     // absolute symbol addresses in the JIT are already absolute
     #define AV_ABSADDR(g) ((g)->obj < 0 && L->jit && (g)->plt < 0)
     for (i32 i = 0; i < L->nplt; i++) {
-        u8 *p = ls[LS_PLT].b.data + 8*i;
-        u64 at = ls[LS_PLT].addr + 8*(u64)i;
+        u8 *p = ls[LS_PLT].b.data + av_pltsz_(L)*i;
+        u64 at = ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)i;
         u64 slot = ls[LS_GOT].addr + 8*(u64)(L->ngot + i);
+        if (L->a64) { av_aplt_(p, at, slot); continue; }   // mobile
         p[0] = 0xff;
         p[1] = 0x25;
         av_wr_(p + 2, slot - (at + 6), 4);
         p[6] = 0x66;
         p[7] = 0x90;
     }
-    if (L->nplt) {
+    if (L->nplt && !L->a64) {
         u64 at = base + ls[LS_EHFRAME].addr + (u64)L->pltfde + 8;
         av_wr_(ls[LS_EHFRAME].b.data + L->pltfde + 8, base + ls[LS_PLT].addr - at, 4);
     }
@@ -24886,7 +25068,8 @@ static b32 av_linkapply_(av_image *L, u64 base)
             {4, base + ls[LS_HASH].addr}, {5, base + ls[LS_DYNSTR].addr},
             {6, base + ls[LS_DYNSYM].addr}, {10, (u64)ls[LS_DYNSTR].b.len}, {11, 24},
             {7, base + ls[LS_RELADYN].addr}, {8, (u64)ls[LS_RELADYN].b.len}, {9, 24},
-            {21, 0}, {24, 0}, {30, L->statictls ? 0x18 : 8}, {0x6ffffffb, 1}, {14, L->sonameoff},
+            {21, 0}, {24, 0}, {30, (L->statictls ? 0x18u : 8u) | (L->symbolic ? 2u : 0u)}, {16, 0},
+            {0x6ffffffb, 1}, {14, L->sonameoff},
             {25, base + ls[LS_INITARRAY].addr}, {27, (u64)ls[LS_INITARRAY].b.len},
             {26, base + ls[LS_FINIARRAY].addr}, {28, (u64)ls[LS_FINIARRAY].b.len},
             {0x6ffffff0, base + ls[LS_VERSYM].addr}, {0x6ffffffe, base + ls[LS_VERNEED].addr},
@@ -24900,6 +25083,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
             if ((tags[i][0] == 26 || tags[i][0] == 28) && !ls[LS_FINIARRAY].b.len) continue;
             if (tags[i][0] >= 0x6ffffff0 && !L->nverneed) continue;
             if ((tags[i][0] == 21 && L->shared) || (tags[i][0] == 14 && !L->soname.len)) continue;
+            if (tags[i][0] == 16 && !L->symbolic) continue;   // DT_SYMBOLIC
             if ((tags[i][0] == 32 || tags[i][0] == 33) && !ls[LS_PREINITARRAY].b.len) continue;
             if ((tags[i][0] == 12 && !ls[LS_INIT].b.len) || (tags[i][0] == 13 && !ls[LS_FINI].b.len)) continue;
             av_wr_(e + 16*nt, tags[i][0], 8);
@@ -24918,7 +25102,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
         else if (d->obj >= 0) add += base + av_symaddr2_(L, d->obj, d->sym);
         u8 *e = ls[LS_RELADYN].b.data + 24*i;
         av_wr_(e, off, 8);
-        av_wr_(e + 8, (u64)d->dyn << 32 | d->type, 8);
+        av_wr_(e + 8, (u64)d->dyn << 32 | (L->a64 ? av_adyntype_(d->type) : d->type), 8);
         av_wr_(e + 16, add, 8);
     }
     #undef AV_ABSADDR
@@ -25327,8 +25511,8 @@ static av_str av_writeexe_(av_image *L, u64 entry)
             av_put1_(m, &symtab, STT_FUNC);
             av_put1_(m, &symtab, 0);
             av_putle_(m, &symtab, (u64)ls[LS_PLT].shidx, 2);
-            av_putle_(m, &symtab, base + ls[LS_PLT].addr + 8*(u64)i, 8);
-            av_putle_(m, &symtab, 8, 8);
+            av_putle_(m, &symtab, base + ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)i, 8);
+            av_putle_(m, &symtab, (u64)av_pltsz_(L), 8);
             nsym++;
         }
         if (pass == 0) {
@@ -26518,6 +26702,14 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         L->shared = shared;
         L->expdyn = opt->exportdynamic != 0;
         L->soname = opt->soname;
+        L->symbolic = shared && opt->symbolic;
+        if (opt->maxpage) {
+            if (opt->maxpage < 0x1000 || opt->maxpage > 0x10000 || (opt->maxpage & (opt->maxpage - 1))) {
+                av_merr_(m, "av_link: maxpage %d is not a power of two from 4096 to 65536", opt->maxpage);
+                return none;
+            }
+            L->page = (u64)opt->maxpage;
+        }
         L->libs = opt->libs;
         L->libbytes = opt->libbytes;
         L->alsobytes = opt->alsobytes;
@@ -26527,8 +26719,9 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         L->nlibs = opt->nlibs;
         L->interp = opt->interp.len ? opt->interp : S("/lib64/ld-linux-x86-64.so.2");
         L->dynamic = opt->nlibs > 0 || shared;
-        if (L->a64 && L->dynamic) av_lerr_(L, "aarch64: only static executables can be linked");
-        if (L->a64) L->nodynamic = 1;
+        if (L->a64 && L->dynamic && !shared)
+            av_lerr_(L, "aarch64: only static executables and shared libraries can be linked");
+        if (L->a64 && !shared) L->nodynamic = 1;
         if (!L->dynamic) {
             // dynamic if anything is undefined (after what archives supply)
             av_pullarchives_(L);
@@ -30295,6 +30488,3492 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     }
     if (m->errors) return none;
     return av_bufstr_(m, &out);
+}
+
+// ----------------------------------------------------------------------
+// GPU code (av_gpu)
+// ----------------------------------------------------------------------
+//
+// The entry function and what it calls are copied into a module of their
+// own, every callee marked AV_INLINE, and optimized at level 2: one
+// function. Its control flow graph is then structured from the loop
+// nesting and post-dominators: a loop is a loop whose exits break out
+// (to a selector when there are several), a branch an if whose arms end
+// where the branch's immediate post-dominator in its loop begins (a node
+// reached from both arms otherwise is copied; returns are kept in place).
+// The instructions become GIR: statements (set a variable, store a word,
+// an atomic, an if, a loop, ...) over typed expression trees on 32- and
+// 64-bit words and floats, with memory as arrays of 32-bit words (the
+// global one, the group's shared one, a private one per stack slot).
+// SPIR-V, WGSL and GLSL are printed from that. A pointer in a register
+// is a byte offset into its memory (which one is known statically: a
+// pointer that may point into two is an error); in memory it is the
+// host's address, the global memory's base (a uniform) added. An I64
+// value whose high half nothing needs is computed in 32 bits.
+
+enum { GT_VOID, GT_BOOL, GT_U32, GT_U64, GT_F32, GT_F64 };
+
+enum {
+    GX_CONST, GX_VAR, GX_IN, GX_LOAD,
+    // integers (GT_U32 or GT_U64; the operation has the signedness)
+    GX_ADD, GX_SUB, GX_MUL, GX_UDIV, GX_SDIV, GX_UREM, GX_SREM, GX_AND, GX_OR, GX_XOR,
+    GX_SHL, GX_SHR, GX_SAR,   // counts below the width
+    GX_NEG, GX_NOT, GX_CLZ, GX_CTZ, GX_POPCNT,
+    // floats
+    GX_FADD, GX_FSUB, GX_FMUL, GX_FDIV, GX_FNEG, GX_FMIN, GX_FMAX, GX_FMA,
+    GX_MATH,    // k: GM_*, one or two operands
+    // comparisons, GT_BOOL
+    GX_EQ, GX_NE, GX_ULT, GX_ULE, GX_SLT, GX_SLE, GX_FEQ, GX_FNE, GX_FLT, GX_FLE, GX_ISNAN,
+    GX_LAND, GX_LOR, GX_LNOT,
+    GX_SEL,     // a ? b : c
+    GX_B2U,     // a bool as 1 or 0
+    GX_ZEXT, GX_SEXT, GX_TRUNC, GX_HI, GX_PACK,   // u32 <-> u64; PACK: lo a, hi b
+    GX_U2F, GX_S2F, GX_F2U, GX_F2S, GX_FCVT,      // to type t
+    GX_BITS,    // u32 <-> f32, u64 <-> f64
+    GX_MULHI,   // u32 a * b's high word (SPIR-V only: av_gpairs_ makes it)
+};
+enum {
+    GM_SQRT, GM_FABS, GM_FLOOR, GM_CEIL, GM_TRUNC, GM_RINT, GM_SIN, GM_COS, GM_TAN,
+    GM_ASIN, GM_ACOS, GM_ATAN, GM_SINH, GM_COSH, GM_TANH, GM_EXP, GM_EXP2, GM_LOG, GM_LOG2,
+    GM_POW, GM_ATAN2,   // two operands
+};
+// inputs (GX_IN's k)
+enum { GI_ARGS, GI_INDEX, GI_N, GI_BASELO, GI_BASEHI, GI_VERTEX, GI_INSTANCE, GI_LOCAL, GI_GROUP,
+       GI_FRAG, GI_VARY };   // FRAG: c the component (f32); VARY: c the word (u32 bits)
+enum { GSP_GLOBAL, GSP_SHARED, GSP_PRIV };   // memories: GSP_PRIV + slot
+
+typedef struct { u8 op, t; i32 a, b, c; u64 k; } av_gx;
+
+enum {
+    GS_SET,     // var a = b
+    GS_STORE,   // memory k: word a = b
+    GS_STBITS,  // memory k: word a = word a & ~c | b (b inside c)
+    GS_ATOM,    // var a = old word b of memory k, op sub with c (and d: CAS's expected)
+    GS_BARRIER, GS_FENCE,
+    GS_OUT,     // output word a = b (u32 bits)
+    GS_IF,      // if (a) list b else list c
+    GS_LOOP,    // loop list b (it ends in a break, continue or return)
+    GS_BREAK, GS_CONT, GS_RET,
+};
+typedef struct { u8 op, sub; i32 a, b, c, d; i64 k; i32 next, line, file; } av_gs;
+typedef struct { i32 first, last; } av_glist;
+
+enum { PV_UNSET = -1, PV_GLOBAL = -2, PV_SHARED = -3, PV_MIXED = -4 };
+
+typedef struct {
+    av_module *m0;            // the module asked
+    av_module *m;             // the copy
+    av_fn     *f;             // the entry, everything inlined
+    i32        stage, lang;
+    av_str     name;
+    av_gx     *x;   i32 nx, cx;
+    av_gs     *s;   i32 ns, cs;
+    u8        *vt;  i32 nvar, cvar;   // variable types (GT_*)
+    i32       *var;                    // IR value -> variable, -1
+    u8        *wide;                   // I64 value computed in 64 bits
+    u8        *used;                   // value used as an operand
+    u8        *tz;                     // integer value's low bits known 0 (up to 32)
+    i32        aw, awoff;              // the last address's word index (aligned), and its byte offset
+    i32        argp;                   // the args parameter (never assigned), or 0
+    av_glist   argl;                   // loads of args' fields, done first (args are read-only)
+    i64       *akey; i32 *avar; i32 na, ca;   // their (offset, type) and variables
+    i32       *pv;                     // PTR value's memory: PV_*, or a slot
+    i32        sel;                    // variable: which exit a loop took
+    i32        line, file;             // of the instruction being translated
+    b32        bad;
+    av_str     why;
+    i32        flags;                  // AV_GPU_*
+    i64        shsize;                 // bytes of group memory
+    i64       *shoff;                  // m's symbol -> offset in it, -1
+    i32        vary;                   // varying words
+    u64        flat, isf;              // varying words: integers; (pixel color: all floats)
+    i32        retwords;               // words a vertex or pixel stage returns
+    b32        atomg, atoms;           // global, shared memory used atomically (WGSL's types)
+    b32        need64i, need64f;       // GT_U64, GT_F64 used
+    i32        nrec;                   // GLSL kernels: store records
+    b32        inloop, stored;
+    // the control flow graph
+    i32        nb;
+    i32       *bstart, *bend, *bat;
+    i32       *succ, *nsucc, *succat;
+    i32       *pred, *npred, *predat;
+    i32       *rpo, *order, nrpo;
+    i32       *idom;
+    i32       *lh, *lparent;           // innermost loop's header, -1; a header's parent loop
+    u8        *ishead, *term;
+    i32       *exits, *nexits, *exitat;   // a loop's exit targets
+    i32       *ipdp, *ipds;            // immediate post-dominators: as a block, as a loop
+    i64        budget;
+} av_gg;
+
+static void av_gerr_(av_gg *g, char const *fmt, ...)
+{
+    if (g->bad) return;
+    g->bad = 1;
+    av_module *m = g->m;
+    av_buf b = {0};
+    av_putstr_(m, &b, g->name);
+    if (g->line) {
+        av_putstr_(m, &b, S(" ("));
+        if (g->file > 0 && g->file <= g->m0->nfiles) {
+            av_putstr_(m, &b, g->m0->files[g->file - 1]);
+            av_put1_(m, &b, ':');
+        } else {
+            av_putstr_(m, &b, S("line "));
+        }
+        av_putdec_(m, &b, g->line);
+        av_put1_(m, &b, ')');
+    }
+    av_putstr_(m, &b, S(": "));
+    va_list ap;
+    va_start(ap, fmt);
+    av_vfmt_(m, &b, fmt, ap);
+    va_end(ap);
+    g->why = av_bufstr_(m, &b);
+}
+
+static char const *av_glangname_(i32 lang)
+{
+    return lang == AV_SPIRV ? "Vulkan" : lang == AV_WGSL ? "WebGPU" : "WebGL2";
+}
+
+// ---- expressions and statements
+
+static i32 av_gx_(av_gg *g, u8 op, u8 t, i32 a, i32 b, i32 c, u64 k)
+{
+    av_gx *x = PUSH(g->m, g->x, g->nx, g->cx);
+    x->op = op; x->t = t; x->a = a; x->b = b; x->c = c; x->k = k;
+    if (t == GT_U64) g->need64i = 1;
+    if (t == GT_F64) g->need64f = 1;
+    return g->nx - 1;
+}
+static i32 av_gk_(av_gg *g, u8 t, u64 k) { return av_gx_(g, GX_CONST, t, -1, -1, -1, k); }
+static i32 av_gu_(av_gg *g, u32 k) { return av_gk_(g, GT_U32, k); }
+static i32 av_g2_(av_gg *g, u8 op, u8 t, i32 a, i32 b)
+{
+    if (t == GT_U32 && a >= 0 && b >= 0 && g->x[a].op == GX_CONST && g->x[b].op == GX_CONST) {
+        // folded: WGSL rejects constant expressions that overflow
+        u32 x = (u32)g->x[a].k, y = (u32)g->x[b].k;
+        switch (op) {
+        case GX_ADD: return av_gk_(g, t, (u32)(x + y));
+        case GX_SUB: return av_gk_(g, t, (u32)(x - y));
+        case GX_MUL: return av_gk_(g, t, (u32)(x * y));
+        case GX_AND: return av_gk_(g, t, x & y);
+        case GX_OR: return av_gk_(g, t, x | y);
+        case GX_XOR: return av_gk_(g, t, x ^ y);
+        case GX_SHL: if (y < 32) return av_gk_(g, t, (u32)(x << y)); break;
+        case GX_SHR: if (y < 32) return av_gk_(g, t, x >> y); break;
+        case GX_SAR: if (y < 32) return av_gk_(g, t, (u32)((i32)x >> y)); break;
+        default: break;
+        }
+    }
+    return av_gx_(g, op, t, a, b, -1, 0);
+}
+static i32 av_g1_(av_gg *g, u8 op, u8 t, i32 a) { return av_gx_(g, op, t, a, -1, -1, 0); }
+static i32 av_gin_(av_gg *g, i32 which, u8 t, i32 c) { return av_gx_(g, GX_IN, t, -1, -1, c, (u64)which); }
+static i32 av_gvar_(av_gg *g, i32 var) { return av_gx_(g, GX_VAR, g->vt[var], var, -1, -1, 0); }
+static i32 av_gld_(av_gg *g, i32 sp, i32 word) { return av_gx_(g, GX_LOAD, GT_U32, word, -1, -1, (u64)sp); }
+static b32 av_giscon_(av_gg *g, i32 x, u64 *k)
+{
+    if (g->x[x].op != GX_CONST) return 0;
+    if (k) *k = g->x[x].k;
+    return 1;
+}
+
+static i32 av_gnewvar_(av_gg *g, u8 t)
+{
+    *PUSH(g->m, g->vt, g->nvar, g->cvar) = t;
+    if (t == GT_U64) g->need64i = 1;
+    if (t == GT_F64) g->need64f = 1;
+    return g->nvar - 1;
+}
+
+static i32 av_gs_(av_gg *g, u8 op)
+{
+    av_gs *s = PUSH(g->m, g->s, g->ns, g->cs);
+    av_zero_(s, (iz)sizeof(*s));
+    s->op = op;
+    s->a = s->b = s->c = s->d = -1;
+    s->next = -1;
+    s->line = g->line;
+    s->file = g->file;
+    return g->ns - 1;
+}
+static void av_gadd_(av_gg *g, av_glist *l, i32 st)
+{
+    if (l->last < 0) l->first = st;
+    else g->s[l->last].next = st;
+    l->last = st;
+}
+static void av_gset_(av_gg *g, av_glist *l, i32 var, i32 x)
+{
+    i32 st = av_gs_(g, GS_SET);
+    g->s[st].a = var;
+    g->s[st].b = x;
+    av_gadd_(g, l, st);
+}
+
+// ---- the copy: entry and callees, inlined and optimized
+
+static i32 av_gfind_(av_module *m, av_str name)   // a symbol by name, without adding it
+{
+    av_symtrie *t = m->symtab;
+    for (u64 h = av_hash_(name); t; h <<= 2) {
+        if (av_eq_(t->name, name)) return t->sym;
+        t = t->child[h >> 62];
+    }
+    return -1;
+}
+
+static void *av_gdup_(av_module *m, void const *p, iz n, iz size)
+{
+    if (!p || n <= 0) return 0;
+    void *r = av_new_(m, n, size, 16);
+    av_cpy_(r, p, n * size);
+    return r;
+}
+
+static av_fn *av_gclone_(av_gg *g, av_fn *f0, b32 entry)
+{
+    av_module *m = g->m, *m0 = g->m0;
+    i32 s = av_intern_(m, m0->syms[f0->sym].name);
+    if (m->syms[s].kind == SK_FUNC) return m->syms[s].fn;
+    av_fn *f = NEW(m, 1, av_fn);
+    *f = *f0;
+    f->m = m;
+    f->next = 0;
+    f->sym = s;
+    f->optimized = f->rotated = 0;
+    f->vals = (av_value *)av_gdup_(m, f0->vals, f0->nvals, (iz)sizeof(av_value)); f->cvals = f0->nvals;
+    f->ins = (av_ins *)av_gdup_(m, f0->ins, f0->nins, (iz)sizeof(av_ins)); f->cins = f0->nins;
+    f->params = (i32 *)av_gdup_(m, f0->params, f0->nparams, (iz)sizeof(i32)); f->cparams = f0->nparams;
+    f->lbl = (i32 *)av_gdup_(m, f0->lbl, f0->nlbls, (iz)sizeof(i32)); f->clbls = f0->nlbls;
+    f->slots = (av_slot *)av_gdup_(m, f0->slots, f0->nslots, (iz)sizeof(av_slot)); f->cslots = f0->nslots;
+    f->pool = (i64 *)av_gdup_(m, f0->pool, f0->npool, (iz)sizeof(i64)); f->cpool = f0->npool;
+    f->ctl = 0; f->nctl = f->cctl = 0;
+    f->cases = 0; f->ncases = f->ccases = 0;
+    f->asms = 0; f->nasms = f->casms = 0;
+    f->cold = (u8 *)av_gdup_(m, f0->cold, f0->ncold, 1);
+    m->syms[s].kind = SK_FUNC;
+    m->syms[s].fn = f;
+    m->syms[s].flags = entry ? AV_NOINLINE : AV_INLINE | AV_STATIC;
+    if (m->lastfn) m->lastfn->next = f;
+    else m->fns = f;
+    m->lastfn = f;
+    for (i32 v = 1; v < f->nvals; v++) {   // symbols by name in the copy
+        if (f->vals[v].kind != V_SYM) continue;
+        i32 r0 = f->vals[v].ref;
+        i32 r = av_intern_(m, m0->syms[r0].name);
+        f->vals[v].ref = r;
+        av_symbol *x0 = &m0->syms[r0];
+        if (x0->kind == SK_FUNC && x0->fn && m->syms[r].kind != SK_FUNC) av_gclone_(g, x0->fn, 0);
+        else if (x0->kind != SK_FUNC) m->syms[r].flags = x0->flags & ~(AV_INLINE | AV_NOINLINE);
+    }
+    return f;
+}
+
+// ---- the control flow graph and its structure
+
+static i32 av_gsuccadd_(av_gg *g, i32 k, i32 ns, i32 lbl)
+{
+    i32 b = g->bat[g->f->lbl[lbl]];
+    for (i32 j = g->succat[k]; j < ns; j++) if (g->succ[j] == b) return ns;
+    g->succ[ns] = b;
+    return ns + 1;
+}
+
+static av_ins *av_gterm_(av_gg *g, i32 k)   // block k's terminator, or null (falls through)
+{
+    i32 e = g->bend[k];
+    if (e >= g->f->nins) return 0;
+    av_ins *t = &g->f->ins[e];
+    return av_isterm_(t->op) ? t : 0;
+}
+
+static i32 av_gidom_(av_gg *g, i32 a, i32 b)
+{
+    while (a != b) {
+        while (g->rpo[a] > g->rpo[b]) a = g->idom[a];
+        while (g->rpo[b] > g->rpo[a]) b = g->idom[b];
+    }
+    return a;
+}
+
+static b32 av_ginbody_(av_gg *g, i32 x, i32 h)
+{
+    i32 y = g->lh[x];
+    while (y >= 0 && y != h) y = g->lparent[y];
+    return y == h;
+}
+
+static b32 av_gcfg_(av_gg *g)
+{
+    av_module *m = g->m;
+    av_fn *f = g->f;
+    i32 n = f->nins, nb = 0;
+    g->bat = NEW(m, n + 1, i32);
+    g->bstart = NEW(m, n + 2, i32);
+    g->bend = NEW(m, n + 2, i32);
+    for (i32 i = 0; i <= n; i++) g->bat[i] = -1;
+    for (i32 i = 0; i < n; i++) {
+        if ((i == 0 || f->ins[i].op == O_LABEL) && (i > 0 || nb == 0)) {
+            g->bstart[nb] = i;
+            g->bat[i] = nb++;
+        }
+    }
+    if (!nb) { g->bstart[0] = 0; g->bat[0] = 0; nb = 1; }
+    g->nb = nb;
+    for (i32 k = 0; k < nb; k++) {
+        i32 e = k + 1 < nb ? g->bstart[k + 1] : n;
+        g->bend[k] = e;
+        for (i32 i = g->bstart[k]; i < e; i++) {
+            if (av_isterm_(f->ins[i].op)) { g->bend[k] = i; break; }
+        }
+    }
+    g->nsucc = NEW(m, nb + 1, i32);
+    g->succat = NEW(m, nb + 1, i32);
+    i32 cap = nb * 2 + 16, ns = 0;
+    for (i32 k = 0; k < nb; k++) {
+        av_ins *t = av_gterm_(g, k);
+        if (t && t->op == O_SWITCH) cap += (i32)f->pool[t->imm] + 1;
+    }
+    g->succ = NEW(m, cap, i32);
+    g->term = NEW(m, nb + 1, u8);
+    for (i32 k = 0; k < nb; k++) {
+        g->succat[k] = ns;
+        av_ins *t = av_gterm_(g, k);
+        if (!t) {
+            if (k + 1 < nb) g->succ[ns++] = k + 1;
+            else g->term[k] = 1;
+        } else if (t->op == O_JMP) {
+            ns = av_gsuccadd_(g, k, ns, (i32)t->imm);
+        } else if (t->op == O_BR) {
+            ns = av_gsuccadd_(g, k, ns, t->b);
+            ns = av_gsuccadd_(g, k, ns, (i32)t->imm);
+        } else if (t->op == O_SWITCH) {
+            i64 nc = f->pool[t->imm];
+            for (i64 c = 0; c < nc; c++) ns = av_gsuccadd_(g, k, ns, (i32)f->pool[t->imm + 2 + 2*c]);
+            ns = av_gsuccadd_(g, k, ns, t->b);
+        } else {
+            g->term[k] = 1;   // return, unreachable
+        }
+        g->nsucc[k] = ns - g->succat[k];
+    }
+    // predecessors
+    g->npred = NEW(m, nb + 1, i32);
+    g->predat = NEW(m, nb + 1, i32);
+    g->pred = NEW(m, ns + 1, i32);
+    for (i32 k = 0; k < nb; k++) for (i32 j = 0; j < g->nsucc[k]; j++) g->npred[g->succ[g->succat[k] + j]]++;
+    for (i32 k = 0, at = 0; k < nb; k++) { g->predat[k] = at; at += g->npred[k]; g->npred[k] = 0; }
+    for (i32 k = 0; k < nb; k++) {
+        for (i32 j = 0; j < g->nsucc[k]; j++) {
+            i32 s = g->succ[g->succat[k] + j];
+            g->pred[g->predat[s] + g->npred[s]++] = k;
+        }
+    }
+    // reverse postorder from block 0
+    g->rpo = NEW(m, nb + 1, i32);
+    g->order = NEW(m, nb + 1, i32);
+    for (i32 k = 0; k < nb; k++) g->rpo[k] = -2;
+    i32 *stk = NEW(m, nb + 1, i32), *it = NEW(m, nb + 1, i32), sp = 0, np = 0;
+    i32 *post = NEW(m, nb + 1, i32);
+    stk[sp] = 0; it[sp++] = 0; g->rpo[0] = -1;
+    while (sp) {
+        i32 k = stk[sp - 1];
+        if (it[sp - 1] < g->nsucc[k]) {
+            i32 s = g->succ[g->succat[k] + it[sp - 1]++];
+            if (g->rpo[s] == -2) { g->rpo[s] = -1; stk[sp] = s; it[sp++] = 0; }
+            continue;
+        }
+        post[np++] = k;
+        sp--;
+    }
+    g->nrpo = np;
+    for (i32 j = 0; j < np; j++) {
+        g->order[j] = post[np - 1 - j];
+        g->rpo[post[np - 1 - j]] = j;
+    }
+    // dominators (Cooper, Harvey, Kennedy)
+    g->idom = NEW(m, nb + 1, i32);
+    for (i32 k = 0; k < nb; k++) g->idom[k] = -1;
+    g->idom[0] = 0;
+    for (b32 ch = 1; ch; ) {
+        ch = 0;
+        for (i32 j = 1; j < np; j++) {
+            i32 b = g->order[j], d = -1;
+            for (i32 q = 0; q < g->npred[b]; q++) {
+                i32 p = g->pred[g->predat[b] + q];
+                if (g->rpo[p] < 0 || g->idom[p] < 0) continue;
+                d = d < 0 ? p : av_gidom_(g, p, d);
+            }
+            if (d != g->idom[b]) { g->idom[b] = d; ch = 1; }
+        }
+    }
+    // loops: a back edge goes to a block dominating its source; any other
+    // edge going back in reverse postorder makes the graph irreducible
+    g->ishead = NEW(m, nb + 1, u8);
+    g->lh = NEW(m, nb + 1, i32);
+    g->lparent = NEW(m, nb + 1, i32);
+    for (i32 k = 0; k < nb; k++) g->lh[k] = g->lparent[k] = -1;
+    for (i32 j = 0; j < np; j++) {
+        i32 x = g->order[j];
+        for (i32 q = 0; q < g->nsucc[x]; q++) {
+            i32 s = g->succ[g->succat[x] + q];
+            if (g->rpo[s] > g->rpo[x]) continue;
+            i32 d = x;
+            while (d != s && d != 0) d = g->idom[d];
+            if (d != s) {
+                g->line = f->ins[g->bstart[s]].line;
+                g->file = f->ins[g->bstart[s]].file;
+                av_gerr_(g, "irreducible control flow (a jump into a loop) cannot run on a GPU");
+                return 0;
+            }
+            g->ishead[s] = 1;
+        }
+    }
+    i32 *wl = NEW(m, nb + 1, i32);
+    u8 *mark = NEW(m, nb + 1, u8);
+    for (i32 j = np - 1; j >= 0; j--) {   // inner loops (later headers) first
+        i32 h = g->order[j];
+        if (!g->ishead[h]) continue;
+        av_zero_(mark, nb + 1);
+        i32 nw = 0;
+        mark[h] = 1;
+        for (i32 q = 0; q < g->npred[h]; q++) {
+            i32 p = g->pred[g->predat[h] + q];
+            if (g->rpo[p] < 0 || g->rpo[p] < g->rpo[h] || mark[p]) continue;
+            mark[p] = 1;
+            wl[nw++] = p;
+        }
+        while (nw) {
+            i32 x = wl[--nw];
+            for (i32 q = 0; q < g->npred[x]; q++) {
+                i32 p = g->pred[g->predat[x] + q];
+                if (g->rpo[p] < 0 || mark[p]) continue;
+                mark[p] = 1;
+                wl[nw++] = p;
+            }
+        }
+        for (i32 k = 0; k < nb; k++) {
+            if (!mark[k]) continue;
+            if (g->lh[k] < 0) g->lh[k] = h;
+            if (g->ishead[k] && k != h && g->lparent[k] < 0) g->lparent[k] = h;
+        }
+    }
+    // each loop's exits: blocks outside it that it branches to; a block
+    // that only returns is not one (it is copied where it is jumped to)
+    g->nexits = NEW(m, nb + 1, i32);
+    g->exitat = NEW(m, nb + 1, i32);
+    g->exits = NEW(m, ns + 1, i32);
+    i32 ne = 0;
+    for (i32 h = 0; h < nb; h++) {
+        g->exitat[h] = ne;
+        if (!g->ishead[h] || g->rpo[h] < 0) continue;
+        for (i32 x = 0; x < nb; x++) {
+            if (g->rpo[x] < 0 || !av_ginbody_(g, x, h)) continue;
+            for (i32 q = 0; q < g->nsucc[x]; q++) {
+                i32 s = g->succ[g->succat[x] + q];
+                if (av_ginbody_(g, s, h)) continue;
+                b32 have = 0;
+                for (i32 e = g->exitat[h]; e < ne; e++) have |= g->exits[e] == s;
+                if (!have) g->exits[ne++] = s;
+            }
+        }
+        g->nexits[h] = ne - g->exitat[h];
+    }
+    return 1;
+}
+
+// Where an edge to s goes within the region of loop L (-1: the function):
+// to s itself, to a loop of L's (its header), or -1 out of the region (a
+// continue, an exit, a block that only returns).
+static b32 av_gexit_(av_gg *g, i32 L, i32 s)
+{
+    // a block that returns, reached once and not from a loop: placed at
+    // the jump (one reached more often is a join; from a loop, an exit:
+    // GPU compilers handle a return inside a loop worst)
+    return g->term[s] && L < 0 && g->npred[s] <= 1;
+}
+static i32 av_gto_(av_gg *g, i32 L, i32 s)
+{
+    if (L >= 0 && (s == L || !av_ginbody_(g, s, L))) return -1;
+    if (av_gexit_(g, L, s)) return -1;
+    if (g->lh[s] == L) return s;
+    if (g->ishead[s] && g->lparent[s] == L) return s;
+    return -1;   // into a loop not through its header: irreducible (found already)
+}
+
+// region successors of x (as a block, or as the loop it heads when
+// asloop) in L
+static i32 av_gnsucc_(av_gg *g, i32 x, b32 asloop) { return asloop ? g->nexits[x] : g->nsucc[x]; }
+static i32 av_gsuccof_(av_gg *g, i32 x, b32 asloop, i32 j)
+{
+    return asloop ? g->exits[g->exitat[x] + j] : g->succ[g->succat[x] + j];
+}
+
+// The immediate post-dominator of node y of region L (-1: the region's
+// end): as a loop if y heads one inside L.
+static i32 av_gipd_(av_gg *g, i32 L, i32 y)
+{
+    return g->ishead[y] && y != L ? g->ipds[y] : g->ipdp[y];
+}
+
+static i32 av_gmeet_(av_gg *g, i32 L, i32 a, i32 b)
+{
+    while (a != b) {
+        if (a < 0 || b < 0) return -1;
+        if (g->rpo[a] < g->rpo[b]) a = av_gipd_(g, L, a);
+        else b = av_gipd_(g, L, b);
+    }
+    return a;
+}
+
+// Post-dominators of every region, nodes in reverse topological order.
+static void av_gpdom_(av_gg *g)
+{
+    av_module *m = g->m;
+    g->ipdp = NEW(m, g->nb + 1, i32);
+    g->ipds = NEW(m, g->nb + 1, i32);
+    for (i32 j = g->nrpo - 1; j >= 0; j--) {
+        i32 x = g->order[j];
+        for (i32 role = 0; role < 2; role++) {   // as a block of its region; as a loop in its parent's
+            if (role && !g->ishead[x]) break;
+            i32 L = role ? g->lparent[x] : g->lh[x];
+            if (!role && g->ishead[x]) L = x;
+            i32 d = -2;
+            for (i32 q = 0; q < av_gnsucc_(g, x, role); q++) {
+                i32 t0 = av_gsuccof_(g, x, role, q);
+                if (av_gexit_(g, L, t0)) continue;   // returns where it is jumped to: no join
+                i32 s = av_gto_(g, L, t0);
+                if (!role && s == x) s = -1;   // (a header's own region)
+                d = d == -2 ? s : av_gmeet_(g, L, d, s);
+            }
+            if (d == -2) d = -1;
+            if (role) g->ipds[x] = d;
+            else g->ipdp[x] = d;
+        }
+    }
+}
+
+// ---- values
+
+static u8 av_gty_(av_gg *g, i32 v)   // how value v is held
+{
+    av_type t = g->f->vals[v].type;
+    switch (t) {
+    case AV_I8: case AV_U8: case AV_I16: case AV_U16: case AV_I32: case AV_PTR: return GT_U32;
+    case AV_I64: return g->wide[v] ? GT_U64 : GT_U32;
+    case AV_F32: return GT_F32;
+    case AV_F64: return GT_F64;
+    default: return av_isagg_(t) ? GT_U32 : GT_VOID;
+    }
+}
+
+static i64 av_gnormk_(av_type t, i64 k)
+{
+    switch (t) {
+    case AV_I8: return (i8)k;
+    case AV_U8: return (u8)k;
+    case AV_I16: return (i16)k;
+    case AV_U16: return (u16)k;
+    default: return k;
+    }
+}
+
+// keep a 32-bit word holding a small type's value normalized
+static i32 av_gnorm_(av_gg *g, av_type t, i32 x)
+{
+    switch (t) {
+    case AV_I8: return av_g2_(g, GX_SAR, GT_U32, av_g2_(g, GX_SHL, GT_U32, x, av_gu_(g, 24)), av_gu_(g, 24));
+    case AV_I16: return av_g2_(g, GX_SAR, GT_U32, av_g2_(g, GX_SHL, GT_U32, x, av_gu_(g, 16)), av_gu_(g, 16));
+    case AV_U8: return av_g2_(g, GX_AND, GT_U32, x, av_gu_(g, 0xff));
+    case AV_U16: return av_g2_(g, GX_AND, GT_U32, x, av_gu_(g, 0xffff));
+    default: return x;
+    }
+}
+
+// The memory pointer value v points into: PV_GLOBAL, PV_SHARED, a slot,
+// PV_MIXED or PV_UNSET.
+static i32 av_gpvof_(av_gg *g, i32 v)
+{
+    av_value *x = &g->f->vals[v];
+    switch (x->kind) {
+    case V_SLOT: return x->ref;
+    case V_SYM: return g->shoff[x->ref] >= 0 ? PV_SHARED : PV_GLOBAL;
+    case V_REG: return g->pv[v] == PV_UNSET ? PV_GLOBAL : g->pv[v];
+    default: return PV_GLOBAL;
+    }
+}
+
+static i32 av_gv_(av_gg *g, i32 v)   // value v as held
+{
+    av_fn *f = g->f;
+    av_value *x = &f->vals[v];
+    u8 t = av_gty_(g, v);
+    if (t == GT_VOID) {
+        av_type ty = x->type;
+        if (av_isvec_(ty)) av_gerr_(g, "vector values are not supported on a GPU yet");
+        else av_gerr_(g, "%T values cannot be used on a GPU", ty);
+        return av_gu_(g, 0);
+    }
+    switch (x->kind) {
+    case V_INT: {
+        i64 k = av_gnormk_(x->type, x->imm);
+        if (x->type == AV_PTR) return av_g2_(g, GX_SUB, GT_U32, av_gu_(g, (u32)k), av_gin_(g, GI_BASELO, GT_U32, 0));
+        return av_gk_(g, t, t == GT_U64 ? (u64)k : (u32)k);
+    }
+    case V_FLT:
+        return av_gk_(g, t, t == GT_F32 ? (u64)(u32)x->imm : (u64)x->imm);
+    case V_REG:
+        if (g->var[v] < 0) return av_gk_(g, t, 0);   // never assigned: any value
+        return av_gvar_(g, g->var[v]);
+    case V_SLOT:
+        return av_gu_(g, (u32)x->imm);
+    case V_SYM:
+        if (g->shoff[x->ref] >= 0) return av_gu_(g, (u32)(g->shoff[x->ref] + x->imm));
+        if (g->m->syms[x->ref].kind == SK_FUNC || (g->m0->syms[av_gfind_(g->m0, g->m->syms[x->ref].name)].kind == SK_FUNC))
+            av_gerr_(g, "the address of function %S cannot be used on a GPU", g->m->syms[x->ref].name);
+        else
+            av_gerr_(g, "data %S cannot be reached on a GPU (only AV_SHARED data, and memory through args)",
+                     g->m->syms[x->ref].name);
+        return av_gu_(g, 0);
+    default:
+        av_gerr_(g, "this value cannot be used on a GPU");
+        return av_gu_(g, 0);
+    }
+}
+
+static i32 av_glo_(av_gg *g, i32 v)   // an integer's low 32 bits
+{
+    i32 x = av_gv_(g, v);
+    return av_gty_(g, v) == GT_U64 ? av_g1_(g, GX_TRUNC, GT_U32, x) : x;
+}
+
+// pointer value v as the host's address (32 or 64 bits)
+static i32 av_ghost_(av_gg *g, i32 v, b32 w64)
+{
+    if (av_gpvof_(g, v) != PV_GLOBAL) {
+        av_gerr_(g, "the address of %s memory cannot be used as a number",
+                 av_gpvof_(g, v) == PV_SHARED ? "shared" : "local");
+        return av_gu_(g, 0);
+    }
+    i32 lo = av_g2_(g, GX_ADD, GT_U32, av_gv_(g, v), av_gin_(g, GI_BASELO, GT_U32, 0));
+    if (!w64) return lo;
+    i32 lo2 = av_g2_(g, GX_ADD, GT_U32, av_gv_(g, v), av_gin_(g, GI_BASELO, GT_U32, 0));
+    i32 c = av_g1_(g, GX_B2U, GT_U32, av_g2_(g, GX_ULT, GT_BOOL, lo2, av_gin_(g, GI_BASELO, GT_U32, 0)));
+    return av_g2_(g, GX_PACK, GT_U64, lo, av_g2_(g, GX_ADD, GT_U32, av_gin_(g, GI_BASEHI, GT_U32, 0), c));
+}
+
+// integer value v as t (GT_U32 or GT_U64): a PTR as the host's address,
+// a narrow value widened by sign or not
+static i32 av_gint_(av_gg *g, i32 v, u8 t, b32 sign)
+{
+    if (g->f->vals[v].type == AV_PTR) return av_ghost_(g, v, t == GT_U64);
+    if (g->f->vals[v].kind == V_INT) {   // a constant: at t whole
+        av_type ty = g->f->vals[v].type;
+        i64 k = av_gnormk_(ty, g->f->vals[v].imm);
+        u64 w = (u64)k;
+        if (g->m->types[ty].size < 8) w = sign ? (u64)(i64)(i32)k : (u64)(u32)k;
+        return av_gk_(g, t, t == GT_U64 ? w : (u32)k);
+    }
+    u8 h = av_gty_(g, v);
+    i32 x = av_gv_(g, v);
+    if (h == t) return x;
+    if (h == GT_U64) return av_g1_(g, GX_TRUNC, GT_U32, x);
+    return av_g1_(g, sign ? GX_SEXT : GX_ZEXT, GT_U64, x);
+}
+
+static i32 av_gwordof_(av_gg *g, i32 off)
+{
+    u64 k;
+    if (av_giscon_(g, off, &k)) return av_gu_(g, (u32)k >> 2);
+    return av_g2_(g, GX_SHR, GT_U32, off, av_gu_(g, 2));
+}
+static i32 av_gaddk_(av_gg *g, i32 x, u32 k)
+{
+    if (!k) return x;
+    u64 c;
+    if (av_giscon_(g, x, &c)) return av_gu_(g, (u32)c + k);
+    return av_g2_(g, GX_ADD, GT_U32, x, av_gu_(g, k));
+}
+
+// The memory and byte offset of an address: base value plus idx << scale
+// plus imm.
+static u8 av_gtzof_(av_gg *g, i32 v);
+static i32 av_gaddr_(av_gg *g, i32 base, i32 idx, i32 scale, i64 imm, i32 *sp)
+{
+    av_fn *f = g->f;
+    i32 off;
+    if (f->vals[base].type == AV_I64 || (f->vals[base].type != AV_PTR && !av_isagg_(f->vals[base].type))) {
+        *sp = GSP_GLOBAL;   // a host address as a number
+        off = av_g2_(g, GX_SUB, GT_U32, av_glo_(g, base), av_gin_(g, GI_BASELO, GT_U32, 0));
+    } else {
+        i32 p = av_gpvof_(g, base);
+        if (p == PV_MIXED) {
+            av_gerr_(g, "a pointer that may point into two kinds of memory (global, shared, local) cannot be used on a GPU");
+            p = PV_GLOBAL;
+        }
+        *sp = p == PV_GLOBAL ? GSP_GLOBAL : p == PV_SHARED ? GSP_SHARED : GSP_PRIV + p;
+        off = av_gv_(g, base);
+    }
+    // an aligned word's index, base / 4 + idx * 2^scale / 4 + imm / 4: when
+    // the other terms are multiples of 4, so is base (the word is aligned)
+    i32 w = -1;
+    if (!(imm & 3) && (!idx || av_gtzof_(g, idx) + scale >= 2)) {
+        w = av_g2_(g, GX_SHR, GT_U32, off, av_gu_(g, 2));
+        if (idx) {
+            i32 ix = av_glo_(g, idx);
+            ix = scale >= 2 ? (scale > 2 ? av_g2_(g, GX_SHL, GT_U32, ix, av_gu_(g, (u32)scale - 2)) : ix)
+                            : av_g2_(g, GX_SHR, GT_U32, ix, av_gu_(g, (u32)(2 - scale)));
+            w = av_g2_(g, GX_ADD, GT_U32, w, ix);
+        }
+        w = av_gaddk_(g, w, (u32)(imm >> 2));
+    }
+    if (idx) {
+        i32 ix = av_glo_(g, idx);
+        if (scale) ix = av_g2_(g, GX_SHL, GT_U32, ix, av_gu_(g, (u32)scale));
+        off = av_g2_(g, GX_ADD, GT_U32, off, ix);
+    }
+    off = av_gaddk_(g, off, (u32)imm);
+    g->aw = w;
+    g->awoff = w >= 0 ? off : -1;
+    return off;
+}
+
+// the index of the word at byte offset off, of an access of size bytes
+static i32 av_gwordat_(av_gg *g, i32 off, i64 size)
+{
+    if (size >= 4 && off == g->awoff && g->aw >= 0) return g->aw;
+    return av_gwordof_(g, off);
+}
+
+static void av_gspace_(av_gg *g, i32 sp, b32 write, b32 atomic)
+{
+    if (sp == GSP_GLOBAL && write && g->stage != AV_GPU_KERNEL && g->lang != AV_SPIRV)
+        av_gerr_(g, "a draw's stages cannot write memory on %s", av_glangname_(g->lang));
+    if (sp == GSP_SHARED && g->lang == AV_GLSL) av_gerr_(g, "shared memory is not available on WebGL2");
+    if (sp == GSP_SHARED && g->stage != AV_GPU_KERNEL) av_gerr_(g, "shared memory is for kernels");
+    if (atomic && sp == GSP_GLOBAL) g->atomg = 1;
+    if (atomic && sp == GSP_SHARED) g->atoms = 1;
+}
+
+// Load a scalar of type t from memory sp at byte offset off, as held.
+static i32 av_gloadv_(av_gg *g, i32 sp, i32 off, av_type t, b32 wide, b32 atomic)
+{
+    i64 size = g->m->types[t].size;
+    i32 w = av_gwordat_(g, off, size);
+    if (sp == GSP_SHARED) av_gspace_(g, sp, 0, 0);
+    if (sp == GSP_GLOBAL && g->stored && g->lang == AV_GLSL)
+        av_gerr_(g, "a load after a store cannot run on WebGL2 (stores land after the kernel)");
+    if (size == 4 || size == 8) {
+        i32 lo = av_gx_(g, GX_LOAD, GT_U32, w, -1, atomic, (u64)sp);
+        if (t == AV_F32) return av_g1_(g, GX_BITS, GT_F32, lo);
+        if (t == AV_PTR) return av_g2_(g, GX_SUB, GT_U32, lo, av_gin_(g, GI_BASELO, GT_U32, 0));
+        if (size == 4 || (t == AV_I64 && !wide)) return lo;
+        i32 hi = av_gx_(g, GX_LOAD, GT_U32, av_gaddk_(g, w, 1), -1, atomic, (u64)sp);
+        i32 x = av_g2_(g, GX_PACK, GT_U64, lo, hi);
+        return t == AV_F64 ? av_g1_(g, GX_BITS, GT_F64, x) : x;
+    }
+    if (size != 1 && size != 2) {
+        av_gerr_(g, "%T values cannot be loaded on a GPU", t);
+        return av_gu_(g, 0);
+    }
+    i32 sh = av_g2_(g, GX_SHL, GT_U32, av_g2_(g, GX_AND, GT_U32, off, av_gu_(g, 3)), av_gu_(g, 3));
+    i32 x = av_g2_(g, GX_SHR, GT_U32, av_gx_(g, GX_LOAD, GT_U32, w, -1, atomic, (u64)sp), sh);
+    x = av_g2_(g, GX_AND, GT_U32, x, av_gu_(g, size == 1 ? 0xff : 0xffff));
+    return t == AV_I8 || t == AV_I16 ? av_gnorm_(g, t, x) : x;
+}
+
+static void av_gstw_(av_gg *g, av_glist *l, i32 sp, i32 w, i32 x)
+{
+    i32 st = av_gs_(g, GS_STORE);
+    g->s[st].k = sp;
+    g->s[st].a = w;
+    g->s[st].b = x;
+    av_gadd_(g, l, st);
+    if (sp == GSP_GLOBAL && g->lang == AV_GLSL && g->stage == AV_GPU_KERNEL) {
+        g->stored = 1;
+        if (g->inloop) av_gerr_(g, "a store inside a loop cannot run on WebGL2 (it captures a fixed number of stores per item)");
+        if (++g->nrec > AV_GPU_RECORDS) av_gerr_(g, "more than %d stores cannot run on WebGL2", AV_GPU_RECORDS);
+    }
+}
+
+// Store value v (of type t, held as x) to memory sp at offset off.
+static void av_gstorev_(av_gg *g, av_glist *l, i32 sp, i32 off, av_type t, i32 v, i32 x)
+{
+    av_gspace_(g, sp, 1, 0);
+    i64 size = g->m->types[t].size;
+    i32 w = av_gwordat_(g, off, size);
+    if (t == AV_PTR) {
+        if (av_gpvof_(g, v) != PV_GLOBAL) {
+            av_gerr_(g, "a pointer to %s memory cannot be stored on a GPU", av_gpvof_(g, v) == PV_SHARED ? "shared" : "local");
+            return;
+        }
+        av_gstw_(g, l, sp, w, av_ghost_(g, v, 0));
+        if (size == 8) {
+            i32 h = av_ghost_(g, v, 1);
+            av_gstw_(g, l, sp, av_gaddk_(g, w, 1), av_g1_(g, GX_HI, GT_U32, h));
+        }
+        return;
+    }
+    if (size == 4) {
+        av_gstw_(g, l, sp, w, t == AV_F32 ? av_g1_(g, GX_BITS, GT_U32, x) : x);
+        return;
+    }
+    if (size == 8) {
+        i32 u = t == AV_F64 ? av_g1_(g, GX_BITS, GT_U64, x) : x;
+        if (g->x[u].t != GT_U64) u = av_g1_(g, GX_ZEXT, GT_U64, u);
+        av_gstw_(g, l, sp, w, av_g1_(g, GX_TRUNC, GT_U32, u));
+        av_gstw_(g, l, sp, av_gaddk_(g, w, 1), av_g1_(g, GX_HI, GT_U32, u));
+        return;
+    }
+    if (size != 1 && size != 2) {
+        av_gerr_(g, "%T values cannot be stored on a GPU", t);
+        return;
+    }
+    if (g->lang == AV_GLSL && sp == GSP_GLOBAL) {
+        av_gerr_(g, "stores of 1 or 2 bytes cannot run on WebGL2 (it stores whole 32-bit words)");
+        return;
+    }
+    if (sp < GSP_PRIV) av_gspace_(g, sp, 1, 1);
+    u32 mk = size == 1 ? 0xff : 0xffff;
+    i32 sh = av_g2_(g, GX_SHL, GT_U32, av_g2_(g, GX_AND, GT_U32, off, av_gu_(g, 3)), av_gu_(g, 3));
+    i32 st = av_gs_(g, GS_STBITS);
+    g->s[st].k = sp;
+    g->s[st].a = w;
+    g->s[st].b = av_g2_(g, GX_SHL, GT_U32, av_g2_(g, GX_AND, GT_U32, x, av_gu_(g, mk)), sh);
+    g->s[st].c = av_g2_(g, GX_SHL, GT_U32, av_gu_(g, mk), sh);
+    av_gadd_(g, l, st);
+}
+
+// Copy size bytes between memories.
+static void av_gcopy_(av_gg *g, av_glist *l, i32 dsp, i32 doff, i32 ssp, i32 soff, i64 size, i32 align)
+{
+    av_gspace_(g, dsp, 1, 0);
+    if (size > 4096) {
+        av_gerr_(g, "copies of over 4096 bytes are not supported on a GPU");
+        return;
+    }
+    if (align >= 4 && size % 4 == 0) {
+        i32 dw = av_gwordof_(g, doff), sw = av_gwordof_(g, soff);
+        for (i64 k = 0; k < size / 4; k++)
+            av_gstw_(g, l, dsp, av_gaddk_(g, dw, (u32)k), av_gld_(g, ssp, av_gaddk_(g, sw, (u32)k)));
+        return;
+    }
+    for (i64 k = 0; k < size; k++) {
+        i32 x = av_gloadv_(g, ssp, av_gaddk_(g, soff, (u32)k), AV_U8, 0, 0);
+        av_gstorev_(g, l, dsp, av_gaddk_(g, doff, (u32)k), AV_U8, 0, x);
+    }
+}
+
+static i32 av_gslotoff_(av_gg *g, i32 v, i32 *sp)   // an aggregate value's place
+{
+    av_value *x = &g->f->vals[v];
+    if (x->kind != V_SLOT) {
+        av_gerr_(g, "this aggregate value cannot be used on a GPU");
+        *sp = GSP_PRIV;
+        return av_gu_(g, 0);
+    }
+    *sp = GSP_PRIV + x->ref;
+    return av_gu_(g, (u32)x->imm);
+}
+
+// ---- math functions and built-ins by name
+
+typedef struct { char const *name; i32 op; u8 t; i32 n; } av_gmathfn;
+enum { GF_FMIN = 100, GF_FMAX, GF_ROUND, GF_FMOD, GF_COPYSIGN, GF_FMA, GF_LOG10, GF_HYPOT, GF_CBRT,
+       GF_BARRIER, GF_LOCAL, GF_GROUP };
+static const av_gmathfn av_gmathfns_[] = {
+    {"sqrtf", GM_SQRT, GT_F32, 1}, {"sqrt", GM_SQRT, GT_F64, 1}, {"fabsf", GM_FABS, GT_F32, 1}, {"fabs", GM_FABS, GT_F64, 1},
+    {"floorf", GM_FLOOR, GT_F32, 1}, {"floor", GM_FLOOR, GT_F64, 1}, {"ceilf", GM_CEIL, GT_F32, 1}, {"ceil", GM_CEIL, GT_F64, 1},
+    {"truncf", GM_TRUNC, GT_F32, 1}, {"trunc", GM_TRUNC, GT_F64, 1}, {"rintf", GM_RINT, GT_F32, 1}, {"rint", GM_RINT, GT_F64, 1},
+    {"nearbyintf", GM_RINT, GT_F32, 1}, {"nearbyint", GM_RINT, GT_F64, 1},
+    {"sinf", GM_SIN, GT_F32, 1}, {"sin", GM_SIN, GT_F64, 1}, {"cosf", GM_COS, GT_F32, 1}, {"cos", GM_COS, GT_F64, 1},
+    {"tanf", GM_TAN, GT_F32, 1}, {"tan", GM_TAN, GT_F64, 1}, {"asinf", GM_ASIN, GT_F32, 1}, {"asin", GM_ASIN, GT_F64, 1},
+    {"acosf", GM_ACOS, GT_F32, 1}, {"acos", GM_ACOS, GT_F64, 1}, {"atanf", GM_ATAN, GT_F32, 1}, {"atan", GM_ATAN, GT_F64, 1},
+    {"sinhf", GM_SINH, GT_F32, 1}, {"sinh", GM_SINH, GT_F64, 1}, {"coshf", GM_COSH, GT_F32, 1}, {"cosh", GM_COSH, GT_F64, 1},
+    {"tanhf", GM_TANH, GT_F32, 1}, {"tanh", GM_TANH, GT_F64, 1}, {"expf", GM_EXP, GT_F32, 1}, {"exp", GM_EXP, GT_F64, 1},
+    {"exp2f", GM_EXP2, GT_F32, 1}, {"exp2", GM_EXP2, GT_F64, 1}, {"logf", GM_LOG, GT_F32, 1}, {"log", GM_LOG, GT_F64, 1},
+    {"log2f", GM_LOG2, GT_F32, 1}, {"log2", GM_LOG2, GT_F64, 1}, {"powf", GM_POW, GT_F32, 2}, {"pow", GM_POW, GT_F64, 2},
+    {"atan2f", GM_ATAN2, GT_F32, 2}, {"atan2", GM_ATAN2, GT_F64, 2},
+    {"fminf", GF_FMIN, GT_F32, 2}, {"fmin", GF_FMIN, GT_F64, 2}, {"fmaxf", GF_FMAX, GT_F32, 2}, {"fmax", GF_FMAX, GT_F64, 2},
+    {"roundf", GF_ROUND, GT_F32, 1}, {"round", GF_ROUND, GT_F64, 1}, {"fmodf", GF_FMOD, GT_F32, 2}, {"fmod", GF_FMOD, GT_F64, 2},
+    {"copysignf", GF_COPYSIGN, GT_F32, 2}, {"copysign", GF_COPYSIGN, GT_F64, 2}, {"fmaf", GF_FMA, GT_F32, 3}, {"fma", GF_FMA, GT_F64, 3},
+    {"log10f", GF_LOG10, GT_F32, 1}, {"log10", GF_LOG10, GT_F64, 1}, {"hypotf", GF_HYPOT, GT_F32, 2}, {"hypot", GF_HYPOT, GT_F64, 2},
+    {"cbrtf", GF_CBRT, GT_F32, 1}, {"cbrt", GF_CBRT, GT_F64, 1},
+    {"__gpu_barrier", GF_BARRIER, GT_VOID, 0}, {"__gpu_local", GF_LOCAL, GT_U32, 0}, {"__gpu_group", GF_GROUP, GT_U32, 0},
+};
+
+static i32 av_gfk_(av_gg *g, u8 t, double d)   // a float constant
+{
+    if (t == GT_F32) {
+        float x = (float)d;
+        u32 u;
+        av_cpy_(&u, &x, 4);
+        return av_gk_(g, GT_F32, u);
+    }
+    u64 u;
+    av_cpy_(&u, &d, 8);
+    return av_gk_(g, GT_F64, u);
+}
+
+// C's round: halfway away from zero
+static i32 av_ground_(av_gg *g, u8 t, i32 x)
+{
+    i32 tr = av_gx_(g, GX_MATH, t, x, -1, -1, GM_TRUNC);
+    i32 d = av_gx_(g, GX_MATH, t, av_g2_(g, GX_FSUB, t, x, tr), -1, -1, GM_FABS);
+    i32 s = av_gx_(g, GX_SEL, t, av_g2_(g, GX_FLT, GT_BOOL, x, av_gfk_(g, t, 0)), av_gfk_(g, t, -1), av_gfk_(g, t, 1), 0);
+    return av_gx_(g, GX_SEL, t, av_g2_(g, GX_FLE, GT_BOOL, av_gfk_(g, t, 0.5), d), av_g2_(g, GX_FADD, t, tr, s), tr, 0);
+}
+
+static i32 av_gcopysign_(av_gg *g, u8 t, i32 a, i32 b)
+{
+    if (t == GT_F32) {
+        i32 m = av_g2_(g, GX_AND, GT_U32, av_g1_(g, GX_BITS, GT_U32, a), av_gu_(g, 0x7fffffff));
+        i32 s = av_g2_(g, GX_AND, GT_U32, av_g1_(g, GX_BITS, GT_U32, b), av_gu_(g, 0x80000000u));
+        return av_g1_(g, GX_BITS, GT_F32, av_g2_(g, GX_OR, GT_U32, m, s));
+    }
+    i32 m = av_g2_(g, GX_AND, GT_U64, av_g1_(g, GX_BITS, GT_U64, a), av_gk_(g, GT_U64, 0x7fffffffffffffffu));
+    i32 s = av_g2_(g, GX_AND, GT_U64, av_g1_(g, GX_BITS, GT_U64, b), av_gk_(g, GT_U64, 0x8000000000000000u));
+    return av_g1_(g, GX_BITS, GT_F64, av_g2_(g, GX_OR, GT_U64, m, s));
+}
+
+static void av_gcall_(av_gg *g, av_glist *l, av_ins *in)
+{
+    av_fn *f = g->f;
+    av_value *c = &f->vals[in->a];
+    if (c->kind != V_SYM || c->imm) {
+        av_gerr_(g, "calls through a pointer cannot run on a GPU");
+        return;
+    }
+    av_str name = g->m->syms[c->ref].name;
+    av_gmathfn const *e = 0;
+    for (i32 k = 0; k < (i32)countof(av_gmathfns_); k++) {
+        if (av_eq_(name, av_cstr_(av_gmathfns_[k].name))) e = &av_gmathfns_[k];
+    }
+    if (!e) {
+        if (g->m->syms[c->ref].kind == SK_FUNC)
+            av_gerr_(g, "calls %S, which could not be inlined (recursion is not possible on a GPU)", name);
+        else
+            av_gerr_(g, "calls %S, which is not a GPU function", name);
+        return;
+    }
+    i32 na = (i32)in->imm;
+    i64 const *args = &f->pool[in->b];
+    u8 want = e->t;
+    b32 ok = na == e->n;
+    for (i32 k = 0; k < na && ok; k++) ok = av_gty_(g, (i32)args[k]) == want;
+    if (in->dst && want != GT_VOID) ok = ok && av_gty_(g, in->dst) == want;
+    if (!ok) {
+        av_gerr_(g, "calls %S with the wrong types", name);
+        return;
+    }
+    i32 a = na > 0 ? av_gv_(g, (i32)args[0]) : -1, b = na > 1 ? av_gv_(g, (i32)args[1]) : -1;
+    i32 x = -1;
+    switch (e->op) {
+    case GF_BARRIER: {
+        if (g->stage != AV_GPU_KERNEL) { av_gerr_(g, "__gpu_barrier is for kernels"); return; }
+        if (g->lang == AV_GLSL) { av_gerr_(g, "barriers are not available on WebGL2"); return; }
+        g->flags |= AV_GPU_BARRIER;
+        av_gadd_(g, l, av_gs_(g, GS_BARRIER));
+        return;
+    }
+    case GF_LOCAL: case GF_GROUP:
+        if (g->stage != AV_GPU_KERNEL) { av_gerr_(g, "%S is for kernels", name); return; }
+        x = av_gin_(g, e->op == GF_LOCAL ? GI_LOCAL : GI_GROUP, GT_U32, 0);
+        break;
+    case GF_FMIN: x = av_g2_(g, GX_FMIN, want, a, b); break;
+    case GF_FMAX: x = av_g2_(g, GX_FMAX, want, a, b); break;
+    case GF_ROUND: x = av_ground_(g, want, a); break;
+    case GF_FMOD: {   // a - b * trunc(a / b)
+        i32 q = av_gx_(g, GX_MATH, want, av_g2_(g, GX_FDIV, want, a, b), -1, -1, GM_TRUNC);
+        x = av_g2_(g, GX_FSUB, want, av_gv_(g, (i32)args[0]), av_g2_(g, GX_FMUL, want, av_gv_(g, (i32)args[1]), q));
+    } break;
+    case GF_COPYSIGN: x = av_gcopysign_(g, want, a, b); break;
+    case GF_FMA: x = av_gx_(g, GX_FMA, want, a, b, av_gv_(g, (i32)args[2]), 0); break;
+    case GF_LOG10: x = av_g2_(g, GX_FMUL, want, av_gx_(g, GX_MATH, want, a, -1, -1, GM_LOG2), av_gfk_(g, want, 0.30102999566398119521)); break;
+    case GF_HYPOT:
+        x = av_gx_(g, GX_MATH, want, av_g2_(g, GX_FADD, want, av_g2_(g, GX_FMUL, want, a, av_gv_(g, (i32)args[0])),
+                   av_g2_(g, GX_FMUL, want, b, av_gv_(g, (i32)args[1]))), -1, -1, GM_SQRT);
+        break;
+    case GF_CBRT: {
+        i32 r = av_gx_(g, GX_MATH, want, av_gx_(g, GX_MATH, want, a, -1, -1, GM_FABS), av_gfk_(g, want, 1.0 / 3), -1, GM_POW);
+        x = av_gcopysign_(g, want, r, av_gv_(g, (i32)args[0]));
+    } break;
+    default: x = av_gx_(g, GX_MATH, want, a, b, -1, (u64)e->op); break;
+    }
+    if (in->dst && g->var[in->dst] >= 0) av_gset_(g, l, g->var[in->dst], x);
+}
+
+// ---- instructions
+
+static i32 av_gconvto_(av_gg *g, i32 v, u8 t)   // a value as t (the same kind)
+{
+    u8 h = av_gty_(g, v);
+    if (h == t) return av_gv_(g, v);
+    if (g->f->vals[v].kind == V_INT && av_isint_(g->f->vals[v].type)) return av_gint_(g, v, t, 1);
+    if (h == GT_U64 && t == GT_U32) return av_g1_(g, GX_TRUNC, GT_U32, av_gv_(g, v));
+    if (h == GT_U32 && t == GT_U64) return av_g1_(g, GX_SEXT, GT_U64, av_gv_(g, v));
+    av_gerr_(g, "mismatched types");
+    return av_gk_(g, t, 0);
+}
+
+static i32 av_gbin_(av_gg *g, av_ins *in)
+{
+    av_fn *f = g->f;
+    av_type td = f->vals[in->dst].type, ta = f->vals[in->a].type, tb = f->vals[in->b].type;
+    u8 sub = in->sub;
+    if (td == AV_F32 || td == AV_F64) {
+        u8 t = td == AV_F32 ? GT_F32 : GT_F64;
+        i32 a = av_gv_(g, in->a), b = av_gv_(g, in->b);
+        switch (sub) {
+        case B_ADD: return av_g2_(g, GX_FADD, t, a, b);
+        case B_SUB: return av_g2_(g, GX_FSUB, t, a, b);
+        case B_MUL: return av_g2_(g, GX_FMUL, t, a, b);
+        case B_DIV: return av_g2_(g, GX_FDIV, t, a, b);
+        case B_MIN: return av_g2_(g, GX_FMIN, t, a, b);
+        case B_MAX: return av_g2_(g, GX_FMAX, t, a, b);
+        case B_COPYSIGN: return av_gcopysign_(g, t, a, b);
+        case B_FMA: return av_gx_(g, GX_FMA, t, a, b, av_gv_(g, in->idx), 0);
+        default: av_gerr_(g, "this float operation is not supported on a GPU"); return a;
+        }
+    }
+    if (td == AV_PTR) {   // a pointer plus or minus an integer
+        if ((sub != B_ADD && sub != B_SUB) || (ta == AV_PTR && tb == AV_PTR) || (sub == B_SUB && ta != AV_PTR)) {
+            av_gerr_(g, "this pointer arithmetic is not supported on a GPU");
+            return av_gu_(g, 0);
+        }
+        i32 p = ta == AV_PTR ? in->a : in->b, q = ta == AV_PTR ? in->b : in->a;
+        return av_g2_(g, sub == B_ADD ? GX_ADD : GX_SUB, GT_U32, av_gv_(g, p), av_glo_(g, q));
+    }
+    u8 t = av_gty_(g, in->dst);
+    if (ta == AV_PTR && tb == AV_PTR && sub == B_SUB) {
+        if (av_gpvof_(g, in->a) != av_gpvof_(g, in->b)) av_gerr_(g, "a difference of pointers into different memories");
+        i32 d = av_g2_(g, GX_SUB, GT_U32, av_gv_(g, in->a), av_gv_(g, in->b));
+        return t == GT_U64 ? av_g1_(g, GX_SEXT, GT_U64, d) : d;
+    }
+    b32 sh = sub == B_SHL || sub == B_SHR || sub == B_USHR;
+    i32 a = av_gint_(g, in->a, t, 1);
+    i32 b = sh ? av_glo_(g, in->b) : av_gint_(g, in->b, t, 1);
+    u8 op;
+    switch (sub) {
+    case B_ADD: op = GX_ADD; break;
+    case B_SUB: op = GX_SUB; break;
+    case B_MUL: op = GX_MUL; break;
+    case B_DIV: op = GX_SDIV; break;
+    case B_UDIV: op = GX_UDIV; break;
+    case B_REM: op = GX_SREM; break;
+    case B_UREM: op = GX_UREM; break;
+    case B_AND: op = GX_AND; break;
+    case B_OR: op = GX_OR; break;
+    case B_XOR: op = GX_XOR; break;
+    case B_SHL: op = GX_SHL; break;
+    case B_SHR: op = GX_SAR; break;
+    case B_USHR: op = GX_SHR; break;
+    default: av_gerr_(g, "this integer operation is not supported on a GPU"); return a;
+    }
+    if (td == AV_I64 && t == GT_U32 && (op == GX_UDIV || op == GX_SDIV || op == GX_UREM || op == GX_SREM)) {
+        // the low half of a quotient or remainder needs the operands whole
+        return av_g1_(g, GX_TRUNC, GT_U32, av_g2_(g, op, GT_U64, av_gint_(g, in->a, GT_U64, 1), av_gint_(g, in->b, GT_U64, 1)));
+    }
+    if (sh && td == AV_I64 && t == GT_U32 && op != GX_SHL &&
+        (av_gty_(g, in->a) == GT_U64 || f->vals[in->a].kind == V_INT)) {
+        // the low half of a wide value (or a constant) shifted right
+        i32 c = av_g2_(g, GX_AND, GT_U32, b, av_gu_(g, 63));
+        return av_g1_(g, GX_TRUNC, GT_U32, av_g2_(g, op, GT_U64, av_gint_(g, in->a, GT_U64, 1), c));
+    }
+    if (sh) {
+        u32 width = td == AV_I64 ? 64 : 32;
+        u64 k;
+        if (av_giscon_(g, b, &k)) {
+            k &= width - 1;
+            if (k >= 32 && t == GT_U32) return op == GX_SHL ? av_gu_(g, 0) : a;   // a narrow I64: its low half
+            b = av_gu_(g, (u32)k);
+        } else {
+            b = av_g2_(g, GX_AND, GT_U32, b, av_gu_(g, width - 1));
+            if (width == 64 && t == GT_U32) {   // narrow: 0 for counts of 32 and up
+                i32 c2 = av_g2_(g, GX_AND, GT_U32, av_glo_(g, in->b), av_gu_(g, 63));
+                return av_gx_(g, GX_SEL, GT_U32, av_g2_(g, GX_ULT, GT_BOOL, c2, av_gu_(g, 32)),
+                              av_g2_(g, op, t, a, av_g2_(g, GX_AND, GT_U32, b, av_gu_(g, 31))), av_gu_(g, 0), 0);
+            }
+        }
+    }
+    return av_gnorm_(g, td, av_g2_(g, op, t, a, b));
+}
+
+static i32 av_gbswap32_(av_gg *g, i32 x)
+{
+    i32 a = av_g2_(g, GX_SHL, GT_U32, x, av_gu_(g, 24));
+    i32 b = av_g2_(g, GX_SHL, GT_U32, av_g2_(g, GX_AND, GT_U32, x, av_gu_(g, 0xff00)), av_gu_(g, 8));
+    i32 c = av_g2_(g, GX_AND, GT_U32, av_g2_(g, GX_SHR, GT_U32, x, av_gu_(g, 8)), av_gu_(g, 0xff00));
+    i32 d = av_g2_(g, GX_SHR, GT_U32, x, av_gu_(g, 24));
+    return av_g2_(g, GX_OR, GT_U32, av_g2_(g, GX_OR, GT_U32, a, b), av_g2_(g, GX_OR, GT_U32, c, d));
+}
+
+static i32 av_gun_(av_gg *g, av_ins *in)
+{
+    av_fn *f = g->f;
+    av_type td = f->vals[in->dst].type;
+    if (td == AV_F32 || td == AV_F64) {
+        u8 t = td == AV_F32 ? GT_F32 : GT_F64;
+        i32 a = av_gv_(g, in->a);
+        switch (in->sub) {
+        case U_NEG: return av_g1_(g, GX_FNEG, t, a);
+        case U_SQRT: return av_gx_(g, GX_MATH, t, a, -1, -1, GM_SQRT);
+        case U_FABS: return av_gx_(g, GX_MATH, t, a, -1, -1, GM_FABS);
+        case U_FLOOR: return av_gx_(g, GX_MATH, t, a, -1, -1, GM_FLOOR);
+        case U_CEIL: return av_gx_(g, GX_MATH, t, a, -1, -1, GM_CEIL);
+        case U_TRUNC: return av_gx_(g, GX_MATH, t, a, -1, -1, GM_TRUNC);
+        case U_RINT: return av_gx_(g, GX_MATH, t, a, -1, -1, GM_RINT);
+        case U_ROUND: return av_ground_(g, t, a);
+        default: av_gerr_(g, "this float operation is not supported on a GPU"); return a;
+        }
+    }
+    u8 t = av_gty_(g, in->dst);
+    i32 a = av_gint_(g, in->a, t, 1);
+    switch (in->sub) {
+    case U_NEG: return av_gnorm_(g, td, av_g1_(g, GX_NEG, t, a));
+    case U_NOT: return av_gnorm_(g, td, av_g1_(g, GX_NOT, t, a));
+    case U_CTZ: return av_g1_(g, GX_CTZ, t, a);
+    case U_CLZ: return av_g1_(g, GX_CLZ, t, a);
+    case U_POPCNT: return av_g1_(g, GX_POPCNT, t, a);
+    case U_BSWAP:
+        if (t == GT_U64) {
+            i32 lo = av_gbswap32_(g, av_g1_(g, GX_TRUNC, GT_U32, a));
+            i32 hi = av_gbswap32_(g, av_g1_(g, GX_HI, GT_U32, av_gint_(g, in->a, t, 1)));
+            return av_g2_(g, GX_PACK, GT_U64, hi, lo);
+        }
+        return av_gbswap32_(g, a);
+    default: av_gerr_(g, "this integer operation is not supported on a GPU"); return a;
+    }
+}
+
+static i32 av_gcmp_(av_gg *g, av_ins *in)
+{
+    av_fn *f = g->f;
+    av_type ta = f->vals[in->a].type, tb = f->vals[in->b].type;
+    u8 sub = in->sub;
+    if (ta == AV_F32 || ta == AV_F64) {
+        u8 t = ta == AV_F32 ? GT_F32 : GT_F64;
+        i32 a = av_gv_(g, in->a), b = av_gv_(g, in->b);
+        switch (sub) {
+        case AV_EQ: return av_g2_(g, GX_FEQ, GT_BOOL, a, b);
+        case AV_NE: return av_g2_(g, GX_FNE, GT_BOOL, a, b);
+        case AV_LT: return av_g2_(g, GX_FLT, GT_BOOL, a, b);
+        case AV_LE: return av_g2_(g, GX_FLE, GT_BOOL, a, b);
+        case AV_GT: return av_g2_(g, GX_FLT, GT_BOOL, b, a);
+        case AV_GE: return av_g2_(g, GX_FLE, GT_BOOL, b, a);
+        case AV_ORD: case AV_UNO: {
+            i32 na = av_g1_(g, GX_ISNAN, GT_BOOL, a), nb = av_g1_(g, GX_ISNAN, GT_BOOL, b);
+            if (sub == AV_UNO) return av_g2_(g, GX_LOR, GT_BOOL, na, nb);
+            return av_g2_(g, GX_LAND, GT_BOOL, av_g1_(g, GX_LNOT, GT_BOOL, na), av_g1_(g, GX_LNOT, GT_BOOL, nb));
+        }
+        default: (void)t; av_gerr_(g, "this float comparison is not supported on a GPU"); return a;
+        }
+    }
+    i32 a, b;
+    u8 t;
+    if (ta == AV_PTR && tb == AV_PTR) {   // offsets in one memory: unsigned
+        if (av_gpvof_(g, in->a) != av_gpvof_(g, in->b)) av_gerr_(g, "a comparison of pointers into different memories");
+        t = GT_U32;
+        a = av_gv_(g, in->a);
+        b = av_gv_(g, in->b);
+        if (sub >= AV_LT && sub <= AV_GE) sub = (u8)(sub - AV_LT + AV_ULT);
+    } else {
+        t = ta == AV_PTR ? av_gty_(g, in->b) : av_gty_(g, in->a);
+        if (ta != AV_PTR && tb != AV_PTR && av_gty_(g, in->b) == GT_U64) t = GT_U64;   // (a constant is held narrow)
+        if (ta == AV_PTR && tb != AV_PTR && g->m->types[AV_PTR].size == 8) t = GT_U64;
+        if (tb == AV_PTR && ta != AV_PTR && g->m->types[AV_PTR].size == 8) t = GT_U64;
+        a = av_gint_(g, in->a, t, 1);
+        b = av_gint_(g, in->b, t, 1);
+    }
+    if (sub > AV_UNO) {   // overflow of an operation
+        u8 k = sub;
+        switch (k) {
+        case CO_ADDO: case CO_SUBO: {
+            i32 r = av_g2_(g, k == CO_ADDO ? GX_ADD : GX_SUB, t, a, b);
+            i32 a2 = av_gint_(g, in->a, t, 1), b2 = av_gint_(g, in->b, t, 1);
+            i32 m = k == CO_ADDO ? av_g2_(g, GX_AND, t, av_g2_(g, GX_XOR, t, a2, r), av_g2_(g, GX_XOR, t, b2, r))
+                                 : av_g2_(g, GX_AND, t, av_g2_(g, GX_XOR, t, a2, b2), av_g2_(g, GX_XOR, t, av_gint_(g, in->a, t, 1), r));
+            return av_g2_(g, GX_SLT, GT_BOOL, m, av_gk_(g, t, 0));
+        }
+        case CO_UADDO:
+            return av_g2_(g, GX_ULT, GT_BOOL, av_g2_(g, GX_ADD, t, a, b), av_gint_(g, in->a, t, 1));
+        case CO_MULO: case CO_UMULO:
+            if (t == GT_U32) {
+                b32 s = k == CO_MULO;
+                i32 p = av_g2_(g, GX_MUL, GT_U64, av_g1_(g, s ? GX_SEXT : GX_ZEXT, GT_U64, a), av_g1_(g, s ? GX_SEXT : GX_ZEXT, GT_U64, b));
+                if (!s) return av_g2_(g, GX_NE, GT_BOOL, av_g1_(g, GX_HI, GT_U32, p), av_gu_(g, 0));
+                i32 p2 = av_g2_(g, GX_MUL, GT_U64, av_g1_(g, GX_SEXT, GT_U64, av_gint_(g, in->a, t, 1)),
+                                av_g1_(g, GX_SEXT, GT_U64, av_gint_(g, in->b, t, 1)));
+                return av_g2_(g, GX_NE, GT_BOOL, p, av_g1_(g, GX_SEXT, GT_U64, av_g1_(g, GX_TRUNC, GT_U32, p2)));
+            }
+            av_gerr_(g, "64-bit multiplication overflow checks are not supported on a GPU");
+            return a;
+        default: av_gerr_(g, "this comparison is not supported on a GPU"); return a;
+        }
+    }
+    switch (sub) {
+    case AV_EQ: return av_g2_(g, GX_EQ, GT_BOOL, a, b);
+    case AV_NE: return av_g2_(g, GX_NE, GT_BOOL, a, b);
+    case AV_LT: return av_g2_(g, GX_SLT, GT_BOOL, a, b);
+    case AV_LE: return av_g2_(g, GX_SLE, GT_BOOL, a, b);
+    case AV_GT: return av_g2_(g, GX_SLT, GT_BOOL, b, a);
+    case AV_GE: return av_g2_(g, GX_SLE, GT_BOOL, b, a);
+    case AV_ULT: return av_g2_(g, GX_ULT, GT_BOOL, a, b);
+    case AV_ULE: return av_g2_(g, GX_ULE, GT_BOOL, a, b);
+    case AV_UGT: return av_g2_(g, GX_ULT, GT_BOOL, b, a);
+    case AV_UGE: return av_g2_(g, GX_ULE, GT_BOOL, b, a);
+    default: av_gerr_(g, "this comparison is not supported on a GPU"); return a;
+    }
+}
+
+static i32 av_gcast_(av_gg *g, i32 dst, i32 src, u8 sub)
+{
+    av_fn *f = g->f;
+    av_type to = f->vals[dst].type, from = f->vals[src].type;
+    u8 tt = av_gty_(g, dst), tf = av_gty_(g, src);
+    b32 fi = from == AV_F32 || from == AV_F64, ti = to == AV_F32 || to == AV_F64;
+    if (tt == GT_VOID || tf == GT_VOID) { av_gv_(g, tt == GT_VOID ? dst : src); return av_gu_(g, 0); }
+    i32 x;
+    if (sub == K_BITS && fi != ti) {   // reinterpret
+        x = av_gint_(g, src, ti ? (to == AV_F64 ? GT_U64 : GT_U32) : tf, 0);
+        if (!ti) x = av_gv_(g, src);
+        return av_g1_(g, GX_BITS, tt, x);
+    }
+    if (fi && ti) return from == to ? av_gv_(g, src) : av_g1_(g, GX_FCVT, tt, av_gv_(g, src));
+    if (fi) {
+        if (to == AV_PTR) { av_gerr_(g, "a float converted to a pointer"); return av_gu_(g, 0); }
+        b32 u = sub == K_UNSIGNED || to == AV_U8 || to == AV_U16;
+        return av_gnorm_(g, to, av_g1_(g, u ? GX_F2U : GX_F2S, tt, av_gv_(g, src)));
+    }
+    b32 ru = sub == K_UNSIGNED || from == AV_PTR || ((from == AV_U8 || from == AV_U16) && sub == K_BITS);
+    if (ti) {
+        u8 w = from == AV_PTR ? (g->m->types[AV_PTR].size == 8 ? GT_U64 : GT_U32) : tf;
+        return av_g1_(g, ru ? GX_U2F : GX_S2F, tt, av_gint_(g, src, w, !ru));
+    }
+    if (to == AV_PTR) {   // an address as a number to an offset
+        if (from == AV_PTR) return av_gv_(g, src);
+        return av_g2_(g, GX_SUB, GT_U32, av_glo_(g, src), av_gin_(g, GI_BASELO, GT_U32, 0));
+    }
+    x = av_gint_(g, src, tt, !ru);
+    return av_gnorm_(g, to, x);
+}
+
+static void av_gins_(av_gg *g, av_glist *l, av_ins *in)
+{
+    av_fn *f = g->f;
+    g->line = in->line;
+    g->file = in->file;
+    i32 dv = in->dst && in->dst < f->nvals ? g->var[in->dst] : -1;
+    switch (in->op) {
+    case O_LABEL: case O_NOP:
+        break;
+    case O_COPY: {
+        av_type t = f->vals[in->dst].type;
+        if (av_isagg_(t)) {
+            i32 dsp, ssp;
+            i32 d = av_gslotoff_(g, in->dst, &dsp), s = av_gslotoff_(g, in->a, &ssp);
+            av_gcopy_(g, l, dsp, d, ssp, s, g->m->types[t].size, g->m->types[t].align);
+            break;
+        }
+        if (dv < 0) break;
+        av_type ta = f->vals[in->a].type;
+        i32 x;
+        if (ta == t || (av_isint_(t) && av_isint_(ta) && t != AV_PTR && ta != AV_PTR)) {
+            // a widening copy is the optimizer's, of a value whose high bits are known 0
+            u8 ha = av_gty_(g, in->a), hd = av_gty_(g, in->dst);
+            x = f->vals[in->a].kind == V_INT ? av_gint_(g, in->a, hd, 1)
+              : ha == hd ? av_gv_(g, in->a) : ha == GT_U32 && hd == GT_U64 ? av_g1_(g, GX_ZEXT, GT_U64, av_gv_(g, in->a))
+                                                                            : av_gconvto_(g, in->a, hd);
+            if (ta != t) x = av_gnorm_(g, t, x);
+        } else {
+            x = av_gcast_(g, in->dst, in->a, K_BITS);
+        }
+        av_gset_(g, l, dv, x);
+    } break;
+    case O_BIN: { i32 x = av_gbin_(g, in); if (dv >= 0) av_gset_(g, l, dv, x); } break;
+    case O_UN: { i32 x = av_gun_(g, in); if (dv >= 0) av_gset_(g, l, dv, x); } break;
+    case O_CMP: {
+        i32 x = av_gcmp_(g, in);
+        if (dv >= 0) av_gset_(g, l, dv, av_g1_(g, GX_B2U, GT_U32, x));
+    } break;
+    case O_CAST: { i32 x = av_gcast_(g, in->dst, in->a, in->sub); if (dv >= 0) av_gset_(g, l, dv, x); } break;
+    case O_SELECT: {
+        u8 t = av_gty_(g, in->dst);
+        u8 ct = av_gty_(g, in->idx);
+        i32 c = f->vals[in->idx].type == AV_PTR ? av_g2_(g, GX_NE, GT_BOOL, av_ghost_(g, in->idx, 0), av_gu_(g, 0))
+              : av_g2_(g, GX_NE, GT_BOOL, av_gv_(g, in->idx), av_gk_(g, ct, 0));
+        i32 a = av_gty_(g, in->a) == t ? av_gv_(g, in->a) : av_gconvto_(g, in->a, t);
+        i32 b = av_gty_(g, in->b) == t ? av_gv_(g, in->b) : av_gconvto_(g, in->b, t);
+        if (dv >= 0) av_gset_(g, l, dv, av_gx_(g, GX_SEL, t, c, a, b, 0));
+    } break;
+    case O_LOAD: {
+        av_type t = f->vals[in->dst].type;
+        i32 sp, off = av_gaddr_(g, in->a, in->idx, in->scale, in->imm, &sp);
+        if (av_isagg_(t)) {
+            i32 dsp, d = av_gslotoff_(g, in->dst, &dsp);
+            av_gcopy_(g, l, dsp, d, sp, off, g->m->types[t].size, g->m->types[t].align);
+            break;
+        }
+        b32 at = in->sub == 3 && sp < GSP_PRIV;
+        if (at) av_gspace_(g, sp, 0, 1);
+        if (sp == GSP_SHARED) av_gspace_(g, sp, 0, 0);
+        if (!at && g->argp && in->a == g->argp && !in->idx && sp == GSP_GLOBAL && in->imm >= 0) {
+            // a field of args: loaded once, first (the GPU's compiler would
+            // load it again in every turn of a loop it unrolls)
+            i64 key = in->imm * 64 + t * 2 + (av_gty_(g, in->dst) == GT_U64);
+            i32 k = 0;
+            while (k < g->na && g->akey[k] != key) k++;
+            if (k == g->na) {
+                b32 st = g->stored;
+                g->stored = 0;
+                i32 x = av_gloadv_(g, sp, off, t, av_gty_(g, in->dst) == GT_U64, 0);
+                g->stored = st;
+                if (g->na == g->ca) {
+                    g->ca = g->ca * 2 + 8;
+                    i64 *nk = NEW(g->m, g->ca, i64);
+                    i32 *nv = NEW(g->m, g->ca, i32);
+                    for (i32 j = 0; j < g->na; j++) { nk[j] = g->akey[j]; nv[j] = g->avar[j]; }
+                    g->akey = nk;
+                    g->avar = nv;
+                }
+                g->akey[k] = key;
+                g->avar[k] = av_gnewvar_(g, g->x[x].t);
+                g->na++;
+                av_gset_(g, &g->argl, g->avar[k], x);
+            }
+            if (dv >= 0) av_gset_(g, l, dv, av_gvar_(g, g->avar[k]));
+            break;
+        }
+        i32 x = av_gloadv_(g, sp, off, t, av_gty_(g, in->dst) == GT_U64, at);
+        if (dv >= 0) av_gset_(g, l, dv, x);
+    } break;
+    case O_STORE: {
+        av_type t = in->type ? in->type : f->vals[in->b].type;
+        if (g->argp && in->a == g->argp) av_gerr_(g, "args are read-only on a GPU (write through a pointer they hold)");
+        i32 sp, off = av_gaddr_(g, in->a, in->idx, in->scale, in->imm, &sp);
+        if (av_isagg_(t)) {
+            i32 ssp, s = av_gslotoff_(g, in->b, &ssp);
+            av_gcopy_(g, l, sp, off, ssp, s, g->m->types[t].size, g->m->types[t].align);
+            break;
+        }
+        i32 x = av_gv_(g, in->b);
+        if (f->vals[in->b].kind == V_INT && av_isint_(t) && t != AV_PTR)   // a constant: whole
+            x = av_gint_(g, in->b, g->m->types[t].size == 8 ? GT_U64 : GT_U32, 1);
+        av_gstorev_(g, l, sp, off, t, in->b, x);
+    } break;
+    case O_COPYMEM: {
+        av_type t = in->type;
+        i32 dsp, ssp;
+        i32 d = av_gaddr_(g, in->a, 0, 0, 0, &dsp), s = av_gaddr_(g, in->b, 0, 0, 0, &ssp);
+        av_gcopy_(g, l, dsp, d, ssp, s, g->m->types[t].size, g->m->types[t].align);
+    } break;
+    case O_ATOMIC: {
+        if (in->sub == AT_FENCE) {
+            if (g->lang != AV_SPIRV) { av_gerr_(g, "fences are not available on %s", av_glangname_(g->lang)); break; }
+            av_gadd_(g, l, av_gs_(g, GS_FENCE));
+            break;
+        }
+        av_type t = in->type ? in->type : in->dst ? f->vals[in->dst].type : AV_I32;
+        if (in->sub == AT_STORE) t = f->vals[in->b].type;
+        i32 sp, off = av_gaddr_(g, in->a, 0, 0, 0, &sp);
+        if (g->m->types[t].size != 4 || t == AV_F32) {
+            av_gerr_(g, "atomics on %T are not supported on a GPU (only 32-bit integers)", t);
+            break;
+        }
+        if (in->sub == AV_ANAND) { av_gerr_(g, "atomic nand is not available on a GPU"); break; }
+        if (g->lang == AV_GLSL && (in->sub != AV_AADD || (in->dst && g->used[in->dst]) || g->stage != AV_GPU_KERNEL || sp != GSP_GLOBAL)) {
+            av_gerr_(g, "WebGL2 has only atomic adds whose old value is not used");
+            break;
+        }
+        if (sp >= GSP_PRIV) {   // one item's own memory: plain
+            i32 w = av_gwordof_(g, off);
+            i32 old = av_gld_(g, sp, w), v = av_gv_(g, in->b), nw;
+            switch (in->sub) {
+            case AV_AXCHG: case AT_STORE: nw = v; break;
+            case AV_AADD: nw = av_g2_(g, GX_ADD, GT_U32, old, v); break;
+            case AV_ASUB: nw = av_g2_(g, GX_SUB, GT_U32, old, v); break;
+            case AV_AAND: nw = av_g2_(g, GX_AND, GT_U32, old, v); break;
+            case AV_AOR: nw = av_g2_(g, GX_OR, GT_U32, old, v); break;
+            case AV_AXOR: nw = av_g2_(g, GX_XOR, GT_U32, old, v); break;
+            default:   // cas: b expected, imm desired
+                nw = av_gx_(g, GX_SEL, GT_U32, av_g2_(g, GX_EQ, GT_BOOL, old, v), av_gv_(g, (i32)in->imm), old, 0);
+                break;
+            }
+            i32 tmp = av_gnewvar_(g, GT_U32);
+            av_gset_(g, l, tmp, av_gld_(g, sp, av_gwordof_(g, off)));
+            if (in->sub == AT_CAS)
+                nw = av_gx_(g, GX_SEL, GT_U32, av_g2_(g, GX_EQ, GT_BOOL, av_gvar_(g, tmp), av_gv_(g, in->b)), av_gv_(g, (i32)in->imm), av_gvar_(g, tmp), 0);
+            else if (in->sub != AV_AXCHG && in->sub != AT_STORE)
+                nw = av_g2_(g, g->x[nw].op, GT_U32, av_gvar_(g, tmp), av_gv_(g, in->b));
+            av_gstw_(g, l, sp, w, nw);
+            (void)old;
+            if (dv >= 0) av_gset_(g, l, dv, av_gvar_(g, tmp));
+            break;
+        }
+        av_gspace_(g, sp, 1, 1);
+        g->flags |= AV_GPU_ATOMIC;
+        i32 st = av_gs_(g, GS_ATOM);
+        g->s[st].sub = in->sub;
+        g->s[st].k = sp;
+        g->s[st].a = in->sub == AT_STORE ? -1 : dv;
+        g->s[st].b = av_gwordof_(g, off);
+        g->s[st].c = av_gv_(g, in->b);
+        if (f->vals[in->b].type == AV_PTR) g->s[st].c = av_ghost_(g, in->b, 0);
+        if (in->sub == AT_CAS) {   // av_cmpxchg: b expected, imm desired
+            g->s[st].d = g->s[st].c;
+            g->s[st].c = av_gv_(g, (i32)in->imm);
+        }
+        av_gadd_(g, l, st);
+        if (sp == GSP_GLOBAL && g->lang == AV_GLSL) {
+            if (g->inloop) av_gerr_(g, "an atomic add inside a loop cannot run on WebGL2 (it captures a fixed number per item)");
+            if (++g->nrec > AV_GPU_RECORDS) av_gerr_(g, "more than %d stores cannot run on WebGL2", AV_GPU_RECORDS);
+        }
+    } break;
+    case O_CALL: av_gcall_(g, l, in); break;
+    case O_ALLOCA: case O_SPSAVE: case O_SPRESTORE: av_gerr_(g, "alloca is not available on a GPU"); break;
+    case O_VASTART: case O_VAARG: av_gerr_(g, "variadic functions are not available on a GPU"); break;
+    case O_ASM: av_gerr_(g, "inline assembly cannot run on a GPU"); break;
+    case O_VOP: av_gerr_(g, "vector values are not supported on a GPU yet"); break;
+    default: av_gerr_(g, "this instruction is not supported on a GPU"); break;
+    }
+}
+
+// a return: a vertex stage's words, a pixel stage's color, then return
+static void av_gret_(av_gg *g, av_glist *l, i32 v)
+{
+    if (g->stage != AV_GPU_KERNEL && g->retwords) {
+        i32 sp, off;
+        if (!v || g->f->vals[v].kind != V_SLOT) {
+            av_gerr_(g, "returns no aggregate");
+            return;
+        }
+        off = av_gslotoff_(g, v, &sp);
+        i32 w = av_gwordof_(g, off);
+        for (i32 k = 0; k < g->retwords; k++) {
+            i32 st = av_gs_(g, GS_OUT);
+            g->s[st].a = k;
+            g->s[st].b = av_gld_(g, sp, av_gaddk_(g, w, (u32)k));
+            av_gadd_(g, l, st);
+        }
+    }
+    av_gadd_(g, l, av_gs_(g, GS_RET));
+}
+
+// ---- structure
+
+static void av_gblock_(av_gg *g, av_glist *l, i32 x)
+{
+    for (i32 i = g->bstart[x]; i < g->bend[x] && !g->bad; i++) av_gins_(g, l, &g->f->ins[i]);
+    g->budget -= g->bend[x] - g->bstart[x];
+    if (g->budget < 0) av_gerr_(g, "the control flow is too tangled to structure for a GPU");
+}
+
+static i32 av_gcond_(av_gg *g, i32 v)   // an integer as a condition
+{
+    if (g->f->vals[v].type == AV_PTR) return av_g2_(g, GX_NE, GT_BOOL, av_ghost_(g, v, 0), av_gu_(g, 0));
+    u8 t = av_gty_(g, v);
+    return av_g2_(g, GX_NE, GT_BOOL, av_gv_(g, v), av_gk_(g, t, 0));
+}
+
+static void av_gseq_(av_gg *g, av_glist *l, i32 x, i32 stop, i32 L);
+
+// the code for an edge to block s, in loop L's region, up to stop
+static void av_gedge_(av_gg *g, av_glist *l, i32 s, i32 stop, i32 L)
+{
+    i32 r = av_gto_(g, L, s);
+    if (r >= 0) {
+        if (r != stop) av_gseq_(g, l, r, stop, L);
+        return;
+    }
+    if (av_gexit_(g, L, s)) {   // a block that returns: here
+        i32 in = g->inloop;
+        b32 st = g->stored;   // nothing runs after it: its stores come last
+        g->inloop = 0;
+        av_gseq_(g, l, s, -1, g->lh[s]);
+        g->inloop = in;
+        g->stored = st;
+        return;
+    }
+    if (L >= 0 && s == L) {
+        av_gadd_(g, l, av_gs_(g, GS_CONT));
+        return;
+    }
+    if (L >= 0 && g->nexits[L] > 1) {
+        i32 k = 0;
+        while (g->exits[g->exitat[L] + k] != s) k++;
+        av_gset_(g, l, g->sel, av_gu_(g, (u32)k));
+    }
+    av_gadd_(g, l, av_gs_(g, GS_BREAK));
+}
+
+// an if-else chain over targets: arm j when cond[j] (the last: else)
+static void av_gchain_(av_gg *g, av_glist *l, i32 const *cond, i32 const *tg, i32 n, i32 stop, i32 L)
+{
+    if (n == 1) {
+        av_gedge_(g, l, tg[0], stop, L);
+        return;
+    }
+    i32 st = av_gs_(g, GS_IF);
+    g->s[st].a = cond[0];
+    av_glist a = {-1, -1}, b = {-1, -1};
+    b32 was = g->stored, sa;   // stores in one arm are not before loads in the other
+    av_gedge_(g, &a, tg[0], stop, L);
+    sa = g->stored;
+    g->stored = was;
+    av_gchain_(g, &b, cond + 1, tg + 1, n - 1, stop, L);
+    g->stored |= sa;
+    g->s[st].b = a.first;
+    g->s[st].c = b.first;
+    av_gadd_(g, l, st);
+}
+
+static void av_gseq_(av_gg *g, av_glist *l, i32 x, i32 stop, i32 L)
+{
+    av_fn *f = g->f;
+    while (x >= 0 && x != stop && !g->bad) {
+        if (g->ishead[x] && x != L) {   // a loop of this region
+            av_glist body = {-1, -1};
+            g->inloop++;
+            av_gseq_(g, &body, x, -1, x);
+            g->inloop--;
+            i32 st = av_gs_(g, GS_LOOP);
+            g->s[st].b = body.first;
+            av_gadd_(g, l, st);
+            i32 ne = g->nexits[x];
+            if (!ne) return;
+            if (ne == 1) {
+                i32 s = g->exits[g->exitat[x]], r = av_gto_(g, L, s);
+                if (r < 0) { av_gedge_(g, l, s, stop, L); return; }
+                x = r;
+                continue;
+            }
+            i32 m = g->ipds[x];
+            i32 *cond = NEW(g->m, ne, i32), *tg = NEW(g->m, ne, i32);
+            for (i32 k = 0; k < ne; k++) {
+                cond[k] = av_g2_(g, GX_EQ, GT_BOOL, av_gvar_(g, g->sel), av_gu_(g, (u32)k));
+                tg[k] = g->exits[g->exitat[x] + k];
+            }
+            av_gchain_(g, l, cond, tg, ne, m, L);
+            x = m;
+            continue;
+        }
+        av_gblock_(g, l, x);
+        if (g->bad) return;
+        av_ins *t = av_gterm_(g, x);
+        g->line = t ? t->line : g->line;
+        g->file = t ? t->file : g->file;
+        i32 s = -1;
+        if (!t) {
+            if (x + 1 >= g->nb) { av_gret_(g, l, 0); return; }
+            s = x + 1;
+        } else if (t->op == O_RET) {
+            av_gret_(g, l, t->a);
+            return;
+        } else if (t->op == O_UNREACH) {
+            av_gret_(g, l, 0);
+            return;
+        } else if (t->op == O_JMP) {
+            s = g->bat[f->lbl[t->imm]];
+        } else if (t->op == O_BR) {
+            i32 a = g->bat[f->lbl[t->b]], b = g->bat[f->lbl[t->imm]];
+            if (a == b) {
+                s = a;
+            } else {
+                i32 m = g->ipdp[x];
+                i32 cond[2] = {av_gcond_(g, t->a), -1}, tg[2] = {a, b};
+                av_gchain_(g, l, cond, tg, 2, m, L);
+                x = m;
+                continue;
+            }
+        } else {   // switch: an arm per distinct target
+            i32 m = g->ipdp[x];
+            i32 n = g->nsucc[x];
+            i32 *cond = NEW(g->m, n + 1, i32), *tg = NEW(g->m, n + 1, i32);
+            i32 dflt = g->bat[f->lbl[t->b]], k = 0;
+            i64 nc = f->pool[t->imm];
+            u8 vt = av_gty_(g, t->a);
+            for (i32 j = 0; j < n; j++) {
+                i32 b = g->succ[g->succat[x] + j];
+                if (b == dflt) continue;
+                i32 c = -1;
+                for (i64 q = 0; q < nc; q++) {
+                    if (g->bat[f->lbl[f->pool[t->imm + 2 + 2*q]]] != b) continue;
+                    i64 val = av_gnormk_(f->vals[t->a].type, f->pool[t->imm + 1 + 2*q]);
+                    i32 e = av_g2_(g, GX_EQ, GT_BOOL, av_gv_(g, t->a), av_gk_(g, vt, vt == GT_U64 ? (u64)val : (u32)val));
+                    c = c < 0 ? e : av_g2_(g, GX_LOR, GT_BOOL, c, e);
+                }
+                cond[k] = c;
+                tg[k++] = b;
+            }
+            cond[k] = -1;
+            tg[k++] = dflt;
+            av_gchain_(g, l, cond, tg, k, m, L);
+            x = m;
+            continue;
+        }
+        i32 r = av_gto_(g, L, s);
+        if (r < 0) { av_gedge_(g, l, s, stop, L); return; }
+        x = r;
+    }
+}
+
+// ---- SPIR-V
+//
+// Every GIR variable is a Function variable (loads and stores: drivers
+// make registers of them), each private memory a Function array of
+// words, global memory a runtime array of words in a storage buffer
+// (set 0, binding 0), shared memory a Workgroup array, and the launch's
+// numbers a push constant block: args, n, base_lo, base_hi, gx (groups
+// in x: item i = gid.x + gid.y * gx * 64), and memw (unused here).
+
+enum {
+    SOP_EXTINSTIMPORT = 11, SOP_EXTINST = 12, SOP_MEMORYMODEL = 14, SOP_ENTRYPOINT = 15, SOP_EXECMODE = 16,
+    SOP_CAPABILITY = 17, SOP_TVOID = 19, SOP_TBOOL = 20, SOP_TINT = 21, SOP_TFLOAT = 22, SOP_TVECTOR = 23,
+    SOP_TARRAY = 28, SOP_TRTARRAY = 29, SOP_TSTRUCT = 30, SOP_TPOINTER = 32, SOP_TFUNCTION = 33,
+    SOP_CONSTTRUE = 41, SOP_CONSTFALSE = 42, SOP_CONSTANT = 43, SOP_FUNCTION = 54, SOP_FUNCTIONEND = 56,
+    SOP_VARIABLE = 59, SOP_LOAD = 61, SOP_STORE = 62, SOP_ACCESSCHAIN = 65, SOP_DECORATE = 71,
+    SOP_MEMBERDECORATE = 72, SOP_COMPOSITECONSTRUCT = 80, SOP_COMPOSITEEXTRACT = 81,
+    SOP_CONVERTFTOU = 109, SOP_CONVERTFTOS = 110, SOP_CONVERTSTOF = 111, SOP_CONVERTUTOF = 112,
+    SOP_UCONVERT = 113, SOP_SCONVERT = 114, SOP_FCONVERT = 115, SOP_BITCAST = 124, SOP_SNEGATE = 126,
+    SOP_FNEGATE = 127, SOP_IADD = 128, SOP_FADD = 129, SOP_ISUB = 130, SOP_FSUB = 131, SOP_IMUL = 132,
+    SOP_FMUL = 133, SOP_UDIV = 134, SOP_SDIV = 135, SOP_FDIV = 136, SOP_UMOD = 137, SOP_SREM = 138,
+    SOP_ISNAN = 156, SOP_LOGICALOR = 166, SOP_LOGICALAND = 167, SOP_LOGICALNOT = 168, SOP_SELECT = 169,
+    SOP_IEQUAL = 170, SOP_INOTEQUAL = 171, SOP_ULESSTHAN = 176, SOP_SLESSTHAN = 177, SOP_ULESSTHANEQUAL = 178,
+    SOP_SLESSTHANEQUAL = 179, SOP_FORDEQUAL = 180, SOP_FUNORDNOTEQUAL = 183, SOP_FORDLESSTHAN = 184,
+    SOP_FORDLESSTHANEQUAL = 188, SOP_SHRL = 194, SOP_SHRA = 195, SOP_SHL = 196, SOP_OR = 197, SOP_XOR = 198,
+    SOP_AND = 199, SOP_NOT = 200, SOP_BITCOUNT = 205, SOP_CONTROLBARRIER = 224, SOP_MEMORYBARRIER = 225,
+    SOP_ATOMICLOAD = 227, SOP_ATOMICSTORE = 228, SOP_ATOMICEXCHANGE = 229, SOP_ATOMICCMPXCHG = 230,
+    SOP_ATOMICIADD = 234, SOP_ATOMICISUB = 235, SOP_ATOMICAND = 240, SOP_ATOMICOR = 241, SOP_ATOMICXOR = 242,
+    SOP_LOOPMERGE = 246, SOP_SELECTIONMERGE = 247, SOP_LABEL = 248, SOP_BRANCH = 249,
+    SOP_BRANCHCOND = 250, SOP_RETURN = 253, SOP_UNREACHABLE = 255,
+};
+enum { SSC_INPUT = 1, SSC_OUTPUT = 3, SSC_WORKGROUP = 4, SSC_FUNCTION = 7, SSC_PUSHCONSTANT = 9, SSC_STORAGEBUFFER = 12 };
+enum { SGL_ROUNDEVEN = 2, SGL_TRUNC = 3, SGL_FABS = 4, SGL_FLOOR = 8, SGL_CEIL = 9, SGL_SIN = 13, SGL_COS = 14,
+       SGL_TAN = 15, SGL_ASIN = 16, SGL_ACOS = 17, SGL_ATAN = 18, SGL_SINH = 19, SGL_COSH = 20, SGL_TANH = 21,
+       SGL_ATAN2 = 25, SGL_POW = 26, SGL_EXP = 27, SGL_LOG = 28, SGL_EXP2 = 29, SGL_LOG2 = 30, SGL_SQRT = 31,
+       SGL_FMA = 50, SGL_FINDILSB = 73, SGL_FINDUMSB = 75, SGL_NMIN = 79, SGL_NMAX = 80 };
+
+typedef struct { u32 t; u64 k; u32 id; } av_sconst;
+
+typedef struct {
+    av_gg   *g;
+    av_module *m;
+    u32      id;
+    av_buf   cap, ext, mm, ep, em, ann, glob, fvars, fcode;
+    u32      tvoid, tbool, tu32, tu64, tf32, tf64, tv4f, tv4u, tv3u, tfn, tmulx;
+    u32      tptr[2][8];       // pointers to scalar types: [storage class: 0 function, 1 the others][GT_]
+    u32      glsl;
+    u32      vmem, tsbu32, vpc, tpcu32, vsh, twgu32, tfnu32;
+    u32      vgid, vwid, vlid, vvid, viid, vfrag, vpos, vcolor;
+    u32      vout[2][16];      // varyings: [float, integer][location]
+    i32      wloc[64], wcomp[64];   // varying word -> location, component
+    u32     *varid, *slotid;
+    av_sconst *ks; i32 nks, cks;
+    u32      lmerge[64], lcont[64];
+    i32      nloop;
+    b32      term;             // the current block has ended
+    u32      pcmember[6];
+} av_spv;
+
+static void av_sw_(av_spv *S, av_buf *b, u32 w) { av_putle_(S->m, b, w, 4); }
+static void av_sins_(av_spv *S, av_buf *b, u32 op, i32 n, u32 const *w)
+{
+    av_sw_(S, b, (u32)(n + 1) << 16 | op);
+    for (i32 i = 0; i < n; i++) av_sw_(S, b, w[i]);
+}
+// SI(buf, op, operands...): an instruction
+static void av_sinsw_(av_spv *S, av_buf *b, u32 const *w, i32 n)
+{
+    av_sins_(S, b, w[0], n - 1, w + 1);
+}
+#define SI(b, ...) av_sinsw_(S, b, (u32[]){__VA_ARGS__}, (i32)(sizeof((u32[]){__VA_ARGS__}) / sizeof(u32)))
+static void av_sstr_(av_spv *S, av_buf *b, char const *s)   // a literal string's words
+{
+    i32 n = 0;
+    while (s[n]) n++;
+    for (i32 i = 0; i <= n; i += 4) {
+        u32 w = 0;
+        for (i32 k = 0; k < 4 && i + k < n; k++) w |= (u32)(u8)s[i + k] << 8*k;
+        av_sw_(S, b, w);
+    }
+}
+static u32 av_snew_(av_spv *S) { return S->id++; }
+
+static u32 av_sty_(av_spv *S, u8 t)
+{
+    switch (t) {
+    case GT_BOOL: return S->tbool;
+    case GT_U32: return S->tu32;
+    case GT_U64:
+        if (!S->tu64) { S->tu64 = av_snew_(S); SI(&S->glob, SOP_TINT, S->tu64, 64, 0); }
+        return S->tu64;
+    case GT_F32: return S->tf32;
+    case GT_F64:
+        if (!S->tf64) { S->tf64 = av_snew_(S); SI(&S->glob, SOP_TFLOAT, S->tf64, 64); }
+        return S->tf64;
+    default: return S->tvoid;
+    }
+}
+
+static u32 av_sptr_(av_spv *S, u32 sc, u32 to)
+{
+    u32 r = av_snew_(S);
+    SI(&S->glob, SOP_TPOINTER, r, sc, to);
+    return r;
+}
+
+static u32 av_sconst_(av_spv *S, u8 t, u64 k)
+{
+    for (i32 i = 0; i < S->nks; i++) if (S->ks[i].t == t && S->ks[i].k == k) return S->ks[i].id;
+    u32 ty = av_sty_(S, t), r = av_snew_(S);
+    if (t == GT_BOOL) SI(&S->glob, k ? SOP_CONSTTRUE : SOP_CONSTFALSE, ty, r);
+    else if (t == GT_U64 || t == GT_F64) SI(&S->glob, SOP_CONSTANT, ty, r, (u32)k, (u32)(k >> 32));
+    else SI(&S->glob, SOP_CONSTANT, ty, r, (u32)k);
+    av_sconst *c = PUSH(S->m, S->ks, S->nks, S->cks);
+    c->t = t; c->k = k; c->id = r;
+    return r;
+}
+static u32 av_su_(av_spv *S, u32 k) { return av_sconst_(S, GT_U32, k); }
+
+static u32 av_sop1_(av_spv *S, u32 op, u32 ty, u32 a)
+{
+    u32 r = av_snew_(S);
+    SI(&S->fcode, op, ty, r, a);
+    return r;
+}
+static u32 av_sop2_(av_spv *S, u32 op, u32 ty, u32 a, u32 b)
+{
+    u32 r = av_snew_(S);
+    SI(&S->fcode, op, ty, r, a, b);
+    return r;
+}
+static u32 av_sext_(av_spv *S, u32 ty, u32 inst, i32 n, u32 a, u32 b, u32 c)
+{
+    u32 r = av_snew_(S);
+    u32 w[7] = {ty, r, S->glsl, inst, a, b, c};
+    av_sins_(S, &S->fcode, SOP_EXTINST, 4 + n, w);
+    return r;
+}
+
+// the pointer to word w of memory sp
+static u32 av_swordptr_(av_spv *S, i32 sp, u32 w)
+{
+    u32 r = av_snew_(S);
+    if (sp == GSP_GLOBAL) SI(&S->fcode, SOP_ACCESSCHAIN, S->tsbu32, r, S->vmem, av_su_(S, 0), w);
+    else if (sp == GSP_SHARED) SI(&S->fcode, SOP_ACCESSCHAIN, S->twgu32, r, S->vsh, w);
+    else SI(&S->fcode, SOP_ACCESSCHAIN, S->tfnu32, r, S->slotid[sp - GSP_PRIV], w);
+    return r;
+}
+static u32 av_sscope_(av_spv *S, i32 sp) { return av_su_(S, sp == GSP_GLOBAL ? 1 : 2); }
+static u32 av_ssem_(av_spv *S, i32 sp) { (void)sp; return av_su_(S, 0); }   // relaxed: order with barriers
+
+static u32 av_spc_(av_spv *S, i32 k)   // push constant member k
+{
+    u32 p = av_snew_(S);
+    SI(&S->fcode, SOP_ACCESSCHAIN, S->tpcu32, p, S->vpc, av_su_(S, (u32)k));
+    return av_sop1_(S, SOP_LOAD, S->tu32, p);
+}
+
+static u32 av_sx_(av_spv *S, i32 xi);
+
+static u32 av_sin_(av_spv *S, av_gx *x)
+{
+    switch (x->k) {
+    case GI_ARGS: return av_spc_(S, 0);
+    case GI_N: return av_spc_(S, 1);
+    case GI_BASELO: return av_spc_(S, 2);
+    case GI_BASEHI: return av_spc_(S, 3);
+    case GI_INDEX: {
+        u32 v = av_sop1_(S, SOP_LOAD, S->tv3u, S->vgid);
+        u32 gx = av_sop2_(S, SOP_IMUL, S->tu32, av_spc_(S, 4), av_su_(S, 64));
+        u32 x0 = av_snew_(S), y0 = av_snew_(S);
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, S->tu32, x0, v, 0);
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, S->tu32, y0, v, 1);
+        return av_sop2_(S, SOP_IADD, S->tu32, x0, av_sop2_(S, SOP_IMUL, S->tu32, y0, gx));
+    }
+    case GI_LOCAL: {
+        u32 v = av_sop1_(S, SOP_LOAD, S->tv3u, S->vlid), r = av_snew_(S);
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, S->tu32, r, v, 0);
+        return r;
+    }
+    case GI_GROUP: {
+        u32 v = av_sop1_(S, SOP_LOAD, S->tv3u, S->vwid), x0 = av_snew_(S), y0 = av_snew_(S);
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, S->tu32, x0, v, 0);
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, S->tu32, y0, v, 1);
+        return av_sop2_(S, SOP_IADD, S->tu32, x0, av_sop2_(S, SOP_IMUL, S->tu32, y0, av_spc_(S, 4)));
+    }
+    case GI_VERTEX: return av_sop1_(S, SOP_LOAD, S->tu32, S->vvid);
+    case GI_INSTANCE: return av_sop1_(S, SOP_LOAD, S->tu32, S->viid);
+    case GI_FRAG: {
+        u32 v = av_sop1_(S, SOP_LOAD, S->tv4f, S->vfrag), r = av_snew_(S);
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, S->tf32, r, v, (u32)x->c);
+        return r;
+    }
+    case GI_VARY: {
+        i32 w = x->c;
+        b32 in = (S->g->flat >> w) & 1;
+        u32 v = av_sop1_(S, SOP_LOAD, in ? S->tv4u : S->tv4f, S->vout[in][S->wloc[w]]), r = av_snew_(S);
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, in ? S->tu32 : S->tf32, r, v, (u32)S->wcomp[w]);
+        return in ? r : av_sop1_(S, SOP_BITCAST, S->tu32, r);
+    }
+    default: return av_su_(S, 0);
+    }
+}
+
+static u32 av_sx_(av_spv *S, i32 xi)
+{
+    av_gg *g = S->g;
+    av_gx *x = &g->x[xi];
+    u32 ty = av_sty_(S, x->t);
+    u8 at = x->a >= 0 ? g->x[x->a].t : GT_VOID;
+    b32 isf = x->t == GT_F32 || x->t == GT_F64;
+    switch (x->op) {
+    case GX_CONST: return av_sconst_(S, x->t, x->k);
+    case GX_VAR: return av_sop1_(S, SOP_LOAD, ty, S->varid[x->a]);
+    case GX_IN: return av_sin_(S, x);
+    case GX_LOAD: {
+        u32 p = av_swordptr_(S, (i32)x->k, av_sx_(S, x->a));
+        if (x->c == 1 && x->k < GSP_PRIV) {
+            u32 r = av_snew_(S);
+            SI(&S->fcode, SOP_ATOMICLOAD, S->tu32, r, p, av_sscope_(S, (i32)x->k), av_ssem_(S, (i32)x->k));
+            return r;
+        }
+        return av_sop1_(S, SOP_LOAD, S->tu32, p);
+    }
+    case GX_ADD: return av_sop2_(S, SOP_IADD, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SUB: return av_sop2_(S, SOP_ISUB, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_MUL: return av_sop2_(S, SOP_IMUL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_UDIV: return av_sop2_(S, SOP_UDIV, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SDIV: return av_sop2_(S, SOP_SDIV, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_UREM: return av_sop2_(S, SOP_UMOD, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SREM: return av_sop2_(S, SOP_SREM, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_AND: return av_sop2_(S, SOP_AND, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_OR: return av_sop2_(S, SOP_OR, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_XOR: return av_sop2_(S, SOP_XOR, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SHL: return av_sop2_(S, SOP_SHL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SHR: return av_sop2_(S, SOP_SHRL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SAR: return av_sop2_(S, SOP_SHRA, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_NEG: return av_sop1_(S, SOP_SNEGATE, ty, av_sx_(S, x->a));
+    case GX_NOT: return av_sop1_(S, SOP_NOT, ty, av_sx_(S, x->a));
+    case GX_POPCNT:
+        if (x->t == GT_U64) {
+            u32 a = av_sx_(S, x->a);
+            u32 lo = av_sop1_(S, SOP_UCONVERT, S->tu32, a);
+            u32 hi = av_sop1_(S, SOP_UCONVERT, S->tu32, av_sop2_(S, SOP_SHRL, ty, a, av_sconst_(S, GT_U64, 32)));
+            u32 s = av_sop2_(S, SOP_IADD, S->tu32, av_sop1_(S, SOP_BITCOUNT, S->tu32, lo), av_sop1_(S, SOP_BITCOUNT, S->tu32, hi));
+            return av_sop1_(S, SOP_UCONVERT, ty, s);
+        }
+        return av_sop1_(S, SOP_BITCOUNT, ty, av_sx_(S, x->a));
+    case GX_CTZ: case GX_CLZ: {
+        if (x->t == GT_U64) {   // from the halves
+            u32 a = av_sx_(S, x->a);
+            u32 lo = av_sop1_(S, SOP_UCONVERT, S->tu32, a);
+            u32 hi = av_sop1_(S, SOP_UCONVERT, S->tu32, av_sop2_(S, SOP_SHRL, ty, a, av_sconst_(S, GT_U64, 32)));
+            u32 f, s, z;
+            if (x->op == GX_CTZ) {   // lo ? ctz(lo) : 32 + ctz(hi)
+                f = av_sext_(S, S->tu32, SGL_FINDILSB, 1, lo, 0, 0);
+                s = av_sext_(S, S->tu32, SGL_FINDILSB, 1, hi, 0, 0);
+                s = av_sop2_(S, SOP_IADD, S->tu32, s, av_su_(S, 32));
+                z = av_sop2_(S, SOP_IEQUAL, S->tbool, hi, av_su_(S, 0));
+                u32 s1 = av_snew_(S);
+                SI(&S->fcode, SOP_SELECT, S->tu32, s1, z, av_su_(S, 64), s);
+                s = s1;
+                u32 r = av_snew_(S);
+                SI(&S->fcode, SOP_SELECT, S->tu32, r, av_sop2_(S, SOP_IEQUAL, S->tbool, lo, av_su_(S, 0)), s, f);
+                return av_sop1_(S, SOP_UCONVERT, ty, r);
+            }
+            f = av_sop2_(S, SOP_ISUB, S->tu32, av_su_(S, 31), av_sext_(S, S->tu32, SGL_FINDUMSB, 1, hi, 0, 0));
+            s = av_sop2_(S, SOP_ISUB, S->tu32, av_su_(S, 63), av_sext_(S, S->tu32, SGL_FINDUMSB, 1, lo, 0, 0));
+            u32 s2 = av_snew_(S);
+            SI(&S->fcode, SOP_SELECT, S->tu32, s2, av_sop2_(S, SOP_IEQUAL, S->tbool, lo, av_su_(S, 0)), av_su_(S, 64), s);
+            u32 r = av_snew_(S);
+            SI(&S->fcode, SOP_SELECT, S->tu32, r, av_sop2_(S, SOP_IEQUAL, S->tbool, hi, av_su_(S, 0)), s2, f);
+            return av_sop1_(S, SOP_UCONVERT, ty, r);
+        }
+        u32 a = av_sx_(S, x->a), r = av_snew_(S), v;
+        if (x->op == GX_CTZ) v = av_sext_(S, ty, SGL_FINDILSB, 1, a, 0, 0);
+        else v = av_sop2_(S, SOP_ISUB, ty, av_su_(S, 31), av_sext_(S, ty, SGL_FINDUMSB, 1, a, 0, 0));
+        SI(&S->fcode, SOP_SELECT, ty, r, av_sop2_(S, SOP_IEQUAL, S->tbool, a, av_su_(S, 0)), av_su_(S, 32), v);
+        return r;
+    }
+    case GX_FADD: return av_sop2_(S, SOP_FADD, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FSUB: return av_sop2_(S, SOP_FSUB, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FMUL: return av_sop2_(S, SOP_FMUL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FDIV: return av_sop2_(S, SOP_FDIV, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FNEG: return av_sop1_(S, SOP_FNEGATE, ty, av_sx_(S, x->a));
+    case GX_FMIN: return av_sext_(S, ty, SGL_NMIN, 2, av_sx_(S, x->a), av_sx_(S, x->b), 0);
+    case GX_FMAX: return av_sext_(S, ty, SGL_NMAX, 2, av_sx_(S, x->a), av_sx_(S, x->b), 0);
+    case GX_FMA: return av_sext_(S, ty, SGL_FMA, 3, av_sx_(S, x->a), av_sx_(S, x->b), av_sx_(S, x->c));
+    case GX_MATH: {
+        static const u8 inst[] = {SGL_SQRT, SGL_FABS, SGL_FLOOR, SGL_CEIL, SGL_TRUNC, SGL_ROUNDEVEN, SGL_SIN, SGL_COS,
+            SGL_TAN, SGL_ASIN, SGL_ACOS, SGL_ATAN, SGL_SINH, SGL_COSH, SGL_TANH, SGL_EXP, SGL_EXP2, SGL_LOG, SGL_LOG2,
+            SGL_POW, SGL_ATAN2};
+        if (x->t == GT_F64 && x->k >= GM_SIN) av_gerr_(g, "sin, exp and the like on F64 are not available on Vulkan");
+        if (x->b >= 0) return av_sext_(S, ty, inst[x->k], 2, av_sx_(S, x->a), av_sx_(S, x->b), 0);
+        return av_sext_(S, ty, inst[x->k], 1, av_sx_(S, x->a), 0, 0);
+    }
+    case GX_EQ: return av_sop2_(S, SOP_IEQUAL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_NE: return av_sop2_(S, SOP_INOTEQUAL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_ULT: return av_sop2_(S, SOP_ULESSTHAN, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_ULE: return av_sop2_(S, SOP_ULESSTHANEQUAL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SLT: return av_sop2_(S, SOP_SLESSTHAN, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_SLE: return av_sop2_(S, SOP_SLESSTHANEQUAL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FEQ: return av_sop2_(S, SOP_FORDEQUAL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FNE: return av_sop2_(S, SOP_FUNORDNOTEQUAL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FLT: return av_sop2_(S, SOP_FORDLESSTHAN, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_FLE: return av_sop2_(S, SOP_FORDLESSTHANEQUAL, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_ISNAN: return av_sop1_(S, SOP_ISNAN, ty, av_sx_(S, x->a));
+    case GX_LAND: return av_sop2_(S, SOP_LOGICALAND, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_LOR: return av_sop2_(S, SOP_LOGICALOR, ty, av_sx_(S, x->a), av_sx_(S, x->b));
+    case GX_LNOT: return av_sop1_(S, SOP_LOGICALNOT, ty, av_sx_(S, x->a));
+    case GX_SEL: {
+        u32 c = av_sx_(S, x->a), a = av_sx_(S, x->b), b = av_sx_(S, x->c), r = av_snew_(S);
+        SI(&S->fcode, SOP_SELECT, ty, r, c, a, b);
+        return r;
+    }
+    case GX_B2U: {
+        u32 c = av_sx_(S, x->a), r = av_snew_(S);
+        SI(&S->fcode, SOP_SELECT, ty, r, c, av_su_(S, 1), av_su_(S, 0));
+        return r;
+    }
+    case GX_ZEXT: return av_sop1_(S, SOP_UCONVERT, ty, av_sx_(S, x->a));
+    case GX_SEXT: return av_sop1_(S, SOP_SCONVERT, ty, av_sx_(S, x->a));
+    case GX_TRUNC: return av_sop1_(S, SOP_UCONVERT, ty, av_sx_(S, x->a));
+    case GX_MULHI: {
+        u32 a = av_sx_(S, x->a), b = av_sx_(S, x->b);
+        if (!S->tmulx) { S->tmulx = av_snew_(S); SI(&S->glob, 30, S->tmulx, S->tu32, S->tu32); }   // OpTypeStruct
+        u32 v = av_snew_(S), r = av_snew_(S);
+        SI(&S->fcode, 151, S->tmulx, v, a, b);   // OpUMulExtended
+        SI(&S->fcode, SOP_COMPOSITEEXTRACT, S->tu32, r, v, 1);
+        return r;
+    }
+    case GX_HI: return av_sop1_(S, SOP_UCONVERT, ty, av_sop2_(S, SOP_SHRL, S->tu64 ? S->tu64 : av_sty_(S, GT_U64),
+                                                             av_sx_(S, x->a), av_sconst_(S, GT_U64, 32)));
+    case GX_PACK: {
+        u32 lo = av_sop1_(S, SOP_UCONVERT, ty, av_sx_(S, x->a));
+        u32 hi = av_sop1_(S, SOP_UCONVERT, ty, av_sx_(S, x->b));
+        return av_sop2_(S, SOP_OR, ty, lo, av_sop2_(S, SOP_SHL, ty, hi, av_sconst_(S, GT_U64, 32)));
+    }
+    case GX_U2F: return av_sop1_(S, SOP_CONVERTUTOF, ty, av_sx_(S, x->a));
+    case GX_S2F: return av_sop1_(S, SOP_CONVERTSTOF, ty, av_sx_(S, x->a));
+    case GX_F2U: return av_sop1_(S, SOP_CONVERTFTOU, ty, av_sx_(S, x->a));
+    case GX_F2S: return av_sop1_(S, SOP_CONVERTFTOS, ty, av_sx_(S, x->a));
+    case GX_FCVT: return av_sop1_(S, SOP_FCONVERT, ty, av_sx_(S, x->a));
+    case GX_BITS: return av_sop1_(S, SOP_BITCAST, ty, av_sx_(S, x->a));
+    default: (void)at; (void)isf; av_gerr_(g, "internal: unknown expression"); return av_su_(S, 0);
+    }
+}
+
+// whether a loop body breaks out of its own loop
+static b32 av_sbreaks_(av_gg *g, i32 st)
+{
+    for (; st >= 0; st = g->s[st].next) {
+        av_gs *s = &g->s[st];
+        if (s->op == GS_BREAK) return 1;
+        if (s->op == GS_IF && (av_sbreaks_(g, s->b) || av_sbreaks_(g, s->c))) return 1;
+    }
+    return 0;
+}
+
+static void av_slabel_(av_spv *S, u32 l) { SI(&S->fcode, SOP_LABEL, l); S->term = 0; }
+
+static void av_sstmts_(av_spv *S, i32 st)
+{
+    av_gg *g = S->g;
+    for (; st >= 0 && !S->term && !g->bad; st = g->s[st].next) {
+        av_gs *s = &g->s[st];
+        switch (s->op) {
+        case GS_SET: {
+            u32 v = av_sx_(S, s->b);
+            SI(&S->fcode, SOP_STORE, S->varid[s->a], v);
+        } break;
+        case GS_STORE: {
+            u32 v = av_sx_(S, s->b);
+            u32 p = av_swordptr_(S, (i32)s->k, av_sx_(S, s->a));
+            SI(&S->fcode, SOP_STORE, p, v);
+        } break;
+        case GS_STBITS: {
+            u32 p = av_swordptr_(S, (i32)s->k, av_sx_(S, s->a));
+            u32 b = av_sx_(S, s->b), c = av_sx_(S, s->c);
+            if (s->k >= GSP_PRIV) {
+                u32 w = av_sop1_(S, SOP_LOAD, S->tu32, p);
+                u32 n = av_sop2_(S, SOP_OR, S->tu32, av_sop2_(S, SOP_AND, S->tu32, w, av_sop1_(S, SOP_NOT, S->tu32, c)), b);
+                SI(&S->fcode, SOP_STORE, p, n);
+                break;
+            }
+            u32 sc = av_sscope_(S, (i32)s->k), sm = av_ssem_(S, (i32)s->k);
+            u32 r1 = av_snew_(S), r2 = av_snew_(S);
+            SI(&S->fcode, SOP_ATOMICAND, S->tu32, r1, p, sc, sm, av_sop1_(S, SOP_NOT, S->tu32, c));
+            SI(&S->fcode, SOP_ATOMICOR, S->tu32, r2, p, sc, sm, b);
+        } break;
+        case GS_ATOM: {
+            u32 p = av_swordptr_(S, (i32)s->k, av_sx_(S, s->b));
+            u32 sc = av_sscope_(S, (i32)s->k), sm = av_ssem_(S, (i32)s->k);
+            u32 v = av_sx_(S, s->c), r = av_snew_(S);
+            switch (s->sub) {
+            case AT_STORE: S->id--; SI(&S->fcode, SOP_ATOMICSTORE, p, sc, sm, v); r = 0; break;
+            case AT_CAS: {
+                u32 e = av_sx_(S, s->d);
+                SI(&S->fcode, SOP_ATOMICCMPXCHG, S->tu32, r, p, sc, sm, sm, v, e);
+            } break;
+            default: {
+                static const u32 aop[] = {SOP_ATOMICEXCHANGE, SOP_ATOMICIADD, SOP_ATOMICISUB, SOP_ATOMICAND,
+                                          SOP_ATOMICOR, SOP_ATOMICXOR};
+                SI(&S->fcode, aop[s->sub], S->tu32, r, p, sc, sm, v);
+            } break;
+            }
+            if (s->a >= 0 && r) SI(&S->fcode, SOP_STORE, S->varid[s->a], r);
+        } break;
+        case GS_BARRIER:
+            SI(&S->fcode, SOP_CONTROLBARRIER, av_su_(S, 2), av_su_(S, 2), av_su_(S, 0x148));
+            break;
+        case GS_FENCE:
+            SI(&S->fcode, SOP_MEMORYBARRIER, av_su_(S, 1), av_su_(S, 0x148));
+            break;
+        case GS_OUT: {
+            u32 v = av_sx_(S, s->b);
+            i32 k = s->a;
+            if (g->stage == AV_GPU_PIXEL) {
+                u32 p = av_snew_(S);
+                SI(&S->fcode, SOP_ACCESSCHAIN, S->tptr[1][GT_F32], p, S->vcolor, av_su_(S, (u32)k));
+                SI(&S->fcode, SOP_STORE, p, av_sop1_(S, SOP_BITCAST, S->tf32, v));
+            } else if (k < 4) {   // the position; Vulkan's y points down
+                u32 f = av_sop1_(S, SOP_BITCAST, S->tf32, v);
+                if (k == 1) f = av_sop1_(S, SOP_FNEGATE, S->tf32, f);
+                u32 p = av_snew_(S);
+                SI(&S->fcode, SOP_ACCESSCHAIN, S->tptr[1][GT_F32], p, S->vpos, av_su_(S, (u32)k));
+                SI(&S->fcode, SOP_STORE, p, f);
+            } else {
+                b32 in = (g->flat >> k) & 1;
+                u32 p = av_snew_(S);
+                SI(&S->fcode, SOP_ACCESSCHAIN, S->tptr[1][in ? GT_U32 : GT_F32], p, S->vout[in][S->wloc[k]], av_su_(S, (u32)S->wcomp[k]));
+                SI(&S->fcode, SOP_STORE, p, in ? v : av_sop1_(S, SOP_BITCAST, S->tf32, v));
+            }
+        } break;
+        case GS_IF: {
+            u32 c = av_sx_(S, s->a);
+            u32 lt = av_snew_(S), le = av_snew_(S), lm = av_snew_(S);
+            SI(&S->fcode, SOP_SELECTIONMERGE, lm, 0);
+            SI(&S->fcode, SOP_BRANCHCOND, c, lt, le);
+            av_slabel_(S, lt);
+            av_sstmts_(S, s->b);
+            b32 t1 = S->term;
+            if (!S->term) SI(&S->fcode, SOP_BRANCH, lm);
+            av_slabel_(S, le);
+            av_sstmts_(S, s->c);
+            b32 t2 = S->term;
+            if (!S->term) SI(&S->fcode, SOP_BRANCH, lm);
+            av_slabel_(S, lm);
+            if (t1 && t2) { SI(&S->fcode, SOP_UNREACHABLE); S->term = 1; }
+        } break;
+        case GS_LOOP: {
+            u32 lh = av_snew_(S), lb = av_snew_(S), lc = av_snew_(S), lm = av_snew_(S);
+            SI(&S->fcode, SOP_BRANCH, lh);
+            av_slabel_(S, lh);
+            SI(&S->fcode, SOP_LOOPMERGE, lm, lc, 0);
+            SI(&S->fcode, SOP_BRANCH, lb);
+            av_slabel_(S, lb);
+            if (S->nloop >= 64) { av_gerr_(g, "loops nested over 64 deep"); return; }
+            S->lmerge[S->nloop] = lm;
+            S->lcont[S->nloop++] = lc;
+            av_sstmts_(S, s->b);
+            S->nloop--;
+            if (!S->term) SI(&S->fcode, SOP_BRANCH, lc);   // (a body ends in a jump: not reached)
+            av_slabel_(S, lc);
+            SI(&S->fcode, SOP_BRANCH, lh);
+            av_slabel_(S, lm);
+            if (!av_sbreaks_(g, s->b)) {   // no break: the merge is not reached
+                SI(&S->fcode, SOP_UNREACHABLE);
+                S->term = 1;
+            }
+        } break;
+        case GS_BREAK: SI(&S->fcode, SOP_BRANCH, S->lmerge[S->nloop - 1]); S->term = 1; break;
+        case GS_CONT: SI(&S->fcode, SOP_BRANCH, S->lcont[S->nloop - 1]); S->term = 1; break;
+        case GS_RET: SI(&S->fcode, SOP_RETURN); S->term = 1; break;
+        }
+    }
+}
+
+// Where a stage's varying words go: words 4 and up, floats and integers
+// apart, four to a location.
+static void av_gvaryloc_(av_gg *g, i32 *loc, i32 *comp, i32 *nloc)
+{
+    i32 nf = 0, ni = 0;
+    for (i32 k = 4; k < g->vary; k++) {
+        b32 in = (g->flat >> k) & 1;
+        i32 *n = in ? &ni : &nf;
+        loc[k] = *n / 4;
+        comp[k] = *n % 4;
+        (*n)++;
+    }
+    nloc[0] = (nf + 3) / 4;
+    nloc[1] = (ni + 3) / 4;
+}
+
+static av_str av_gspirv_(av_gg *g, i32 body)
+{
+    av_module *m = g->m;
+    av_spv SS = {0}, *S = &SS;
+    S->g = g;
+    S->m = m;
+    S->id = 1;
+    // types
+    S->tvoid = av_snew_(S); SI(&S->glob, SOP_TVOID, S->tvoid);
+    S->tbool = av_snew_(S); SI(&S->glob, SOP_TBOOL, S->tbool);
+    S->tu32 = av_snew_(S); SI(&S->glob, SOP_TINT, S->tu32, 32, 0);
+    S->tf32 = av_snew_(S); SI(&S->glob, SOP_TFLOAT, S->tf32, 32);
+    S->tv4f = av_snew_(S); SI(&S->glob, SOP_TVECTOR, S->tv4f, S->tf32, 4);
+    S->tv4u = av_snew_(S); SI(&S->glob, SOP_TVECTOR, S->tv4u, S->tu32, 4);
+    S->tv3u = av_snew_(S); SI(&S->glob, SOP_TVECTOR, S->tv3u, S->tu32, 3);
+    S->tfn = av_snew_(S); SI(&S->glob, SOP_TFUNCTION, S->tfn, S->tvoid);
+    if (g->need64i) av_sty_(S, GT_U64);
+    if (g->need64f) av_sty_(S, GT_F64);
+    S->glsl = av_snew_(S);
+    S->varid = NEW(m, g->nvar + 1, u32);
+    S->slotid = NEW(m, g->f->nslots + 1, u32);
+    // memories
+    u32 trta = av_snew_(S); SI(&S->glob, SOP_TRTARRAY, trta, S->tu32);
+    SI(&S->ann, SOP_DECORATE, trta, 6, 4);
+    u32 tmem = av_snew_(S); SI(&S->glob, SOP_TSTRUCT, tmem, trta);
+    SI(&S->ann, SOP_DECORATE, tmem, 2);
+    SI(&S->ann, SOP_MEMBERDECORATE, tmem, 0, 35, 0);
+    u32 tpmem = av_sptr_(S, SSC_STORAGEBUFFER, tmem);
+    S->vmem = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tpmem, S->vmem, SSC_STORAGEBUFFER);
+    SI(&S->ann, SOP_DECORATE, S->vmem, 34, 0);
+    SI(&S->ann, SOP_DECORATE, S->vmem, 33, 0);
+    b32 writes = 0;
+    for (i32 i = 0; i < g->ns && !writes; i++) {
+        av_gs *s = &g->s[i];
+        writes = (s->op == GS_STORE || s->op == GS_STBITS || s->op == GS_ATOM) && s->k == GSP_GLOBAL;
+    }
+    if (!writes) SI(&S->ann, SOP_DECORATE, S->vmem, 24);   // NonWritable
+    S->tsbu32 = av_sptr_(S, SSC_STORAGEBUFFER, S->tu32);
+    u32 tpc = av_snew_(S); SI(&S->glob, SOP_TSTRUCT, tpc, S->tu32, S->tu32, S->tu32, S->tu32, S->tu32, S->tu32);
+    SI(&S->ann, SOP_DECORATE, tpc, 2);
+    for (u32 k = 0; k < 6; k++) SI(&S->ann, SOP_MEMBERDECORATE, tpc, k, 35, 4*k);
+    u32 tppc = av_sptr_(S, SSC_PUSHCONSTANT, tpc);
+    S->vpc = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tppc, S->vpc, SSC_PUSHCONSTANT);
+    S->tpcu32 = av_sptr_(S, SSC_PUSHCONSTANT, S->tu32);
+    if (g->shsize) {
+        u32 n = av_su_(S, (u32)((g->shsize + 3) / 4)), ta = av_snew_(S);
+        SI(&S->glob, SOP_TARRAY, ta, S->tu32, n);
+        u32 tp = av_sptr_(S, SSC_WORKGROUP, ta);
+        S->vsh = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tp, S->vsh, SSC_WORKGROUP);
+        S->twgu32 = av_sptr_(S, SSC_WORKGROUP, S->tu32);
+    }
+    S->tfnu32 = av_sptr_(S, SSC_FUNCTION, S->tu32);
+    // inputs and outputs
+    u32 iface[40];
+    i32 ni = 0;
+    u32 model = g->stage == AV_GPU_KERNEL ? 5 : g->stage == AV_GPU_VERTEX ? 0 : 4;
+    if (g->stage == AV_GPU_KERNEL) {
+        u32 tp = av_sptr_(S, SSC_INPUT, S->tv3u);
+        u32 *vs[3] = {&S->vgid, &S->vwid, &S->vlid};
+        u32 bi[3] = {28, 26, 27};
+        for (i32 k = 0; k < 3; k++) {
+            *vs[k] = av_snew_(S);
+            SI(&S->glob, SOP_VARIABLE, tp, *vs[k], SSC_INPUT);
+            SI(&S->ann, SOP_DECORATE, *vs[k], 11, bi[k]);
+            iface[ni++] = *vs[k];
+        }
+    } else {
+        i32 nloc[2];
+        av_gvaryloc_(g, S->wloc, S->wcomp, nloc);
+        u32 sc = g->stage == AV_GPU_VERTEX ? SSC_OUTPUT : SSC_INPUT;
+        S->tptr[1][GT_F32] = av_sptr_(S, g->stage == AV_GPU_PIXEL ? SSC_OUTPUT : SSC_OUTPUT, S->tf32);
+        S->tptr[1][GT_U32] = av_sptr_(S, SSC_OUTPUT, S->tu32);
+        u32 tpv[2] = {av_sptr_(S, sc, S->tv4f), av_sptr_(S, sc, S->tv4u)};
+        for (i32 in = 0; in < 2; in++) {
+            for (i32 j = 0; j < nloc[in]; j++) {
+                u32 v = av_snew_(S);
+                SI(&S->glob, SOP_VARIABLE, tpv[in], v, sc);
+                SI(&S->ann, SOP_DECORATE, v, 30, (u32)(j + (in ? nloc[0] : 0)));
+                if (in) SI(&S->ann, SOP_DECORATE, v, 14);   // Flat
+                S->vout[in][j] = v;
+                iface[ni++] = v;
+            }
+        }
+        if (g->stage == AV_GPU_VERTEX) {
+            u32 tpi = av_sptr_(S, SSC_INPUT, S->tu32);
+            S->vvid = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tpi, S->vvid, SSC_INPUT);
+            SI(&S->ann, SOP_DECORATE, S->vvid, 11, 42);
+            S->viid = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tpi, S->viid, SSC_INPUT);
+            SI(&S->ann, SOP_DECORATE, S->viid, 11, 43);
+            S->vpos = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tpv[0], S->vpos, SSC_OUTPUT);
+            SI(&S->ann, SOP_DECORATE, S->vpos, 11, 0);
+            iface[ni++] = S->vvid; iface[ni++] = S->viid; iface[ni++] = S->vpos;
+        } else {
+            u32 tpi = av_sptr_(S, SSC_INPUT, S->tv4f);
+            S->vfrag = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tpi, S->vfrag, SSC_INPUT);
+            SI(&S->ann, SOP_DECORATE, S->vfrag, 11, 15);
+            u32 tpo = av_sptr_(S, SSC_OUTPUT, S->tv4f);
+            S->vcolor = av_snew_(S); SI(&S->glob, SOP_VARIABLE, tpo, S->vcolor, SSC_OUTPUT);
+            SI(&S->ann, SOP_DECORATE, S->vcolor, 30, 0);
+            iface[ni++] = S->vfrag; iface[ni++] = S->vcolor;
+        }
+    }
+    // the function: variables first
+    u32 fnid = av_snew_(S), entry = av_snew_(S);
+    u32 tpf[8] = {0};
+    for (i32 v = 0; v < g->nvar; v++) {
+        u8 t = g->vt[v];
+        if (!tpf[t]) tpf[t] = av_sptr_(S, SSC_FUNCTION, av_sty_(S, t));
+        S->varid[v] = av_snew_(S);
+        SI(&S->fvars, SOP_VARIABLE, tpf[t], S->varid[v], SSC_FUNCTION);
+    }
+    for (i32 k = 0; k < g->f->nslots; k++) {
+        av_slot *sl = &g->f->slots[k];
+        if (sl->gone) continue;
+        u32 n = av_su_(S, (u32)((sl->size + 3) / 4)), ta = av_snew_(S);
+        SI(&S->glob, SOP_TARRAY, ta, S->tu32, n);
+        u32 tp = av_sptr_(S, SSC_FUNCTION, ta);
+        S->slotid[k] = av_snew_(S);
+        SI(&S->fvars, SOP_VARIABLE, tp, S->slotid[k], SSC_FUNCTION);
+    }
+    if (g->stage == AV_GPU_KERNEL) {   // items past n do nothing; with barriers, groups past n's
+        b32 bar = (g->flags & AV_GPU_BARRIER) != 0;
+        u32 ok = bar ? av_sop2_(S, SOP_ULESSTHAN, S->tbool, av_sin_(S, &(av_gx){GX_IN, GT_U32, -1, -1, 0, GI_GROUP}),
+                                av_sop2_(S, SOP_SHRL, S->tu32, av_sop2_(S, SOP_IADD, S->tu32, av_spc_(S, 1), av_su_(S, 63)),
+                                         av_su_(S, 6)))
+                     : av_sop2_(S, SOP_ULESSTHAN, S->tbool, av_sin_(S, &(av_gx){GX_IN, GT_U32, -1, -1, 0, GI_INDEX}),
+                                av_spc_(S, 1));
+        u32 lb = av_snew_(S), lm = av_snew_(S);
+        SI(&S->fcode, SOP_SELECTIONMERGE, lm, 0);
+        SI(&S->fcode, SOP_BRANCHCOND, ok, lb, lm);
+        av_slabel_(S, lb);
+        av_sstmts_(S, body);
+        if (!S->term) SI(&S->fcode, SOP_BRANCH, lm);
+        av_slabel_(S, lm);
+        SI(&S->fcode, SOP_RETURN);
+    } else {
+        av_sstmts_(S, body);
+        if (!S->term) SI(&S->fcode, SOP_RETURN);
+    }
+    if (g->bad) return (av_str){0, 0};
+    // the module
+    av_buf out = {0};
+    av_sw_(S, &out, 0x07230203);
+    av_sw_(S, &out, 0x00010300);
+    av_sw_(S, &out, 0);
+    av_sw_(S, &out, S->id);
+    av_sw_(S, &out, 0);
+    SI(&out, SOP_CAPABILITY, 1);
+    if (g->need64i) SI(&out, SOP_CAPABILITY, 11);
+    if (g->need64f) SI(&out, SOP_CAPABILITY, 10);
+    av_sw_(S, &out, 6u << 16 | SOP_EXTINSTIMPORT);
+    av_sw_(S, &out, S->glsl);
+    av_sstr_(S, &out, "GLSL.std.450");
+    SI(&out, SOP_MEMORYMODEL, 0, 1);
+    av_sw_(S, &out, (u32)(3 + 2 + ni) << 16 | SOP_ENTRYPOINT);
+    av_sw_(S, &out, model);
+    av_sw_(S, &out, fnid);
+    av_sstr_(S, &out, "main");
+    for (i32 k = 0; k < ni; k++) av_sw_(S, &out, iface[k]);
+    if (g->stage == AV_GPU_KERNEL) SI(&out, SOP_EXECMODE, fnid, 17, 64, 1, 1);
+    if (g->stage == AV_GPU_PIXEL) SI(&out, SOP_EXECMODE, fnid, 7);
+    av_put_(m, &out, S->ann.data, S->ann.len);
+    av_put_(m, &out, S->glob.data, S->glob.len);
+    SI(&out, SOP_FUNCTION, S->tvoid, fnid, 0, S->tfn);
+    SI(&out, SOP_LABEL, entry);
+    av_put_(m, &out, S->fvars.data, S->fvars.len);
+    av_put_(m, &out, S->fcode.data, S->fcode.len);
+    SI(&out, SOP_FUNCTIONEND);
+    // the bound, now known
+    for (i32 k = 0; k < 4; k++) out.data[12 + k] = (u8)(S->id >> 8*k);
+    return (av_str){(char *)out.data, out.len};
+}
+#undef SI
+
+// ---- analysis
+
+// How many low bits of each integer value are known 0: for word indices
+// of aligned addresses, which the GPU's compiler can then see are
+// consecutive (and load together). Every definition of a register counts.
+static u8 av_gtzof_(av_gg *g, i32 v)
+{
+    av_value *x = &g->f->vals[v];
+    if (x->kind == V_INT) {
+        u64 k = (u64)x->imm;
+        u8 n = 0;
+        while (n < 32 && !(k & 1)) { k >>= 1; n++; }
+        return n;
+    }
+    return x->kind == V_REG ? g->tz[v] : 0;
+}
+static void av_gtz_(av_gg *g)
+{
+    av_fn *f = g->f;
+    g->tz = NEW(g->m, f->nvals + 1, u8);
+    u8 *def = NEW(g->m, f->nvals + 1, u8);
+    for (i32 i = 0; i < f->nins; i++) if (f->ins[i].dst > 0 && f->ins[i].dst < f->nvals) def[f->ins[i].dst] = 1;
+    for (i32 v = 0; v < f->nvals; v++) g->tz[v] = def[v] ? 32 : 0;   // parameters: nothing known
+    for (b32 ch = 1; ch; ) {
+        ch = 0;
+        for (i32 i = 0; i < f->nins; i++) {
+            av_ins *in = &f->ins[i];
+            if (in->dst <= 0 || in->dst >= f->nvals || f->vals[in->dst].kind != V_REG) continue;
+            av_type t = f->vals[in->dst].type;
+            i32 n = 0;
+            if (av_isint_(t) && t != AV_PTR) {
+                switch (in->op) {
+                case O_COPY: n = in->a ? av_gtzof_(g, in->a) : 32; break;
+                case O_CAST:
+                    if (in->sub != K_BITS && av_isint_(f->vals[in->a].type) && f->vals[in->a].type != AV_PTR)
+                        n = av_gtzof_(g, in->a);
+                    break;
+                case O_BIN: {
+                    i32 a = av_gtzof_(g, in->a), b = in->b ? av_gtzof_(g, in->b) : 0;
+                    switch (in->sub) {
+                    case B_MUL: n = a + b; break;
+                    case B_ADD: case B_SUB: case B_OR: case B_XOR: n = a < b ? a : b; break;
+                    case B_AND: n = a > b ? a : b; break;
+                    case B_SHL: if (f->vals[in->b].kind == V_INT) n = a + (i32)(f->vals[in->b].imm & 63); break;
+                    default: break;
+                    }
+                } break;
+                default: break;
+                }
+            }
+            if (n > 32) n = 32;
+            if (n < g->tz[in->dst]) { g->tz[in->dst] = (u8)n; ch = 1; }
+        }
+    }
+}
+
+// Which I64 values need their high half: those stored whole, compared,
+// divided, shifted right, converted to floats or bigger, counted,
+// returned, passed, or feeding such through arithmetic whose low bits
+// depend only on low bits (add, sub, mul, and, or, xor, shl, neg, not).
+static void av_gwide_(av_gg *g)
+{
+    av_fn *f = g->f;
+    g->wide = NEW(g->m, f->nvals + 1, u8);
+    for (b32 ch = 1; ch; ) {
+        ch = 0;
+        for (i32 i = 0; i < f->nins; i++) {
+            av_ins *in = &f->ins[i];
+            i32 need[4] = {0, 0, 0, 0}, nn = 0;   // operands whose high half is needed
+            b32 dw = in->dst > 0 && in->dst < f->nvals && g->wide[in->dst];
+            switch (in->op) {
+            case O_COPY: if (dw) need[nn++] = in->a; break;
+            case O_BIN:
+                switch (in->sub) {
+                case B_ADD: case B_SUB: case B_MUL: case B_AND: case B_OR: case B_XOR:
+                    if (dw) { need[nn++] = in->a; need[nn++] = in->b; }
+                    break;
+                case B_SHL: if (dw) need[nn++] = in->a; break;
+                case B_SHR: case B_USHR: need[nn++] = in->a; break;
+                default: need[nn++] = in->a; need[nn++] = in->b; need[nn++] = in->idx; break;
+                }
+                break;
+            case O_UN:
+                if (in->sub == U_NEG || in->sub == U_NOT) { if (dw) need[nn++] = in->a; }
+                else need[nn++] = in->a;
+                break;
+            case O_CMP: need[nn++] = in->a; need[nn++] = in->b; break;
+            case O_CAST:
+                if (av_isint_(f->vals[in->dst].type) && f->vals[in->dst].type != AV_PTR &&
+                    g->m->types[f->vals[in->dst].type].size < 8) break;   // truncation
+                if (f->vals[in->dst].type == AV_PTR) break;   // a host address to an offset
+                if (av_isint_(f->vals[in->dst].type) && !dw) break;
+                need[nn++] = in->a;
+                break;
+            case O_SELECT: need[nn++] = in->idx; if (dw) { need[nn++] = in->a; need[nn++] = in->b; } break;
+            case O_STORE: {
+                av_type t = in->type ? in->type : f->vals[in->b].type;
+                if (g->m->types[t].size == 8) need[nn++] = in->b;
+            } break;
+            case O_ATOMIC: need[nn++] = in->b; if (in->sub == AT_CAS) need[nn++] = (i32)in->imm; break;
+            case O_BR: case O_SWITCH: case O_RET: need[nn++] = in->a; break;
+            case O_CALL: {
+                i64 const *args = &f->pool[in->b];
+                for (i32 k = 0; k < (i32)in->imm; k++) {
+                    i32 v = (i32)args[k];
+                    if (v > 0 && f->vals[v].kind == V_REG && f->vals[v].type == AV_I64 && !g->wide[v]) {
+                        g->wide[v] = 1;
+                        ch = 1;
+                    }
+                }
+            } break;
+            default: break;
+            }
+            for (i32 k = 0; k < nn; k++) {
+                i32 v = need[k];
+                if (v > 0 && v < f->nvals && f->vals[v].kind == V_REG && f->vals[v].type == AV_I64 && !g->wide[v]) {
+                    g->wide[v] = 1;
+                    ch = 1;
+                }
+            }
+        }
+    }
+}
+
+static i32 av_gpvmerge_(i32 a, i32 b)
+{
+    if (a == PV_UNSET) return b;
+    if (b == PV_UNSET || a == b) return a;
+    return PV_MIXED;
+}
+
+// Which memory each PTR register points into (a register assigned more
+// than once merges them; one not known yet adds nothing).
+static i32 av_gpvraw_(av_gg *g, i32 v)
+{
+    return g->f->vals[v].kind == V_REG ? g->pv[v] : av_gpvof_(g, v);
+}
+
+static void av_gprov_(av_gg *g)
+{
+    av_fn *f = g->f;
+    g->pv = NEW(g->m, f->nvals + 1, i32);
+    for (i32 v = 0; v < f->nvals; v++) g->pv[v] = PV_UNSET;
+    for (i32 k = 0; k < f->nparams; k++) g->pv[f->params[k]] = PV_GLOBAL;
+    for (b32 ch = 1; ch; ) {
+        ch = 0;
+        for (i32 i = 0; i < f->nins; i++) {
+            av_ins *in = &f->ins[i];
+            if (in->dst <= 0 || in->dst >= f->nvals || f->vals[in->dst].type != AV_PTR) continue;
+            if (f->vals[in->dst].kind != V_REG) continue;
+            i32 p = PV_GLOBAL;   // loads, casts: host addresses, global memory
+            if (in->op == O_COPY && f->vals[in->a].type == AV_PTR) p = av_gpvraw_(g, in->a);
+            if (in->op == O_BIN) {
+                if (f->vals[in->a].type == AV_PTR) p = av_gpvraw_(g, in->a);
+                else if (f->vals[in->b].type == AV_PTR) p = av_gpvraw_(g, in->b);
+            }
+            if (in->op == O_SELECT) p = av_gpvmerge_(av_gpvraw_(g, in->a), av_gpvraw_(g, in->b));
+            i32 n = av_gpvmerge_(g->pv[in->dst], p);
+            if (n != g->pv[in->dst]) { g->pv[in->dst] = n; ch = 1; }
+        }
+    }
+}
+
+// The words of aggregate t at byte off: which are integers (flat), and
+// whether all are 4-byte F32 or integers.
+static b32 av_gwords_(av_module *m, av_type t, i64 off, u64 *flat, u64 *isf)
+{
+    av_tinfo *ti = &m->types[t];
+    if (ti->kind == TK_STRUCT || ti->kind == TK_UNION) {
+        for (i32 k = 0; k < ti->nfields; k++) if (!av_gwords_(m, ti->ftype[k], off + ti->foff[k], flat, isf)) return 0;
+        return 1;
+    }
+    if (ti->kind == TK_ARRAY) {
+        for (i64 k = 0; k < ti->count; k++) {
+            if (!av_gwords_(m, ti->elem, off + k * m->types[ti->elem].size, flat, isf)) return 0;
+        }
+        return 1;
+    }
+    if (ti->size != 4 || off % 4 || off >= 256) return 0;
+    if (t == AV_F32) *isf |= 1ull << (off / 4);
+    else *flat |= 1ull << (off / 4);
+    return 1;
+}
+
+static void av_gprologue_(av_gg *g, av_glist *l)
+{
+    av_fn *f = g->f;
+    av_module *m = g->m;
+    i32 np = f->nparams;
+    i32 want = g->stage == AV_GPU_VERTEX ? 3 : 2;
+    if (np > want || (np >= 1 && f->vals[f->params[0]].type != AV_PTR)) {
+        av_gerr_(g, g->stage == AV_GPU_KERNEL ? "a kernel takes (PTR args, I32 index)"
+                   : g->stage == AV_GPU_VERTEX ? "a vertex stage takes (PTR args, I32 vertex, I32 instance)"
+                   : "a pixel stage takes (PTR args, V in)");
+        return;
+    }
+    for (i32 k = 0; k < np; k++) {
+        i32 v = f->params[k];
+        av_type t = f->vals[v].type;
+        if (k == 0) {
+            if (g->var[v] >= 0) av_gset_(g, l, g->var[v], av_gin_(g, GI_ARGS, GT_U32, 0));
+            continue;
+        }
+        if (g->stage == AV_GPU_PIXEL) {   // V: from the position and varyings
+            if (f->vals[v].kind != V_SLOT) { av_gerr_(g, "a pixel stage's second parameter is an aggregate"); return; }
+            u64 fl = 0, isf = 0;
+            if (!av_gwords_(m, t, 0, &fl, &isf) || m->types[t].size < 16 || (isf & 15) != 15) {
+                av_gerr_(g, "V must be 4-byte F32 and integer fields, the first four F32");
+                return;
+            }
+            g->vary = (i32)(m->types[t].size / 4);
+            g->flat = fl;
+            i32 sp, off = av_gslotoff_(g, v, &sp);
+            i32 w = av_gwordof_(g, off);
+            for (i32 j = 0; j < g->vary; j++) {
+                i32 x = j < 4 ? av_g1_(g, GX_BITS, GT_U32, av_gin_(g, GI_FRAG, GT_F32, j)) : av_gin_(g, GI_VARY, GT_U32, j);
+                av_gstw_(g, l, sp, av_gaddk_(g, w, (u32)j), x);
+            }
+            continue;
+        }
+        if (!av_isint_(t) || t == AV_PTR || m->types[t].size > 8) {
+            av_gerr_(g, "parameter %d must be an integer", k + 1);
+            return;
+        }
+        i32 which = g->stage == AV_GPU_KERNEL ? GI_INDEX : k == 1 ? GI_VERTEX : GI_INSTANCE;
+        if (g->var[v] < 0) continue;
+        i32 x = av_gin_(g, which, GT_U32, 0);
+        if (g->vt[g->var[v]] == GT_U64) x = av_g1_(g, GX_ZEXT, GT_U64, x);
+        av_gset_(g, l, g->var[v], x);
+    }
+}
+
+
+// ---- 64-bit integers as pairs of 32-bit words (WGSL and GLSL have none)
+
+// Each I64 variable becomes two U32 variables, and each U64 expression its
+// low and high halves: bitwise operations, shifts, add, sub, mul,
+// comparisons and the conversions to and from 32 bits. Division and
+// conversions to floats are errors.
+typedef struct { av_gg *g; i32 n0, nv0; i32 *lo, *hi, *fx, *hv; } av_gpp;
+
+static i32 av_gpfix_(av_gpp *P, i32 x);
+static void av_gppair_(av_gpp *P, i32 x, i32 *lo, i32 *hi);
+static i32 av_gp2_(av_gpp *P, u8 op, i32 a, i32 b) { return av_g2_(P->g, op, GT_U32, a, b); }
+static i32 av_gpb_(av_gpp *P, u8 op, i32 a, i32 b) { return av_g2_(P->g, op, GT_BOOL, a, b); }
+
+// a 32 by 32 multiply's high word, from 16-bit pieces
+static i32 av_gpmulhi_(av_gpp *P, i32 a, i32 b)
+{
+    av_gg *g = P->g;
+    i32 m = av_gu_(g, 0xffff), s = av_gu_(g, 16);
+    i32 al = av_gp2_(P, GX_AND, a, m), ah = av_gp2_(P, GX_SHR, a, s);
+    i32 bl = av_gp2_(P, GX_AND, b, m), bh = av_gp2_(P, GX_SHR, b, s);
+    i32 p0 = av_gp2_(P, GX_MUL, al, bl), p1 = av_gp2_(P, GX_MUL, al, bh);
+    i32 p2 = av_gp2_(P, GX_MUL, ah, bl), p3 = av_gp2_(P, GX_MUL, ah, bh);
+    i32 mid = av_gp2_(P, GX_ADD, av_gp2_(P, GX_ADD, av_gp2_(P, GX_SHR, p0, s), av_gp2_(P, GX_AND, p1, m)),
+                      av_gp2_(P, GX_AND, p2, m));
+    i32 h = av_gp2_(P, GX_ADD, p3, av_gp2_(P, GX_ADD, av_gp2_(P, GX_SHR, p1, s), av_gp2_(P, GX_SHR, p2, s)));
+    return av_gp2_(P, GX_ADD, h, av_gp2_(P, GX_SHR, mid, s));
+}
+
+// x shifted by count n (0..63) of op GX_SHL, GX_SHR or GX_SAR
+static void av_gpshift_(av_gpp *P, u8 op, i32 xl, i32 xh, i32 n, i32 *lo, i32 *hi)
+{
+    av_gg *g = P->g;
+    u64 k;
+    if (av_giscon_(g, n, &k)) {   // the common case, kept simple
+        u32 c = (u32)k & 63;
+        if (c == 0) { *lo = xl; *hi = xh; return; }
+        if (c >= 32) {
+            i32 cc = av_gu_(g, c - 32);
+            if (op == GX_SHL) { *lo = av_gu_(g, 0); *hi = av_gp2_(P, GX_SHL, xl, cc); }
+            else {
+                *lo = av_gp2_(P, op, xh, cc);
+                *hi = op == GX_SAR ? av_gp2_(P, GX_SAR, xh, av_gu_(g, 31)) : av_gu_(g, 0);
+            }
+            return;
+        }
+        i32 cc = av_gu_(g, c), rc = av_gu_(g, 32 - c);
+        if (op == GX_SHL) {
+            *lo = av_gp2_(P, GX_SHL, xl, cc);
+            *hi = av_gp2_(P, GX_OR, av_gp2_(P, GX_SHL, xh, cc), av_gp2_(P, GX_SHR, xl, rc));
+        } else {
+            *lo = av_gp2_(P, GX_OR, av_gp2_(P, GX_SHR, xl, cc), av_gp2_(P, GX_SHL, xh, rc));
+            *hi = av_gp2_(P, op, xh, cc);
+        }
+        return;
+    }
+    i32 s = av_gp2_(P, GX_AND, n, av_gu_(g, 31)), r = av_gp2_(P, GX_SUB, av_gu_(g, 31), s);
+    i32 big = av_gpb_(P, GX_ULE, av_gu_(g, 32), n);
+    i32 one = av_gu_(g, 1), l1, h1, l2, h2;
+    if (op == GX_SHL) {
+        l1 = av_gp2_(P, GX_SHL, xl, s);
+        h1 = av_gp2_(P, GX_OR, av_gp2_(P, GX_SHL, xh, s), av_gp2_(P, GX_SHR, av_gp2_(P, GX_SHR, xl, one), r));
+        l2 = av_gu_(g, 0);
+        h2 = av_gp2_(P, GX_SHL, xl, s);
+    } else {
+        l1 = av_gp2_(P, GX_OR, av_gp2_(P, GX_SHR, xl, s), av_gp2_(P, GX_SHL, av_gp2_(P, GX_SHL, xh, one), r));
+        h1 = av_gp2_(P, op, xh, s);
+        l2 = av_gp2_(P, op, xh, s);
+        h2 = op == GX_SAR ? av_gp2_(P, GX_SAR, xh, av_gu_(g, 31)) : av_gu_(g, 0);
+    }
+    *lo = av_gx_(g, GX_SEL, GT_U32, big, l2, l1, 0);
+    *hi = av_gx_(g, GX_SEL, GT_U32, big, h2, h1, 0);
+}
+
+static void av_gppair_(av_gpp *P, i32 x, i32 *lo, i32 *hi)
+{
+    av_gg *g = P->g;
+    if (x >= P->n0) { av_gerr_(g, "internal: a new 64-bit expression"); *lo = *hi = av_gu_(g, 0); return; }
+    if (P->lo[x] >= 0) { *lo = P->lo[x]; *hi = P->hi[x]; return; }
+    av_gx e = g->x[x];
+    i32 al = -1, ah = -1, bl = -1, bh = -1, l, h;
+    b32 two = e.op == GX_ADD || e.op == GX_SUB || e.op == GX_MUL || e.op == GX_AND || e.op == GX_OR ||
+              e.op == GX_XOR;
+    if (two || e.op == GX_NOT || e.op == GX_NEG || e.op == GX_SHL || e.op == GX_SHR || e.op == GX_SAR ||
+        e.op == GX_POPCNT || e.op == GX_CLZ || e.op == GX_CTZ) av_gppair_(P, e.a, &al, &ah);
+    if (two) av_gppair_(P, e.b, &bl, &bh);
+    switch (e.op) {
+    case GX_CONST: l = av_gu_(g, (u32)e.k); h = av_gu_(g, (u32)(e.k >> 32)); break;
+    case GX_VAR: l = av_gvar_(g, e.a); h = av_gvar_(g, P->hv[e.a]); break;
+    case GX_ZEXT: l = av_gpfix_(P, e.a); h = av_gu_(g, 0); break;
+    case GX_SEXT: l = av_gpfix_(P, e.a); h = av_gp2_(P, GX_SAR, l, av_gu_(g, 31)); break;
+    case GX_PACK: l = av_gpfix_(P, e.a); h = av_gpfix_(P, e.b); break;
+    case GX_AND: case GX_OR: case GX_XOR: l = av_gp2_(P, e.op, al, bl); h = av_gp2_(P, e.op, ah, bh); break;
+    case GX_NOT: l = av_g1_(g, GX_NOT, GT_U32, al); h = av_g1_(g, GX_NOT, GT_U32, ah); break;
+    case GX_NEG:   // 0 - x
+        l = av_g1_(g, GX_NEG, GT_U32, al);
+        h = av_gp2_(P, GX_SUB, av_g1_(g, GX_NEG, GT_U32, ah),
+                    av_g1_(g, GX_B2U, GT_U32, av_gpb_(P, GX_NE, al, av_gu_(g, 0))));
+        break;
+    case GX_ADD:
+        l = av_gp2_(P, GX_ADD, al, bl);
+        h = av_gp2_(P, GX_ADD, av_gp2_(P, GX_ADD, ah, bh), av_g1_(g, GX_B2U, GT_U32, av_gpb_(P, GX_ULT, l, al)));
+        break;
+    case GX_SUB:
+        l = av_gp2_(P, GX_SUB, al, bl);
+        h = av_gp2_(P, GX_SUB, av_gp2_(P, GX_SUB, ah, bh), av_g1_(g, GX_B2U, GT_U32, av_gpb_(P, GX_ULT, al, bl)));
+        break;
+    case GX_MUL:
+        l = av_gp2_(P, GX_MUL, al, bl);
+        h = av_gp2_(P, GX_ADD, g->lang == AV_SPIRV ? av_gp2_(P, GX_MULHI, al, bl) : av_gpmulhi_(P, al, bl),
+                    av_gp2_(P, GX_ADD, av_gp2_(P, GX_MUL, al, bh), av_gp2_(P, GX_MUL, ah, bl)));
+        break;
+    case GX_SHL: case GX_SHR: case GX_SAR: av_gpshift_(P, e.op, al, ah, av_gpfix_(P, e.b), &l, &h); break;
+    case GX_SEL: {
+        i32 c = av_gpfix_(P, e.a);
+        av_gppair_(P, e.b, &al, &ah);
+        av_gppair_(P, e.c, &bl, &bh);
+        l = av_gx_(g, GX_SEL, GT_U32, c, al, bl, 0);
+        h = av_gx_(g, GX_SEL, GT_U32, c, ah, bh, 0);
+    } break;
+    case GX_POPCNT:
+        l = av_gp2_(P, GX_ADD, av_g1_(g, GX_POPCNT, GT_U32, al), av_g1_(g, GX_POPCNT, GT_U32, ah));
+        h = av_gu_(g, 0);
+        break;
+    case GX_CLZ:   // hi ? clz(hi) : 32 + clz(lo)
+        l = av_gx_(g, GX_SEL, GT_U32, av_gpb_(P, GX_EQ, ah, av_gu_(g, 0)),
+                   av_gp2_(P, GX_ADD, av_g1_(g, GX_CLZ, GT_U32, al), av_gu_(g, 32)), av_g1_(g, GX_CLZ, GT_U32, ah), 0);
+        h = av_gu_(g, 0);
+        break;
+    case GX_CTZ:   // lo ? ctz(lo) : 32 + ctz(hi)
+        l = av_gx_(g, GX_SEL, GT_U32, av_gpb_(P, GX_EQ, al, av_gu_(g, 0)),
+                   av_gp2_(P, GX_ADD, av_g1_(g, GX_CTZ, GT_U32, ah), av_gu_(g, 32)), av_g1_(g, GX_CTZ, GT_U32, al), 0);
+        h = av_gu_(g, 0);
+        break;
+    case GX_UDIV: case GX_SDIV: case GX_UREM: case GX_SREM:
+        av_gerr_(g, "%s has no 64-bit division", av_glangname_(g->lang));
+        l = h = av_gu_(g, 0);
+        break;
+    default:
+        av_gerr_(g, "%s has no 64-bit numbers here (a conversion between a 64-bit integer and a float)",
+                 av_glangname_(g->lang));
+        l = h = av_gu_(g, 0);
+        break;
+    }
+    P->lo[x] = *lo = l;
+    P->hi[x] = *hi = h;
+}
+
+// expression x, with no 64-bit integer in it (x itself is not one)
+static i32 av_gpfix_(av_gpp *P, i32 x)
+{
+    av_gg *g = P->g;
+    if (x < 0 || x >= P->n0) return x;
+    if (P->fx[x] >= 0) return P->fx[x];
+    av_gx e = g->x[x];
+    i32 r = x, al, ah, bl, bh;
+    b32 w = e.a >= 0 && e.op != GX_VAR && e.op != GX_IN && e.op != GX_CONST && g->x[e.a].t == GT_U64;
+    if (w && (e.op == GX_TRUNC || e.op == GX_HI)) {
+        av_gppair_(P, e.a, &al, &ah);
+        r = e.op == GX_TRUNC ? al : ah;
+    } else if (w && e.op >= GX_EQ && e.op <= GX_SLE) {
+        av_gppair_(P, e.a, &al, &ah);
+        av_gppair_(P, e.b, &bl, &bh);
+        i32 heq = av_gpb_(P, GX_EQ, ah, bh);
+        switch (e.op) {
+        case GX_EQ: r = av_gpb_(P, GX_LAND, heq, av_gpb_(P, GX_EQ, al, bl)); break;
+        case GX_NE: r = av_gpb_(P, GX_LOR, av_gpb_(P, GX_NE, ah, bh), av_gpb_(P, GX_NE, al, bl)); break;
+        default: {   // by the high words, then the low words unsigned
+            u8 hop = e.op == GX_SLT || e.op == GX_SLE ? GX_SLT : GX_ULT;
+            u8 lop = e.op == GX_ULT || e.op == GX_SLT ? GX_ULT : GX_ULE;
+            r = av_gpb_(P, GX_LOR, av_gpb_(P, hop, ah, bh), av_gpb_(P, GX_LAND, heq, av_gpb_(P, lop, al, bl)));
+        } break;
+        }
+    } else if (w) {
+        av_gerr_(g, "%s has no 64-bit numbers here (a conversion between a 64-bit integer and a float)",
+                 av_glangname_(g->lang));
+    } else if (e.op != GX_VAR && e.op != GX_IN && e.op != GX_CONST) {
+        i32 a = av_gpfix_(P, e.a), b = av_gpfix_(P, e.b), c = av_gpfix_(P, e.c);
+        if (a != e.a || b != e.b || c != e.c) r = av_gx_(g, e.op, e.t, a, b, c, e.k);
+    }
+    return P->fx[x] = r;
+}
+
+static void av_gpstmts_(av_gpp *P, i32 st)
+{
+    av_gg *g = P->g;
+    for (; st >= 0 && !g->bad; st = g->s[st].next) {
+        av_gs s = g->s[st];
+        switch (s.op) {
+        case GS_SET:
+            if (s.a < P->nv0 && P->hv[s.a] >= 0) {   // tmp = hi; var = lo; var's high = tmp
+                i32 l, h;
+                av_gppair_(P, s.b, &l, &h);
+                i32 tmp = av_gnewvar_(g, GT_U32);
+                i32 s2 = av_gs_(g, GS_SET), s3 = av_gs_(g, GS_SET);
+                g->s[s2].a = s.a; g->s[s2].b = l; g->s[s2].next = s3;
+                g->s[s2].line = s.line; g->s[s2].file = s.file;
+                g->s[s3].a = P->hv[s.a]; g->s[s3].b = av_gvar_(g, tmp); g->s[s3].next = s.next;
+                g->s[s3].line = s.line; g->s[s3].file = s.file;
+                g->s[st].a = tmp; g->s[st].b = h; g->s[st].next = s2;
+                st = s3;
+            } else g->s[st].b = av_gpfix_(P, s.b);
+            break;
+        case GS_STORE: g->s[st].a = av_gpfix_(P, s.a); g->s[st].b = av_gpfix_(P, s.b); break;
+        case GS_STBITS:
+            g->s[st].a = av_gpfix_(P, s.a); g->s[st].b = av_gpfix_(P, s.b); g->s[st].c = av_gpfix_(P, s.c);
+            break;
+        case GS_ATOM:
+            g->s[st].b = av_gpfix_(P, s.b); g->s[st].c = av_gpfix_(P, s.c); g->s[st].d = av_gpfix_(P, s.d);
+            break;
+        case GS_OUT: g->s[st].b = av_gpfix_(P, s.b); break;
+        case GS_IF: g->s[st].a = av_gpfix_(P, s.a); av_gpstmts_(P, s.b); av_gpstmts_(P, s.c); break;
+        case GS_LOOP: av_gpstmts_(P, s.b); break;
+        default: break;
+        }
+    }
+}
+
+// whether every 64-bit expression can be pairs (division and conversions
+// to and from floats cannot: SPIR-V keeps Int64 for those)
+static b32 av_gpairok_(av_gg *g)
+{
+    for (i32 i = 0; i < g->nx; i++) {
+        av_gx *e = &g->x[i];
+        b32 leaf = e->op == GX_VAR || e->op == GX_IN || e->op == GX_CONST;
+        if (e->t == GT_U64) {
+            switch (e->op) {
+            case GX_UDIV: case GX_SDIV: case GX_UREM: case GX_SREM: case GX_F2U: case GX_F2S: case GX_BITS:
+            case GX_LOAD: case GX_MATH: return 0;
+            default: break;
+            }
+        } else if (!leaf && e->a >= 0 && g->x[e->a].t == GT_U64 && e->op != GX_TRUNC && e->op != GX_HI &&
+                   !(e->op >= GX_EQ && e->op <= GX_SLE)) return 0;
+    }
+    return 1;
+}
+
+static void av_gpairs_(av_gg *g, i32 body)
+{
+    av_gpp P = {g, g->nx, g->nvar, 0, 0, 0, 0};
+    P.lo = NEW(g->m, P.n0 + 1, i32);
+    P.hi = NEW(g->m, P.n0 + 1, i32);
+    P.fx = NEW(g->m, P.n0 + 1, i32);
+    P.hv = NEW(g->m, P.nv0 + 1, i32);
+    for (i32 i = 0; i < P.n0; i++) P.lo[i] = P.hi[i] = P.fx[i] = -1;
+    for (i32 v = 0; v < P.nv0; v++) {
+        P.hv[v] = -1;
+        if (g->vt[v] == GT_U64) { g->vt[v] = GT_U32; P.hv[v] = av_gnewvar_(g, GT_U32); }
+    }
+    av_gpstmts_(&P, body);
+    g->need64i = 0;
+}
+
+static av_str av_gwgsl_(av_gg *g, i32 body);
+static av_str av_gglsl_(av_gg *g, i32 body);
+
+av_gpuout av_gpu(av_arena *a, av_module *m0, av_str name, int32_t stage, int32_t lang)
+{
+    av_gpuout r;
+    av_zero_(&r, (iz)sizeof(r));
+    if (!a || !m0) return r;
+    if (stage < AV_GPU_KERNEL || stage > AV_GPU_PIXEL || lang < AV_SPIRV || lang > AV_GLSL) {
+        r.why = S("av_gpu: bad stage or language");
+        return r;
+    }
+    av_mark mk = av_save(a);
+    av_module *m = av_new(a);
+    if (!m) { r.why = S("out of memory"); return r; }
+    if (ANVIL_SETJMP(m->jb)) {
+        av_reset(a, mk);
+        av_zero_(&r, (iz)sizeof(r));
+        r.why = S("out of memory");
+        return r;
+    }
+    av_gg G, *g = &G;
+    av_zero_(g, (iz)sizeof(G));
+    g->m0 = m0;
+    g->m = m;
+    g->stage = stage;
+    g->lang = lang;
+    g->name = av_strdup_(m, name);
+    g->sel = -1;
+    // the copy: types, then the entry and what it calls
+    m->types = (av_tinfo *)av_gdup_(m, m0->types, m0->ntypes, (iz)sizeof(av_tinfo));
+    m->ntypes = m->ctypes = m0->ntypes;
+    m->target = m0->target;
+    m->cpu = m0->cpu;
+    m->vecmade = m0->vecmade;
+    if (m0->vbytes.len) av_put_(m, &m->vbytes, m0->vbytes.data, m0->vbytes.len);
+    i32 s0 = av_gfind_(m0, name);
+    if (s0 < 0 || m0->syms[s0].kind != SK_FUNC || !m0->syms[s0].fn) {
+        av_gerr_(g, "no such function");
+        r.why = g->why;
+        return r;
+    }
+    av_fn *f0 = m0->syms[s0].fn;
+    if (f0->nctl || f0->hasasm) {
+        av_gerr_(g, f0->hasasm ? "inline assembly cannot run on a GPU" : "the function is not finished");
+        r.why = g->why;
+        return r;
+    }
+    g->f = av_gclone_(g, f0, 1);
+    for (av_fn *f = m->fns; f; f = f->next) {
+        if (f->has128) { g->line = f->declline; av_gerr_(g, "I128 values cannot be used on a GPU"); }
+        if (f->hasasm) av_gerr_(g, "inline assembly cannot run on a GPU");
+        if (f->variadic && f != g->f) av_gerr_(g, "variadic functions cannot be called on a GPU");
+    }
+    if (g->bad) { r.why = g->why; return r; }
+    m->opt = 2;
+    m->inplace = 1;
+    m->nest = AV_NESTALL;
+    av_optall_(m);
+    m->nest = 0;
+    m->inplace = 0;
+    if (m->errors) {
+        av_gerr_(g, "%S", m->errors->msg);
+        r.why = g->why;
+        return r;
+    }
+    av_fn *f = g->f;
+    g->line = f->declline;
+    g->file = f->declfile;
+    // what the stage returns
+    if (stage == AV_GPU_KERNEL) {
+        if (f->ret != AV_VOID) av_gerr_(g, "a kernel returns nothing");
+    } else {
+        u64 fl = 0, isf = 0;
+        if (!av_isagg_(f->ret) || !av_gwords_(m, f->ret, 0, &fl, &isf) || m->types[f->ret].size < 16 || (isf & 15) != 15) {
+            av_gerr_(g, stage == AV_GPU_VERTEX ? "a vertex stage returns V: 4-byte F32 and integer fields, the first four F32"
+                                               : "a pixel stage returns four F32");
+        } else if (stage == AV_GPU_PIXEL && (m->types[f->ret].size != 16 || fl)) {
+            av_gerr_(g, "a pixel stage returns four F32");
+        }
+        g->retwords = (i32)(m->types[f->ret].size / 4);
+        if (stage == AV_GPU_VERTEX) {
+            g->vary = g->retwords;
+            g->flat = fl;
+        }
+    }
+    // shared data: offsets in the group's memory
+    g->shoff = NEW(m, m->nsyms + 1, i64);
+    for (i32 sy = 0; sy < m->nsyms; sy++) {
+        g->shoff[sy] = -1;
+        i32 s = av_gfind_(m0, m->syms[sy].name);
+        if (s < 0 || m0->syms[s].kind != SK_DATA || !(m0->syms[s].flags & AV_SHARED) || !m0->syms[s].data) continue;
+        av_data *d = m0->syms[s].data;
+        i64 al = d->align < 4 ? 4 : d->align;
+        g->shsize = (g->shsize + al - 1) / al * al;
+        g->shoff[sy] = g->shsize;
+        g->shsize += d->bytes.len;
+    }
+    if (g->shsize > 32768) av_gerr_(g, "more than 32768 bytes of shared data");
+    // values and variables
+    av_gwide_(g);
+    av_gtz_(g);
+    g->aw = g->awoff = -1;
+    av_gprov_(g);
+    g->var = NEW(m, f->nvals + 1, i32);
+    for (i32 v = 0; v < f->nvals; v++) {
+        g->var[v] = -1;
+        if (v && f->vals[v].kind == V_REG && !av_isagg_(f->vals[v].type)) {
+            u8 t = av_gty_(g, v);
+            if (t != GT_VOID) g->var[v] = av_gnewvar_(g, t);
+        }
+    }
+    g->used = NEW(m, f->nvals + 1, u8);
+    for (i32 i = 0; i < f->nins; i++) {
+        av_uslots u;
+        av_uslots_(f, &f->ins[i], &u);
+        for (i32 k = 0; k < u.n + u.np; k++) g->used[k < u.n ? *u.v[k] : (i32)u.pp[k - u.n]] = 1;
+    }
+    for (i32 v = 1; v < f->nvals && !g->bad; v++) {
+        av_type t = f->vals[v].type;
+        if (f->vals[v].kind != V_REG && f->vals[v].kind != V_INT && f->vals[v].kind != V_FLT) continue;
+        if (t == AV_F80 || t == AV_I128) av_gerr_(g, "%T values cannot be used on a GPU", t);
+        else if (av_isvec_(t)) av_gerr_(g, "vector values are not supported on a GPU yet");
+    }
+    if (g->bad) { r.why = g->why; return r; }
+    if (!av_gcfg_(g)) { r.why = g->why; return r; }
+    av_gpdom_(g);
+    for (i32 h = 0; h < g->nb; h++) if (g->nexits[h] > 1 && g->sel < 0) g->sel = av_gnewvar_(g, GT_U32);
+    g->budget = 16 * (i64)f->nins + 4096;
+    av_glist body = {-1, -1};
+    // the args parameter, if never assigned (its fields are then loaded
+    // once, after the prologue)
+    g->argp = f->nparams ? f->params[0] : 0;
+    g->argl.first = g->argl.last = -1;
+    for (i32 i = 0; i < f->nins && g->argp; i++) if (f->ins[i].dst == g->argp) g->argp = 0;
+    if (g->argp && f->vals[g->argp].kind != V_REG) g->argp = 0;
+    av_gprologue_(g, &body);
+    i32 anchor = body.last;
+    if (!g->bad) av_gseq_(g, &body, 0, -1, -1);
+    if (g->argl.first >= 0) {   // the args loads, after the prologue
+        i32 rest = anchor >= 0 ? g->s[anchor].next : body.first;
+        g->s[g->argl.last].next = rest;
+        if (anchor >= 0) g->s[anchor].next = g->argl.first;
+        else body.first = g->argl.first;
+        if (rest < 0) body.last = g->argl.last;
+    }
+    if (lang != AV_SPIRV && !g->bad && g->need64f) av_gerr_(g, "%s has no F64", av_glangname_(lang));
+    // 64-bit integers as pairs on every target: GPUs have no 64-bit
+    // integer units to speak of, and Vulkan then needs no Int64
+    if (!g->bad && g->need64i && (lang != AV_SPIRV || av_gpairok_(g))) av_gpairs_(g, body.first);
+    if (g->bad) { r.why = g->why; return r; }
+    // the code, in the caller's arena
+    av_str code = lang == AV_SPIRV ? av_gspirv_(g, body.first) : lang == AV_WGSL ? av_gwgsl_(g, body.first) : av_gglsl_(g, body.first);
+    if (g->bad) { r.why = g->why; return r; }
+    r.code = code;
+    r.flags = g->flags;
+    r.vary = g->vary;
+    r.flat = g->flat;
+    r.records = g->nrec;
+    return r;
+}
+
+int32_t av_gpucpu(av_module *m, av_str name, int32_t stage)
+{
+    GUARD(m, -1);
+    if (stage == AV_GPU_KERNEL) return 0;
+    i32 s = av_gfind_(m, name);
+    if (s < 0 || m->syms[s].kind != SK_FUNC || !m->syms[s].fn || (stage != AV_GPU_VERTEX && stage != AV_GPU_PIXEL)) {
+        av_merr_(m, "av_gpucpu: %S is not a function, or the stage is bad", name);
+        return -1;
+    }
+    av_fn *g = m->syms[s].fn;
+    av_type rt = g->ret;
+    if (!av_isagg_(rt) || m->types[rt].size % 4 || m->types[rt].size < 16) {
+        av_merr_(m, "av_gpucpu: %S does not return a vertex or color aggregate", name);
+        return -1;
+    }
+    av_buf b = {0};
+    av_putstr_(m, &b, name);
+    av_putstr_(m, &b, S("__cpu"));
+    av_str cname = av_bufstr_(m, &b);
+    m->nest = AV_NESTALL;
+    av_fn *f = av_func(m, cname, AV_VOID);
+    av_val args = av_param(f, AV_PTR), r;
+    i32 words;
+    if (stage == AV_GPU_VERTEX) {
+        av_val v = av_param(f, AV_I32), inst = av_param(f, AV_I32), out = av_param(f, AV_PTR);
+        av_val cs[3] = {args, v, inst};
+        r = av_call(f, av_sym(f, name), rt, 3, cs);
+        av_store(f, out, r);
+        words = (i32)(m->types[rt].size / 4);
+    } else {
+        av_val in = av_param(f, AV_PTR), out = av_param(f, AV_PTR);
+        if (g->nparams != 2) {
+            m->nest = 0;
+            av_merr_(m, "av_gpucpu: pixel stage %S must take (PTR args, V in)", name);
+            return -1;
+        }
+        av_type vt = g->vals[g->params[1]].type;
+        av_val cs[2] = {args, av_load(f, vt, in)};
+        r = av_call(f, av_sym(f, name), rt, 2, cs);
+        av_store(f, out, r);
+        words = (i32)(m->types[vt].size / 4);
+    }
+    av_ret(f, AV_NONE);
+    m->nest = 0;
+    return words;
+}
+
+// ---- WGSL and GLSL ES 3.00
+//
+// The same GIR printed as text. WGSL: the launch's numbers are a uniform
+// struct u (binding 0), memory a storage array of words (binding 1;
+// atomic<u32> when anything is atomic, read-only in draws). GLSL: the
+// numbers are uniforms u_*, memory an R32UI texture u_mem 2^u_memw words
+// wide, read with texelFetch; a kernel is a vertex shader whose stores
+// are outputs r0, r1, ... (uvec2: word, value; the word 0xffffffff when
+// not stored, bit 31 set for an atomic add) captured by transform
+// feedback, the runtime then writing them into memory.
+
+typedef struct {
+    av_gg    *g;
+    av_module *m;
+    av_buf    b;
+    i32       ind;
+    b32       wg;        // WGSL
+    i32       rec;       // GLSL kernels: the next record
+    i32       nfloc;     // varyings: float locations
+    i32       wloc[64], wcomp[64];
+} av_tp;
+
+static void av_tps_(av_tp *T, char const *s) { av_putstr_(T->m, &T->b, av_cstr_(s)); }
+static void av_tpd_(av_tp *T, i64 v) { av_putdec_(T->m, &T->b, v); }
+static void av_tphex_(av_tp *T, u32 v)
+{
+    char d[11] = "0x";
+    for (i32 k = 0; k < 8; k++) d[2 + k] = "0123456789abcdef"[(v >> (28 - 4*k)) & 15];
+    d[10] = 0;
+    av_tps_(T, d);
+    av_tps_(T, "u");
+}
+static void av_tpline_(av_tp *T)
+{
+    av_put1_(T->m, &T->b, '\n');
+    for (i32 k = 0; k < T->ind; k++) av_tps_(T, "    ");
+}
+
+static void av_tpx_(av_tp *T, i32 xi);
+
+static void av_tp2_(av_tp *T, i32 a, char const *op, i32 b)
+{
+    av_tps_(T, "(");
+    av_tpx_(T, a);
+    av_tps_(T, op);
+    av_tpx_(T, b);
+    av_tps_(T, ")");
+}
+static void av_tpcall_(av_tp *T, char const *fn, i32 a, i32 b, i32 c)
+{
+    av_tps_(T, fn);
+    av_tps_(T, "(");
+    av_tpx_(T, a);
+    if (b >= 0) { av_tps_(T, ", "); av_tpx_(T, b); }
+    if (c >= 0) { av_tps_(T, ", "); av_tpx_(T, c); }
+    av_tps_(T, ")");
+}
+static void av_tpsigned_(av_tp *T, i32 a)   // a u32 as a signed integer
+{
+    av_tps_(T, T->wg ? "bitcast<i32>(" : "int(");
+    av_tpx_(T, a);
+    av_tps_(T, ")");
+}
+static void av_tpmem_(av_tp *T, i64 sp)   // the array of memory sp
+{
+    if (sp == GSP_GLOBAL) av_tps_(T, "mem");
+    else if (sp == GSP_SHARED) av_tps_(T, "sh");
+    else { av_tps_(T, "p"); av_tpd_(T, sp - GSP_PRIV); }
+}
+static b32 av_tpatomic_(av_tp *T, i64 sp)
+{
+    return T->wg && ((sp == GSP_GLOBAL && T->g->atomg) || (sp == GSP_SHARED && T->g->atoms));
+}
+
+static void av_tpx_(av_tp *T, i32 xi)
+{
+    av_gg *g = T->g;
+    av_gx *x = &g->x[xi];
+    b32 wg = T->wg;
+    switch (x->op) {
+    case GX_CONST:
+        if (x->t == GT_BOOL) av_tps_(T, x->k ? "true" : "false");
+        else if (x->t == GT_F32) { av_tps_(T, wg ? "bitcast<f32>(" : "uintBitsToFloat("); av_tphex_(T, (u32)x->k); av_tps_(T, ")"); }
+        else if (x->k < 1000000) { av_tpd_(T, (i64)x->k); av_tps_(T, "u"); }
+        else av_tphex_(T, (u32)x->k);
+        return;
+    case GX_VAR: av_tps_(T, "v"); av_tpd_(T, x->a); return;
+    case GX_IN:
+        switch (x->k) {
+        case GI_ARGS: av_tps_(T, wg ? "u.args" : "u_args"); return;
+        case GI_N: av_tps_(T, wg ? "u.n" : "u_n"); return;
+        case GI_BASELO: av_tps_(T, wg ? "u.base_lo" : "u_baselo"); return;
+        case GI_BASEHI: av_tps_(T, wg ? "u.base_hi" : "u_basehi"); return;
+        case GI_INDEX: av_tps_(T, wg ? "(gid.x + gid.y * u.gx * 64u)" : "uint(gl_VertexID)"); return;
+        case GI_VERTEX: av_tps_(T, wg ? "vid" : "uint(gl_VertexID)"); return;
+        case GI_INSTANCE: av_tps_(T, wg ? "iid" : "uint(gl_InstanceID)"); return;
+        case GI_LOCAL: av_tps_(T, "lid.x"); return;
+        case GI_GROUP: av_tps_(T, "(wid.x + wid.y * u.gx)"); return;
+        case GI_FRAG:
+            if (wg) { av_tps_(T, "v.pos["); av_tpd_(T, x->c); av_tps_(T, "]"); return; }
+            av_tps_(T, x->c == 0 ? "gl_FragCoord.x" : x->c == 1 ? "(u_h - gl_FragCoord.y)" : x->c == 2 ? "gl_FragCoord.z" : "gl_FragCoord.w");
+            return;
+        case GI_VARY: {
+            b32 in = (g->flat >> x->c) & 1;
+            if (!in) av_tps_(T, wg ? "bitcast<u32>(" : "floatBitsToUint(");
+            av_tps_(T, wg ? (in ? "v.i" : "v.f") : (in ? "vi" : "vf"));
+            av_tpd_(T, T->wloc[x->c]);
+            av_tps_(T, "[");
+            av_tpd_(T, T->wcomp[x->c]);
+            av_tps_(T, in ? "]" : "])");
+        } return;
+        default: return;
+        }
+    case GX_LOAD:
+        if (!wg && x->k == GSP_GLOBAL) { av_tpcall_(T, "av_ld", x->a, -1, -1); return; }
+        if (av_tpatomic_(T, (i64)x->k)) {
+            av_tps_(T, "atomicLoad(&");
+            av_tpmem_(T, (i64)x->k);
+            av_tps_(T, "[");
+            av_tpx_(T, x->a);
+            av_tps_(T, "])");
+            return;
+        }
+        av_tpmem_(T, (i64)x->k);
+        av_tps_(T, "[");
+        av_tpx_(T, x->a);
+        av_tps_(T, "]");
+        return;
+    case GX_ADD: case GX_FADD: av_tp2_(T, x->a, " + ", x->b); return;
+    case GX_SUB: case GX_FSUB: av_tp2_(T, x->a, " - ", x->b); return;
+    case GX_MUL: case GX_FMUL: av_tp2_(T, x->a, " * ", x->b); return;
+    case GX_UDIV: case GX_FDIV: av_tp2_(T, x->a, " / ", x->b); return;
+    case GX_UREM: av_tp2_(T, x->a, " % ", x->b); return;
+    case GX_AND: av_tp2_(T, x->a, " & ", x->b); return;
+    case GX_OR: av_tp2_(T, x->a, " | ", x->b); return;
+    case GX_XOR: av_tp2_(T, x->a, " ^ ", x->b); return;
+    case GX_SHL: av_tp2_(T, x->a, " << ", x->b); return;
+    case GX_SHR: av_tp2_(T, x->a, " >> ", x->b); return;
+    case GX_SDIV: case GX_SREM: case GX_SAR:
+        av_tps_(T, wg ? "bitcast<u32>(" : "uint(");
+        if (x->op == GX_SREM && !wg) {
+            av_tps_(T, "av_srem(");
+            av_tpsigned_(T, x->a);
+            av_tps_(T, ", ");
+            av_tpsigned_(T, x->b);
+            av_tps_(T, "))");
+            return;
+        }
+        av_tpsigned_(T, x->a);
+        av_tps_(T, x->op == GX_SDIV ? " / " : x->op == GX_SREM ? " % " : " >> ");
+        if (x->op == GX_SAR) av_tpx_(T, x->b);
+        else av_tpsigned_(T, x->b);
+        av_tps_(T, ")");
+        return;
+    case GX_NEG: av_tps_(T, "(0u - "); av_tpx_(T, x->a); av_tps_(T, ")"); return;
+    case GX_NOT: av_tps_(T, "(~"); av_tpx_(T, x->a); av_tps_(T, ")"); return;
+    case GX_CLZ: av_tpcall_(T, wg ? "countLeadingZeros" : "av_clz", x->a, -1, -1); return;
+    case GX_CTZ: av_tpcall_(T, wg ? "countTrailingZeros" : "av_ctz", x->a, -1, -1); return;
+    case GX_POPCNT: av_tpcall_(T, wg ? "countOneBits" : "av_pop", x->a, -1, -1); return;
+    case GX_FNEG: av_tps_(T, "(-"); av_tpx_(T, x->a); av_tps_(T, ")"); return;
+    case GX_FMIN: av_tpcall_(T, "min", x->a, x->b, -1); return;
+    case GX_FMAX: av_tpcall_(T, "max", x->a, x->b, -1); return;
+    case GX_FMA:
+        if (wg) { av_tpcall_(T, "fma", x->a, x->b, x->c); return; }
+        av_tps_(T, "(");
+        av_tp2_(T, x->a, " * ", x->b);
+        av_tps_(T, " + ");
+        av_tpx_(T, x->c);
+        av_tps_(T, ")");
+        return;
+    case GX_MATH: {
+        static char const *const names[] = {"sqrt", "abs", "floor", "ceil", "trunc", "round", "sin", "cos", "tan",
+            "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "log", "log2", "pow", "atan2"};
+        char const *n = names[x->k];
+        if (!wg && x->k == GM_RINT) n = "roundEven";
+        if (!wg && x->k == GM_ATAN2) n = "atan";
+        av_tpcall_(T, n, x->a, x->b, -1);
+        return;
+    }
+    case GX_EQ: case GX_FEQ: av_tp2_(T, x->a, " == ", x->b); return;
+    case GX_NE: case GX_FNE: av_tp2_(T, x->a, " != ", x->b); return;
+    case GX_ULT: case GX_FLT: av_tp2_(T, x->a, " < ", x->b); return;
+    case GX_ULE: case GX_FLE: av_tp2_(T, x->a, " <= ", x->b); return;
+    case GX_SLT: case GX_SLE:
+        av_tps_(T, "(");
+        av_tpsigned_(T, x->a);
+        av_tps_(T, x->op == GX_SLT ? " < " : " <= ");
+        av_tpsigned_(T, x->b);
+        av_tps_(T, ")");
+        return;
+    case GX_ISNAN:
+        av_tps_(T, wg ? "((bitcast<u32>(" : "((floatBitsToUint(");
+        av_tpx_(T, x->a);
+        av_tps_(T, ") & 0x7fffffffu) > 0x7f800000u)");
+        return;
+    case GX_LAND: av_tp2_(T, x->a, " && ", x->b); return;
+    case GX_LOR: av_tp2_(T, x->a, " || ", x->b); return;
+    case GX_LNOT: av_tps_(T, "(!"); av_tpx_(T, x->a); av_tps_(T, ")"); return;
+    case GX_SEL:
+        if (wg) { av_tpcall_(T, "select", x->c, x->b, x->a); return; }
+        av_tps_(T, "(");
+        av_tpx_(T, x->a);
+        av_tps_(T, " ? ");
+        av_tpx_(T, x->b);
+        av_tps_(T, " : ");
+        av_tpx_(T, x->c);
+        av_tps_(T, ")");
+        return;
+    case GX_B2U:
+        if (wg) { av_tps_(T, "select(0u, 1u, "); av_tpx_(T, x->a); av_tps_(T, ")"); }
+        else av_tpcall_(T, "uint", x->a, -1, -1);
+        return;
+    case GX_U2F: av_tpcall_(T, wg ? "f32" : "float", x->a, -1, -1); return;
+    case GX_S2F: av_tps_(T, wg ? "f32(" : "float("); av_tpsigned_(T, x->a); av_tps_(T, ")"); return;
+    case GX_F2U: av_tpcall_(T, wg ? "u32" : "uint", x->a, -1, -1); return;
+    case GX_F2S:
+        av_tps_(T, wg ? "bitcast<u32>(i32(" : "uint(int(");
+        av_tpx_(T, x->a);
+        av_tps_(T, "))");
+        return;
+    case GX_BITS:
+        if (x->t == GT_F32) av_tpcall_(T, wg ? "bitcast<f32>" : "uintBitsToFloat", x->a, -1, -1);
+        else av_tpcall_(T, wg ? "bitcast<u32>" : "floatBitsToUint", x->a, -1, -1);
+        return;
+    default:
+        av_gerr_(g, "internal: no 64-bit numbers here");
+        return;
+    }
+}
+
+static void av_tpstmts_(av_tp *T, i32 st);
+
+static void av_tpblock_(av_tp *T, i32 st)
+{
+    av_tps_(T, " {");
+    T->ind++;
+    av_tpstmts_(T, st);
+    T->ind--;
+    av_tpline_(T);
+    av_tps_(T, "}");
+}
+
+static void av_tpret_(av_tp *T)
+{
+    av_gg *g = T->g;
+    if (g->stage == AV_GPU_VERTEX && T->wg) av_tps_(T, "return o;");
+    else if (g->stage == AV_GPU_PIXEL && T->wg) av_tps_(T, "return col;");
+    else if (g->stage == AV_GPU_VERTEX) av_tps_(T, "gl_Position = vec4(av_pos.xy, 2.0 * av_pos.z - av_pos.w, av_pos.w); return;");
+    else av_tps_(T, "return;");
+}
+
+static void av_tpstmts_(av_tp *T, i32 st)
+{
+    av_gg *g = T->g;
+    b32 wg = T->wg;
+    for (; st >= 0 && !g->bad; st = g->s[st].next) {
+        av_gs *s = &g->s[st];
+        av_tpline_(T);
+        switch (s->op) {
+        case GS_SET:
+            av_tps_(T, "v"); av_tpd_(T, s->a); av_tps_(T, " = "); av_tpx_(T, s->b); av_tps_(T, ";");
+            break;
+        case GS_STORE:
+            if (!wg && s->k == GSP_GLOBAL) {
+                av_tps_(T, "r"); av_tpd_(T, T->rec++); av_tps_(T, " = uvec2("); av_tpx_(T, s->a);
+                av_tps_(T, ", "); av_tpx_(T, s->b); av_tps_(T, ");");
+            } else if (av_tpatomic_(T, s->k)) {
+                av_tps_(T, "atomicStore(&"); av_tpmem_(T, s->k); av_tps_(T, "["); av_tpx_(T, s->a);
+                av_tps_(T, "], "); av_tpx_(T, s->b); av_tps_(T, ");");
+            } else {
+                av_tpmem_(T, s->k); av_tps_(T, "["); av_tpx_(T, s->a); av_tps_(T, "] = "); av_tpx_(T, s->b); av_tps_(T, ";");
+            }
+            break;
+        case GS_STBITS:
+            if (s->k >= GSP_PRIV) {
+                av_tpmem_(T, s->k); av_tps_(T, "["); av_tpx_(T, s->a); av_tps_(T, "] = ("); av_tpmem_(T, s->k);
+                av_tps_(T, "["); av_tpx_(T, s->a); av_tps_(T, "] & ~"); av_tpx_(T, s->c); av_tps_(T, ") | ");
+                av_tpx_(T, s->b); av_tps_(T, ";");
+            } else {
+                av_tps_(T, "atomicAnd(&"); av_tpmem_(T, s->k); av_tps_(T, "["); av_tpx_(T, s->a); av_tps_(T, "], ~");
+                av_tpx_(T, s->c); av_tps_(T, "); atomicOr(&"); av_tpmem_(T, s->k); av_tps_(T, "["); av_tpx_(T, s->a);
+                av_tps_(T, "], "); av_tpx_(T, s->b); av_tps_(T, ");");
+            }
+            break;
+        case GS_ATOM:
+            if (!wg) {   // an add whose old value is unused
+                av_tps_(T, "r"); av_tpd_(T, T->rec++); av_tps_(T, " = uvec2("); av_tpx_(T, s->b);
+                av_tps_(T, " | 0x80000000u, "); av_tpx_(T, s->c); av_tps_(T, ");");
+                break;
+            }
+            if (s->sub == AT_STORE) {
+                av_tps_(T, "atomicStore(&"); av_tpmem_(T, s->k); av_tps_(T, "["); av_tpx_(T, s->b);
+                av_tps_(T, "], "); av_tpx_(T, s->c); av_tps_(T, ");");
+                break;
+            }
+            if (s->sub == AT_CAS) {   // strong: retry a weak one that failed spuriously
+                av_tps_(T, "loop {");
+                T->ind++;
+                av_tpline_(T);
+                av_tps_(T, "let r = atomicCompareExchangeWeak(&"); av_tpmem_(T, s->k); av_tps_(T, "[");
+                av_tpx_(T, s->b); av_tps_(T, "], "); av_tpx_(T, s->d); av_tps_(T, ", "); av_tpx_(T, s->c); av_tps_(T, ");");
+                av_tpline_(T);
+                av_tps_(T, "if (r.exchanged || r.old_value != "); av_tpx_(T, s->d); av_tps_(T, ") {");
+                if (s->a >= 0) { av_tps_(T, " v"); av_tpd_(T, s->a); av_tps_(T, " = r.old_value;"); }
+                av_tps_(T, " break; }");
+                T->ind--;
+                av_tpline_(T);
+                av_tps_(T, "}");
+                break;
+            }
+            {
+                static char const *const fn[] = {"atomicExchange(&", "atomicAdd(&", "atomicSub(&", "atomicAnd(&",
+                                                 "atomicOr(&", "atomicXor(&"};
+                if (s->a >= 0) { av_tps_(T, "v"); av_tpd_(T, s->a); av_tps_(T, " = "); }
+                else av_tps_(T, "_ = ");
+                av_tps_(T, fn[s->sub]); av_tpmem_(T, s->k); av_tps_(T, "["); av_tpx_(T, s->b);
+                av_tps_(T, "], "); av_tpx_(T, s->c); av_tps_(T, ");");
+            }
+            break;
+        case GS_BARRIER: av_tps_(T, "storageBarrier(); workgroupBarrier();"); break;
+        case GS_FENCE: av_gerr_(g, "internal: fence"); break;
+        case GS_OUT: {
+            i32 k = s->a;
+            b32 in = (g->flat >> k) & 1;
+            if (g->stage == AV_GPU_PIXEL) {
+                av_tps_(T, wg ? "col[" : "o_color[");
+            } else if (k < 4) {
+                av_tps_(T, wg ? "o.pos[" : "av_pos[");
+            } else {
+                av_tps_(T, wg ? (in ? "o.i" : "o.f") : (in ? "vi" : "vf"));
+                av_tpd_(T, T->wloc[k]);
+                av_tps_(T, "[");
+                k = T->wcomp[k];
+            }
+            av_tpd_(T, k < 4 ? k : 0);
+            av_tps_(T, "] = ");
+            if (in && g->stage == AV_GPU_VERTEX && s->a >= 4) av_tpx_(T, s->b);
+            else av_tpcall_(T, wg ? "bitcast<f32>" : "uintBitsToFloat", s->b, -1, -1);
+            av_tps_(T, ";");
+        } break;
+        case GS_IF:
+            av_tps_(T, "if (");
+            av_tpx_(T, s->a);
+            av_tps_(T, ")");
+            av_tpblock_(T, s->b);
+            if (s->c >= 0) {
+                av_tps_(T, " else");
+                av_tpblock_(T, s->c);
+            }
+            break;
+        case GS_LOOP:
+            av_tps_(T, wg ? "loop" : "while (true)");
+            av_tpblock_(T, s->b);
+            break;
+        case GS_BREAK: av_tps_(T, "break;"); break;
+        case GS_CONT: av_tps_(T, "continue;"); break;
+        case GS_RET: av_tpret_(T); break;
+        }
+    }
+}
+
+static void av_tpvars_(av_tp *T)
+{
+    av_gg *g = T->g;
+    for (i32 v = 0; v < g->nvar; v++) {
+        av_tpline_(T);
+        if (T->wg) {
+            av_tps_(T, "var v"); av_tpd_(T, v); av_tps_(T, g->vt[v] == GT_F32 ? ": f32;" : ": u32;");
+        } else {
+            av_tps_(T, g->vt[v] == GT_F32 ? "float v" : "uint v"); av_tpd_(T, v); av_tps_(T, ";");
+        }
+    }
+    for (i32 k = 0; k < g->f->nslots; k++) {
+        av_slot *sl = &g->f->slots[k];
+        if (sl->gone) continue;
+        av_tpline_(T);
+        if (T->wg) { av_tps_(T, "var p"); av_tpd_(T, k); av_tps_(T, ": array<u32, "); av_tpd_(T, (sl->size + 3) / 4); av_tps_(T, ">;"); }
+        else { av_tps_(T, "uint p"); av_tpd_(T, k); av_tps_(T, "["); av_tpd_(T, (sl->size + 3) / 4); av_tps_(T, "];"); }
+    }
+}
+
+static void av_tpvary_(av_tp *T, char const *pre, b32 out)   // GLSL varyings
+{
+    av_gg *g = T->g;
+    i32 nloc[2];
+    av_gvaryloc_(g, T->wloc, T->wcomp, nloc);
+    for (i32 in = 0; in < 2; in++) {
+        for (i32 j = 0; j < nloc[in]; j++) {
+            av_tps_(T, in ? "flat " : "");
+            av_tps_(T, pre);
+            av_tps_(T, in ? " uvec4 vi" : " vec4 vf");
+            av_tpd_(T, j);
+            av_tps_(T, ";\n");
+        }
+    }
+    (void)out;
+}
+
+static av_str av_gwgsl_(av_gg *g, i32 body)
+{
+    av_tp TT, *T = &TT;
+    av_zero_(T, (iz)sizeof(TT));
+    T->g = g;
+    T->m = g->m;
+    T->wg = 1;
+    av_tps_(T, "struct U { args: u32, n: u32, base_lo: u32, base_hi: u32, gx: u32, memw: u32 }\n"
+               "@group(0) @binding(0) var<uniform> u: U;\n");
+    if (g->stage == AV_GPU_KERNEL) {
+        av_tps_(T, g->atomg ? "@group(0) @binding(1) var<storage, read_write> mem: array<atomic<u32>>;\n"
+                            : "@group(0) @binding(1) var<storage, read_write> mem: array<u32>;\n");
+        if (g->shsize) {
+            av_tps_(T, g->atoms ? "var<workgroup> sh: array<atomic<u32>, " : "var<workgroup> sh: array<u32, ");
+            av_tpd_(T, (g->shsize + 3) / 4);
+            av_tps_(T, ">;\n");
+        }
+        av_tps_(T, "@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>, "
+                   "@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {");
+        T->ind = 1;
+        av_tpvars_(T);
+        av_tpline_(T);
+        if (!(g->flags & AV_GPU_BARRIER)) av_tps_(T, "if ((gid.x + gid.y * u.gx * 64u) >= u.n) { return; }");
+        else av_tps_(T, "if ((wid.x + wid.y * u.gx) >= (u.n + 63u) / 64u) { return; }");
+        av_tpstmts_(T, body);
+        av_tps_(T, "\n}\n");
+    } else {
+        av_tps_(T, "@group(0) @binding(1) var<storage, read> mem: array<u32>;\nstruct VO {\n    @builtin(position) pos: vec4<f32>,\n");
+        i32 nloc[2];
+        av_gvaryloc_(g, T->wloc, T->wcomp, nloc);
+        for (i32 in = 0; in < 2; in++) {
+            for (i32 j = 0; j < nloc[in]; j++) {
+                av_tps_(T, "    @location(");
+                av_tpd_(T, j + (in ? nloc[0] : 0));
+                av_tps_(T, in ? ") @interpolate(flat) i" : ") f");
+                av_tpd_(T, j);
+                av_tps_(T, in ? ": vec4<u32>,\n" : ": vec4<f32>,\n");
+            }
+        }
+        av_tps_(T, "}\n");
+        if (g->stage == AV_GPU_VERTEX) {
+            av_tps_(T, "@vertex\nfn main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VO {\n    var o: VO;");
+        } else {
+            av_tps_(T, "@fragment\nfn main(v: VO) -> @location(0) vec4<f32> {\n    var col: vec4<f32>;");
+        }
+        T->ind = 1;
+        av_tpvars_(T);
+        av_tpstmts_(T, body);
+        av_tps_(T, g->stage == AV_GPU_VERTEX ? "\n    return o;\n}\n" : "\n    return col;\n}\n");
+    }
+    return av_bufstr_(g->m, &T->b);
+}
+
+static av_str av_gglsl_(av_gg *g, i32 body)
+{
+    av_tp TT, *T = &TT;
+    av_zero_(T, (iz)sizeof(TT));
+    T->g = g;
+    T->m = g->m;
+    av_tps_(T, "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp usampler2D;\n"
+               "uniform uint u_args, u_n, u_baselo, u_basehi, u_memw;\nuniform float u_h;\nuniform usampler2D u_mem;\n"
+               "uint av_ld(uint w) { return texelFetch(u_mem, ivec2(int(w & ((1u << u_memw) - 1u)), int(w >> u_memw)), 0).r; }\n"
+               "uint av_pop(uint x) { x = x - ((x >> 1) & 0x55555555u); x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);"
+               " x = (x + (x >> 4)) & 0x0f0f0f0fu; return (x * 0x01010101u) >> 24; }\n"
+               "uint av_ctz(uint x) { return x == 0u ? 32u : av_pop((x & (0u - x)) - 1u); }\n"
+               "uint av_clz(uint x) { x |= x >> 1; x |= x >> 2; x |= x >> 4; x |= x >> 8; x |= x >> 16; return 32u - av_pop(x); }\n"
+               "int av_srem(int a, int b) { return a - (a / b) * b; }\n");
+    if (g->stage == AV_GPU_KERNEL) {
+        for (i32 k = 0; k < g->nrec; k++) { av_tps_(T, "flat out uvec2 r"); av_tpd_(T, k); av_tps_(T, ";\n"); }
+        av_tps_(T, "void main() {");
+        T->ind = 1;
+        for (i32 k = 0; k < g->nrec; k++) {
+            av_tpline_(T);
+            av_tps_(T, "r"); av_tpd_(T, k); av_tps_(T, " = uvec2(0xffffffffu, 0u);");
+        }
+    } else if (g->stage == AV_GPU_VERTEX) {
+        av_tpvary_(T, "out", 1);
+        av_tps_(T, "void main() {\n    vec4 av_pos = vec4(0.0);");
+        T->ind = 1;
+        i32 nloc[2];
+        av_gvaryloc_(g, T->wloc, T->wcomp, nloc);
+        for (i32 in = 0; in < 2; in++) {
+            for (i32 j = 0; j < nloc[in]; j++) {
+                av_tpline_(T);
+                av_tps_(T, in ? "vi" : "vf"); av_tpd_(T, j); av_tps_(T, in ? " = uvec4(0u);" : " = vec4(0.0);");
+            }
+        }
+    } else {
+        av_tpvary_(T, "in", 0);
+        av_tps_(T, "out vec4 o_color;\nvoid main() {");
+        T->ind = 1;
+    }
+    av_tpvars_(T);
+    av_tpstmts_(T, body);
+    av_tps_(T, "\n}\n");
+    return av_bufstr_(g->m, &T->b);
 }
 
 // ----------------------------------------------------------------------

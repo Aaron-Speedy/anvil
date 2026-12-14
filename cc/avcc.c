@@ -86,6 +86,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <dirent.h>
 
 // ---------------------------------------------------------------- utility
 
@@ -859,6 +860,7 @@ static void runcleanups(int downto)
     }
 }
 static int returns_twice, nanon;
+static int gpustage(cp_sym *s);
 static int simderr;   // the unit used a SIMD intrinsic (reported once)
 static int builtin_setjmp;   // the function calls __builtin_setjmp: never inlined
 static cp_type *fnret;
@@ -884,12 +886,16 @@ static av_label lbl(cp_node *n)
 // a fresh label placed now: code after a jump becomes reachable again
 static void deadend(void) { av_place(F, av_newlabel(F)); }
 
+static int gpuloc;   // the unit has GPU functions: lines for their errors, even without -g
+
 static void loc(cp_node *n)
 {
-    if (!(gdebug || partname) || !n) return;   // -part: lines for anvil's errors (no debug info)
+    // lines for anvil's errors: GPU functions (their errors name the
+    // line) and -part, even without -g (no debug info then)
+    if (!(gdebug || gpuloc || partname) || !n) return;
     cp_loc l = cp_locof(U, n);
     if (!l.line) return;
-    if (gdebug) av_srcfile(M, (av_str){l.file.data, l.file.len});
+    av_srcfile(M, (av_str){l.file.data, l.file.len});
     av_loc(F, l.line, l.col);
 }
 
@@ -6235,6 +6241,7 @@ static void globals(void)
         int fl = 0;
         if (s->linkage == CP_LINK_INTERNAL) fl |= AV_STATIC;
         if ((s->flags & CP_YF_THREADDUR) || symattr(s, "thread")) fl |= AV_TLS;
+        if (symattr(s, "shared")) fl |= AV_SHARED;   // a GPU group's (gpu.h's __shared__)
         if (cp_typeis(s->ty, CP_IS_CONST)) fl |= AV_RDONLY;
         fl = symattrflags(s, fl);
         cp_attr *al = symattr(s, "aligned");
@@ -6363,6 +6370,7 @@ static int gnuinline(cp_node *d)
 }
 
 static void externfn(cp_sym *s);
+static void gpudesc(cp_sym *s);
 
 static int compileunit(void)
 {
@@ -6378,7 +6386,7 @@ static int compileunit(void)
             // gnu_inline: extern inline is an inline definition only
             int inl = inlineonly(s) || ((d->flags & CP_SC_INLINE) && (d->flags & CP_SC_EXTERN) && gnuinline(d));
             if (s->linkage != CP_LINK_INTERNAL && !inl) need(s);
-            if (symattr(s, "constructor") || symattr(s, "destructor") || symattr(s, "used")) need(s);
+            if (symattr(s, "constructor") || symattr(s, "destructor") || symattr(s, "used") || gpustage(s) >= 0) need(s);
         } else if (d->kind == CP_D_DECL) {
             for (cp_node *m = d->list; m; m = m->next) {
                 if (m->kind == CP_D_DECLARATOR && m->a) cp_walk(m->a, needwalk, 0);
@@ -6397,6 +6405,10 @@ static int compileunit(void)
     usebig = 0;
     useblocks = 0;
     mapclear(&envs);
+    gpuloc = 0;
+    for (cp_node *d = U->decls; d; d = d->next) {
+        if (d->kind == CP_D_FUNC && d->list && d->list->sym && gpustage(d->list->sym) >= 0) gpuloc = 1;
+    }
     for (cp_node *d = U->decls; d; d = d->next) {
         if (d->kind == CP_D_FUNC && d->list && mapget(&needed, d->list->sym)) funcdef(d);
     }
@@ -6432,7 +6444,103 @@ static int compileunit(void)
         av_type ps[3] = {AV_PTR, AV_I32, AV_I32};
         av_extern(M, AV_S("memset"), AV_PTR, 3, ps, 0);
     }
+    // GPU functions: a descriptor in the part they are placed on (with
+    // -part), run on that part's devices; never called across parts
+    for (cp_node *d = U->decls; d && !nerrors; d = d->next) {
+        cp_sym *s = d->kind == CP_D_FUNC && d->list ? d->list->sym : 0;
+        if (!s || gpustage(s) < 0) continue;
+        if (symattr(s, "boundary")) {
+            error(s->decl, "GPU function '%.*s' cannot be a boundary function: launch it from a function of its part", (int)s->name.len, s->name.data);
+        } else if (!elsewhere(s)) {
+            gpudesc(s);
+        }
+    }
     return !nerrors;
+}
+
+// GPU functions: __attribute__((kernel)), ((vertex)) or ((pixel)) (gpu.h
+// spells them __kernel__, __vertex__, __pixel__). Each gets a descriptor
+// name__gpu, gpu.h's gpu_fn: its code for Vulkan, WebGPU and WebGL2 (or
+// why it cannot run there), and its CPU entry point.
+static int gpustage(cp_sym *s)
+{
+    if (symattr(s, "kernel")) return AV_GPU_KERNEL;
+    if (symattr(s, "vertex")) return AV_GPU_VERTEX;
+    if (symattr(s, "pixel")) return AV_GPU_PIXEL;
+    return -1;
+}
+
+static void gpubytes(char const *name, av_str b, int text)   // read-only bytes, 0-terminated text
+{
+    av_data *d = av_global(M, avs(name), AV_STATIC | AV_RDONLY);
+    av_dalign(d, 4);
+    av_dbytes(d, b.data, b.len);
+    if (text) av_dzero(d, 1);
+}
+
+static void gpudesc(cp_sym *s)
+{
+    char const *name = linkname(s);
+    int stage = gpustage(s);
+    cp_type *ft = ST(s->ty);
+    int64_t argsize = 0;
+    if (ft && ft->kind == CP_T_FUNC && ft->nargs > 0 && isptr(ft->args[0])) {
+        cp_type *b = ST(ST(ft->args[0])->base);
+        if (b && !isvoid(b) && b->size > 0) argsize = b->size;
+    }
+    static av_arena ga;   // the compiled code, until it is copied into the module
+    static int gamade;
+    if (!gamade) { ga = av_newarena(1 << 22); gamade = 1; }
+    av_mark mk = av_save(&ga);
+    av_gpuout o[3];
+    char const *code[3] = {0, 0, 0}, *why[3] = {0, 0, 0};
+    for (int k = 0; k < 3; k++) {
+        double t0 = timing ? now() : 0;
+        o[k] = av_gpu(&ga, M, avs(name), stage, k);
+        if (timing) fprintf(stderr, "avcc: %s for %s %.2f ms\n", name, k == 0 ? "SPIR-V" : k == 1 ? "WGSL" : "GLSL", now() - t0);
+        if (o[k].code.data) {
+            code[k] = fmt("%s__gpu%d", name, k);
+            gpubytes(code[k], o[k].code, k > 0);
+        } else {   // "name (line N): ..." with the file's name for "line "
+            why[k] = fmt("%s__gpuwhy%d", name, k);
+            av_str w = o[k].why;
+            char const *pre = fmt("%s (line ", name);
+            size_t pl = strlen(pre);
+            if (!gdebug && (size_t)w.len > pl && !memcmp(w.data, pre, pl)) {
+                cp_loc l = cp_locof(U, s->def);
+                char const *f = fmt("%s (%.*s:%.*s", name, (int)l.file.len, l.file.data, (int)((size_t)w.len - pl), w.data + pl);
+                w = avs(f);
+            }
+            gpubytes(why[k], w, 1);
+        }
+    }
+    int ok = o[0].code.data ? 0 : o[1].code.data ? 1 : 2;
+    int32_t flags = o[ok].flags, records = o[2].records, spvlen = o[0].code.data ? (int32_t)o[0].code.len : 0;
+    int64_t flat = (int64_t)o[ok].flat;
+    av_reset(&ga, mk);
+    int words = av_gpucpu(M, avs(name), stage);
+    if (words < 0) return;
+    char const *nm = fmt("%s__gpuname", name);
+    gpubytes(nm, avs(name), 1);
+    av_data *d = av_global(M, avs(fmt("%s__gpu", name)), 0);
+    av_dalign(d, 8);
+    av_daddr(d, avs(nm), 0);
+    av_daddr(d, avs(stage == AV_GPU_KERNEL ? name : fmt("%s__cpu", name)), 0);
+    for (int k = 0; k < 3; k++) {
+        if (code[k]) av_daddr(d, avs(code[k]), 0);
+        else av_dint(d, AV_PTR, 0);
+    }
+    for (int k = 0; k < 3; k++) {
+        if (why[k]) av_daddr(d, avs(why[k]), 0);
+        else av_dint(d, AV_PTR, 0);
+    }
+    av_dint(d, AV_I32, spvlen);
+    av_dint(d, AV_I32, stage);
+    av_dint(d, AV_I32, flags);
+    av_dint(d, AV_I32, words);
+    av_dint(d, AV_I64, flat);
+    av_dint(d, AV_I32, records);
+    av_dint(d, AV_I32, argsize);
 }
 
 // WebAssembly imports a function with its type: an external function's
@@ -6460,6 +6568,62 @@ static void push(Strs *s, char *x)
 {
     if (s->n == s->cap) s->v = realloc(s->v, sizeof(char *) * (size_t)(s->cap = s->cap*2 + 8));
     s->v[s->n++] = x;
+}
+
+// -manifest: the boundary functions of every file compiled, one a line as
+// av_partmanifest writes them; a function two files declare differently
+// is an error (their ids would not match)
+static char *mhead;
+static Strs mfns, mfrom;
+
+static int mergemanifest(av_str j, char const *file)
+{
+    char *t = fmt("%.*s", (int)j.len, j.data), *nl = strchr(t, '\n');
+    if (!nl) return 1;   // no functions
+    *nl = 0;
+    if (!mhead) mhead = t;
+    for (char *l = nl + 1; *l;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        size_t n = strlen(l);
+        if (n >= 2 && !strcmp(l + n - 2, "]}")) l[n -= 2] = 0;   // the last
+        else if (n && l[n - 1] == ',') l[--n] = 0;
+        char *name = strstr(l, "\"name\": "), *nend = name ? strstr(name + 9, "\", ") : 0;
+        int seen = 0;
+        for (int k = 0; name && nend && k < mfns.n && !seen; k++) {
+            char *o = strstr(mfns.v[k], "\"name\": ");
+            if (strncmp(o, name, (size_t)(nend - name + 2))) continue;
+            seen = 1;
+            if (strcmp(mfns.v[k], l)) {
+                fprintf(stderr, "avcc: boundary function %.*s differs between %s and %s:\n  %s\n  %s\n",
+                        (int)(nend - name - 9), name + 9, mfrom.v[k], file, mfns.v[k], l);
+                return 0;
+            }
+        }
+        if (!seen) {
+            push(&mfns, l);
+            push(&mfrom, (char *)file);
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    return 1;
+}
+
+static int writemanifest(void)
+{
+    if (!mhead) {   // objects carry no manifest
+        fprintf(stderr, "avcc: -manifest %s: no source compiled here (it lists the boundary functions of the sources)\n", manifest);
+        return 0;
+    }
+    char *j = mhead;
+    for (int k = 0; k < mfns.n; k++) j = fmt("%s%s\n%s", j, k ? "," : "", mfns.v[k]);
+    j = fmt("%s]}\n", j);
+    if (!av_writefile(manifest, (av_str){j, (ptrdiff_t)strlen(j)}, 0)) {
+        fprintf(stderr, "avcc: cannot write %s\n", manifest);
+        return 0;
+    }
+    return 1;
 }
 
 static int endswith(char const *s, char const *x)
@@ -6601,6 +6765,28 @@ static char *findlib(Strs *ldirs, char const *dir, char const *name)
     return 0;
 }
 
+// compiler-rt's wasm32 builtins in clang's resource directory,
+// /usr/lib/clang/VERSION/lib/wasm32-unknown-wasip1 (Arch's wasi-compiler-rt,
+// Debian's libclang-rt-dev-wasm32), the newest version first; 0 if none.
+static char *clangrt(void)
+{
+    char *best = 0;
+    long bestv = -1;
+    DIR *d = opendir("/usr/lib/clang");
+    if (!d) return 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char *p = fmt("/usr/lib/clang/%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", e->d_name);
+        FILE *f = fopen(p, "rb");
+        if (!f) continue;
+        fclose(f);
+        long v = strtol(e->d_name, 0, 10);
+        if (v > bestv) bestv = v, best = p;
+    }
+    closedir(d);
+    return best;
+}
+
 static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *objs, int ncomp,
                     Strs *libs, Strs *ldirs, char *out, int nostart, int shared)
 {
@@ -6608,9 +6794,11 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
     char const *lib = fmt("%s/lib/wasm32-wasip1", wasiroot);
     char *rt = fmt("%s/libclang_rt.builtins.a", lib);
     FILE *rf = fopen(rt, "rb");
-    if (!rf) {   // clang's own, where installed
-        rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT") ? getenv("AVCC_WASMRT") : "/usr/lib/clang");
-        rf = fopen(rt, "rb");
+    if (!rf) {   // clang's own: AVCC_WASMRT, else clang's resource directory
+        if (getenv("AVCC_WASMRT")) {
+            rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT"));
+            rf = fopen(rt, "rb");
+        } else if ((rt = clangrt())) rf = fopen(rt, "rb");
     }
     if (rf) fclose(rf);
     else rt = 0;
@@ -6755,6 +6943,8 @@ int main(int argc, char **argv)
     int rdynamic = 0;   // -rdynamic, -Wl,-E: the executable exports its globals
     int shared = 0, pic = 0;
     char *sonm = 0;
+    int symbolic = 0;   // -Wl,-Bsymbolic
+    int maxpage = 0;    // -Wl,-z,max-page-size=N
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -6847,6 +7037,12 @@ int main(int argc, char **argv)
                 if ((n == 2 && !strncmp(o, "-E", n)) || (n == 16 && !strncmp(o, "--export-dynamic", n))) rdynamic = 1;
                 if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
                 if (n == 16 && !strncmp(o, "--no-gc-sections", n)) keepall = 1;
+                if (n == 10 && !strncmp(o, "-Bsymbolic", n)) symbolic = 1;
+                if (n == 2 && !strncmp(o, "-z", n) && !strncmp(o + 3, "max-page-size=", 14)) {   // -z,max-page-size=N
+                    o += n + 1;
+                    n = strcspn(o, ",");
+                    maxpage = (int)strtol(o + 14, 0, 0);
+                }
                 if ((n == 7 && !strncmp(o, "-soname", n)) || (n == 2 && !strncmp(o, "-h", n))) {
                     o += n + (o[n] == ',');
                     n = strcspn(o, ",");
@@ -7010,8 +7206,8 @@ int main(int argc, char **argv)
         push(&ppargs, getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu");
         push(&ppargs, "-U__ARM_NEON");   // no NEON intrinsics: code takes its scalar paths
         push(&ppargs, "-U__ARM_NEON_FP");
-        if (run || shared) {
-            fprintf(stderr, "avcc: -target aarch64 makes objects and static executables (no -run or -shared)\n");
+        if (run) {
+            fprintf(stderr, "avcc: -target aarch64 makes objects, static executables and shared libraries (no -run)\n");
             return 2;
         }
     }
@@ -7086,19 +7282,17 @@ int main(int argc, char **argv)
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
         if (partname) av_part(M, avs(partname), strcmp(partname, "server") ? 0 : AV_PART_HOME);
+        if (partname && !gdebug) av_debuginfo(M, 0);   // (loc: the files are for the errors)
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
         mapclear(&dtmap);
         t0 = now();
         if (!compileunit() || av_printerrors(M)) return 1;
-        if (manifest) {   // (the last file's: a header shared by them declares every boundary function)
+        if (manifest) {   // written when every file is compiled
             av_str j = av_partmanifest(&aa, M);
             if (!j.data) return av_printerrors(M) ? 1 : 1;
-            if (!av_writefile(manifest, j, 0)) {
-                fprintf(stderr, "avcc: cannot write %s\n", manifest);
-                return 1;
-            }
+            if (!mergemanifest(j, srcs.v[i])) return 1;
         }
         if (timing) fprintf(stderr, "avcc: build IR %.0f ms\n", now() - t0);
         t0 = now();
@@ -7238,6 +7432,7 @@ int main(int argc, char **argv)
         mapclear(&dtmap);
         free(cabase);   // nothing anvil keeps points into cparse's arena
     }
+    if (manifest && !writemanifest()) return 1;
     if (compileonly || preprocess) return 0;
     if (llvm) {   // the IR, objects and libraries through LLVM
         char *cmd = fmt("%s -O%d%s -o '%s'", llvmcc(), optlevel, gdebug ? " -g" : "", out ? out : "a.out");
@@ -7278,10 +7473,20 @@ int main(int argc, char **argv)
     if (win) return winlink(&aa, last, objbytes, nob, &libs, &ldirs, out, shared, sonm);
     if (a64) {   // no C library: the objects alone, anvil's _start unless -nostdlib
         av_linkopts lo = {0};
-        lo.nodynamic = 1;
+        lo.nodynamic = !shared;
         if (nostart) lo.entry = AV_S("_start");
         lo.objs = objbytes;
         lo.nobjs = nob;
+        if (shared) {   // -shared: what is undefined is imported from the -l libraries
+            av_str *nl = xalloc(sizeof(av_str) * (size_t)(libs.n + 1));   // (libNAME.so; none: libc.so.6)
+            for (int i = 0; i < libs.n; i++) nl[i] = avs(fmt("lib%s.so", libs.v[i]));
+            lo.shared = 1;
+            lo.libs = nl;
+            lo.nlibs = libs.n;
+            if (sonm) lo.soname = avs(sonm);
+            lo.symbolic = symbolic;
+        }
+        lo.maxpage = maxpage;
         av_str x = av_link(&aa, last, &lo);
         if (!x.data) return av_printerrors(last) ? 1 : 1;
         if (!av_writefile(out ? out : "a.out", x, 1)) {
@@ -7332,6 +7537,8 @@ int main(int argc, char **argv)
     lo.asneeded = asneeded;
     lo.shared = shared;
     lo.exportdynamic = rdynamic;
+    lo.symbolic = symbolic;
+    lo.maxpage = maxpage;
     if (sonm) lo.soname = avs(sonm);
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;

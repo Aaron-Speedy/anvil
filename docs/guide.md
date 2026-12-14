@@ -716,7 +716,10 @@ The program supplies the arena, a fixed block or one with `grow` and
 follow; a module may have any number of files. `av_loc(f, line, col)`
 sets the location of the instructions after it; the first one in a
 function is its declaration line. A module with no `av_srcfile` gets no
-debug information.
+debug information. Errors name the file and line of the instruction
+they are about. `av_debuginfo(m, 0)` keeps the files and lines for the
+errors only: the outputs carry no debug information (avcc `-part`
+without `-g`).
 
 With it, objects and executables carry DWARF: line tables, functions,
 and variables named with `av_name`. At optimization levels 1 and 2,

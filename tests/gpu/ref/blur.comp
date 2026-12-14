@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+void main()   // image_args { unsigned *src, *dst; int w, h; }: RGBA, a 3x3 box
+{
+    uint i = item();
+    if (i >= n) return;
+    int W = int(at(args + 16u)), H = int(at(args + 20u)), x = int(i) % W, y = int(i) / W;
+    uint src = ptr(args);
+    uvec4 s = uvec4(0);
+    uint cnt = 0u;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int xx = x + dx, yy = y + dy;
+            if (xx >= 0 && xx < W && yy >= 0 && yy < H) {
+                uint p = w[src + uint(yy * W + xx)];
+                s += uvec4(p & 255u, (p >> 8) & 255u, (p >> 16) & 255u, p >> 24);
+                cnt++;
+            }
+        }
+    }
+    s /= cnt;
+    w[ptr(args + 8u) + i] = s.x | s.y << 8 | s.z << 16 | s.w << 24;
+}

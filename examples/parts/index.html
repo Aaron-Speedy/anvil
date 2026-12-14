@@ -6,26 +6,46 @@
 <p id=note></p>
 <script type=module>
 // The browser's side of examples/parts/app.c: client.wasm and parts.js.
-// Messages go to the server by POST /m (a call's reply is the response),
-// and come from it on an EventSource (/events), which every browser has.
-import { Part, hasJSPI } from './parts.js';
-const jspi = hasJSPI && !location.search.includes('nojspi');
+// Messages go to the server by POST /m (a call's reply is the response);
+// each carries its number, and the server takes them in that order. The
+// server's come on an EventSource (/events), and the replies to its
+// calls go back by POST /r. The module runs on this thread, its calls
+// waiting by JSPI; without JSPI, in a Worker (worker.js) if the page is
+// cross-origin isolated (the server sends COOP and COEP); else here,
+// with posts only. ?nojspi: as a browser without JSPI.
+if (location.search.includes('nojspi')) { delete WebAssembly.Suspending; delete WebAssembly.promising; }
+const { PartWorker, hasJSPI, hasWorkerWait } = await import('./parts.js');
+const { load } = await import('./client.js');
 const manifest = await (await fetch('parts.json')).json();
-let out = Promise.resolve();   // messages leave in order
-const send = bytes => (out = out.then(() => fetch('/m', { method: 'POST', body: bytes })));
-const P = new Part(manifest, {
-  post(bytes) { send(bytes); },
-  async call(bytes) { return new Uint8Array(await (await send(bytes)).arrayBuffer()); },
-}, jspi);
-const text = (p, n) => new TextDecoder().decode(new Uint8Array(P.mem.buffer, p, n));
-const cstr = p => { const m = new Uint8Array(P.mem.buffer); let e = p; while (m[e]) e++; return text(p, e - p); };
-const env = { ...P.imports(), page_set(id, p, n) { document.getElementById(cstr(id)).textContent = text(p, n); } };
-const { instance } = await WebAssembly.instantiateStreaming(fetch('client.wasm'), { env });
-P.attach(instance);
-let inq = Promise.resolve();   // one message in the module at a time, in order
-const run = f => (inq = inq.then(f).catch(e => { document.getElementById('note').textContent = e.message; }));
-document.getElementById('add').onclick = () => run(() => P.call('clicked', 5));
-document.getElementById('sign').onclick = () => run(() => P.call('signin', document.getElementById('name').value));
-new EventSource('/events').onmessage = e => run(() => P.deliver(Uint8Array.from(atob(e.data), c => c.charCodeAt(0))));
-window.ready = jspi ? 'jspi' : 'posts';
+const show = (id, text) => { document.getElementById(id).textContent = text; };
+const fail = e => show('note', e.message);
+
+const page = Math.random().toString(36).slice(2);
+let seq = 0;
+const send = (path, bytes) => fetch(path, { method: 'POST', body: bytes, headers: { 'x-page': page, 'x-seq': String(seq++) } });
+const net = {
+  post(bytes) { send('/m', bytes).catch(fail); },
+  async call(bytes) { return new Uint8Array(await (await send('/m', bytes)).arrayBuffer()); },
+};
+let host, mode;
+if (!hasJSPI && hasWorkerWait) {
+  host = new PartWorker(new Worker('worker.js', { type: 'module' }), manifest, net);
+  host.onmessage = ([id, text]) => show(id, text);
+  await host.ready;
+  mode = 'worker';
+} else if (hasJSPI) {
+  host = await load(manifest, net, true, show);
+  mode = 'jspi';
+} else {
+  host = await load(manifest, { post: net.post, call() { throw new Error('a call that waits for a reply needs JSPI, or a Worker (cross-origin isolation)'); } }, false, show);
+  mode = 'posts';
+}
+const act = f => Promise.resolve().then(f).catch(fail);
+document.getElementById('add').onclick = () => act(() => host.call('clicked', 5));
+document.getElementById('sign').onclick = () => act(() => host.call('signin', document.getElementById('name').value));
+new EventSource('/events').onmessage = e => act(async () => {
+  const reply = await host.receive(Uint8Array.from(atob(e.data), c => c.charCodeAt(0)));
+  if (reply) await send('/r', reply);
+});
+window.ready = mode;
 </script>
