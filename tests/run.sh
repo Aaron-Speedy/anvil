@@ -49,6 +49,13 @@ cc -std=c99 -o $T/fact examples/fact.c && [ "$($T/fact)" = "10! = 3628800" ] && 
 (cd $T && cc -std=c99 -o hello $OLDPWD/examples/hello.c && ./hello && [ "$(./a.out you)" = "hello, you" ]) && note "example: executable" ok || note "example: executable" FAIL
 (cd $T && cc -std=c99 -o point $OLDPWD/examples/point.c && ./point && printf '#include <stdio.h>\nstruct p { double x, y; };\nstruct p scale(struct p, double);\nint main(void) { struct p q = scale((struct p){1, 2}, 3); printf("%%g %%g\\n", q.x, q.y); }\n' > m.c && cc -o m m.c point.o && [ "$(./m)" = "3 6" ]) && note "example: object" ok || note "example: object" FAIL
 
+cc -std=c99 -o $T/calc examples/calc.c -lm && [ "$($T/calc '(x + 1) * (y - 2) / 4' 3 10)" = 8 ] && [ "$($T/calc 'sqrt(x*x + y*y)' 3 4)" = 5 ] &&
+    ! $T/calc '2 +' 1 1 2>/dev/null && note "example: expression JIT" ok || note "example: expression JIT" FAIL
+cc -std=c99 -o $T/bf examples/bf.c && [ "$($T/bf '++++++++[>++++++++<-]>+.+.+.')" = ABC ] && [ "$(echo x | $T/bf ',+.')" = y ] &&
+    ! $T/bf '[[' 2>/dev/null && note "example: brainfuck JIT" ok || note "example: brainfuck JIT" FAIL
+(cd $T && cc -std=c99 -o mini $OLDPWD/examples/mini.c && ./mini $OLDPWD/examples/fib.mini && [ "$(./a.out | tr '\n' ' ')" = "0 1 1 2 3 5 8 13 21 34 " ]) &&
+    note "example: a language, executables" ok || note "example: a language, executables" FAIL
+
 S=100; P=100; A=5; F=300
 [ $full = 1 ] && { S=1000; P=1000; A=40; F=5000; }
 tests/abi.sh 1 $S > $T/abi 2>&1; r=$(last $T/abi); case "$r" in *" 0 failed") note "ABI vs gcc ($S seeds)" ok;; *) note "ABI vs gcc" "$r";; esac

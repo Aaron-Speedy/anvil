@@ -33,16 +33,34 @@ and the malloc-backed arena. The examples build with any C99 compiler:
     cc -o hello hello.c && ./hello   writes a.out, dynamically linked
     ./a.out world                    hello, world
     cc -o point point.c && ./point   writes point.o, for gcc to link
+    cc -o calc calc.c && ./calc 'x*x + y' 3 1          an expression JIT: 10
+    cc -o bf bf.c && ./bf '++++++++[>++++++++<-]>+.'  a brainfuck JIT: A
+    cc -o mini mini.c && ./mini fib.mini && ./a.out    a small language
+
+anvil.h is large (about 30,000 lines). In a program of several files, or
+one built often, put the implementation in a file of its own and compile
+it once:
+
+    // anvil.c
+    #define ANVIL_IMPLEMENTATION
+    #define ANVIL_HOSTED
+    #include "anvil.h"
+
+    cc -O2 -c anvil.c               once: a minute or two (-O0: seconds)
+    cc -o prog prog.c anvil.o -lm   prog.c: ANVIL_HOSTED, then anvil.h
 
 The hosted layer uses `mmap`, `dlsym` and pthreads; with glibc 2.34 or
 later they are in libc, older systems need `-ldl -lpthread`.
 
 ### avcc
 
-avcc needs [cparse](../cparse) checked out next to anvil (it includes
-`../../cparse/cparse.h` from `cc/`), or the path given with
-`-DAVCC_CPARSE='"path/cparse.h"'`:
+avcc needs [cparse](https://github.com/Aaron-Speedy/cparse) 1.1.0
+checked out next to anvil (it includes `../../cparse/cparse.h` from
+`cc/`), or the path given with `-DAVCC_CPARSE='"path/cparse.h"'`:
 
+    git clone https://github.com/Aaron-Speedy/anvil
+    git clone --branch v1.1.0 https://github.com/Aaron-Speedy/cparse
+    cd anvil
     cc -O2 -o avcc cc/avcc.c -lm
     ./avcc -O2 -o prog main.c util.c
     ./avcc -run prog.c arg1 arg2
@@ -97,32 +115,50 @@ What each target supports, in anvil and through avcc:
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "anvil.h"
+#include <stdio.h>
 
 int main(void)
 {
     av_arena   a = av_newarena(1 << 20);
     av_module *m = av_new(&a);
 
+    // long fact(long n)
     av_fn *f = av_func(m, AV_S("fact"), AV_I64);
     av_val n = av_param(f, AV_I64);
     av_val r = av_var(f, AV_I64);
-    av_set(f, r, av_int(f, AV_I64, 1));
+    av_set(f, r, av_i64(f, 1));
     av_loop(f);
-        av_breakif(f, av_le(f, n, av_int(f, AV_I64, 1)));
+        av_breakif(f, av_le(f, n, av_i64(f, 1)));
         av_set(f, r, av_mul(f, r, n));
-        av_set(f, n, av_sub(f, n, av_int(f, AV_I64, 1)));
+        av_set(f, n, av_sub(f, n, av_i64(f, 1)));
     av_end(f);
     av_ret(f, r);
 
     av_jit *j = av_jit_new(&a, m, 0, 0);
+    if (!j) return av_printerrors(m);
     long (*fact)(long) = (long (*)(long))av_jit_fn(j, AV_S("fact"));
-    return fact(5) != 120;
+    printf("10! = %ld\n", fact(10));
 }
 ```
 
 The same module could instead go to `av_object` (an ELF `.o`) or to
 `av_link` (an executable, static, or dynamic against libc when it calls
-into libc). `examples/` has one of each.
+into libc). `examples/` has one of each, and three small compilers: an
+expression JIT (`calc.c`), a brainfuck JIT (`bf.c`) and a language with
+functions and loops made into executables (`mini.c`).
+`docs/tutorial.md` is a first hour with the API.
+
+`av_printdump(m)` shows what was built, one instruction a line:
+
+    function i64 $fact(i64 %1)
+    @0:
+      #0  %2 =i64 copy 1
+    @1:
+      #2  %5 =i32 le i64 %1, 1
+      #3  br %5, @2, @4
+    @4:
+      #5  %6 =i64 mul %2, %1
+    ...
 
 Mistakes in API use don't crash. Each call is checked, and a bad one
 leaves an error naming the function, block, instruction and source line,
@@ -302,8 +338,9 @@ and leaves out the frame pointer where nothing needs it. See
 
 ## A C compiler
 
-`cc/avcc.c` is a C compiler made of [cparse](../cparse) as the front end
-and anvil as the back end, to show what the API takes. It compiles with
+`cc/avcc.c` is a C compiler made of
+[cparse](https://github.com/Aaron-Speedy/cparse) as the front end and
+anvil as the back end, to show what the API takes. It compiles with
 system headers and gcc-like flags, to objects, executables, shared
 libraries, or straight into memory with `-run`:
 
@@ -395,3 +432,7 @@ They run under node, wasmtime or a browser's WASI shim:
   itself: it keeps `.L` local symbols only with `as -L`, may add its own
   `.note.gnu.property`, and may compress debug sections. Compressed debug
   sections in the input are left out.
+
+## License
+
+anvil is in the public domain (the Unlicense; see `UNLICENSE`).
