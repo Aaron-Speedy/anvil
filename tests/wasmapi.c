@@ -1,10 +1,14 @@
 // anvil's API on wasm32 (tests/wasm.sh): libN.wasm, exported functions its
 // script calls; progN.wasm, a WASI program printing through fd_write that
-// exports say as speak; objN.o, the same as an object for wasm-ld
+// exports say as speak; objN.o, the same as an object for wasm-ld. With
+// ANVIL_TARGET=js (tests/js.sh) the same as JavaScript (AV_JS): libN.js,
+// progN.js, which the same host code runs.
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "anvil.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int out(av_module *m, av_str r, char const *path)
 {
@@ -182,10 +186,12 @@ static void prog(av_module *m)
 int main(void)
 {
     int bad = 0;
+    int js = getenv("ANVIL_TARGET") && !strcmp(getenv("ANVIL_TARGET"), "js");
+    char const *ext = js ? "js" : "wasm";
     for (int opt = 0; opt <= 2; opt += 2) {
         av_arena a = av_newarena(1 << 20);
         av_module *m = av_new(&a);
-        av_target(m, AV_WASM32);
+        av_target(m, js ? AV_JS : AV_WASM32);
         av_optlevel(m, opt);
         lib(m);
         more(m);
@@ -193,15 +199,15 @@ int main(void)
         lo.shared = 1;
         lo.wasmmaxpages = 40;   // memory.grow past it fails
         char path[32];
-        snprintf(path, sizeof path, "lib%d.wasm", opt);
+        snprintf(path, sizeof path, "lib%d.%s", opt, ext);
         bad |= out(m, av_link(&a, m, &lo), path);
         av_freechain(&a);
         a = av_newarena(1 << 20);
         m = av_new(&a);
-        av_target(m, AV_WASM32);
+        av_target(m, js ? AV_JS : AV_WASM32);
         av_optlevel(m, opt);
         prog(m);
-        snprintf(path, sizeof path, "prog%d.wasm", opt);
+        snprintf(path, sizeof path, "prog%d.%s", opt, ext);
         av_linkopts po = {0};
         po.wasmstack = 65536;
         bad |= out(m, av_link(&a, m, &po), path);

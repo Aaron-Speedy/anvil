@@ -329,8 +329,19 @@ void av_pic(av_module *, int32_t on);
 // aligned above 16. A NaN result's sign and payload are LLVM's. Not
 // supported: vector values and av_x86 (av_vector makes aggregates here),
 // the JIT and av_link.
-enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32, AV_LLVM, AV_LLVM_AARCH64 };
+//
+// AV_JS is JavaScript: one ES module that runs in any JavaScript engine
+// (browsers, workers, node, deno, bun), WebAssembly or not. Code is
+// compiled as for AV_WASM32 (its ABI, layout, objects and libraries: an
+// AV_JS av_object is a wasm32 object), and av_link translates the linked
+// module to JavaScript. The module exports instantiate(imports), which
+// returns what a WebAssembly instance's exports are (functions, memory,
+// __indirect_function_table), so host code is the same for both: i64
+// values cross as BigInt, memory is one ArrayBuffer (its buffer, grow).
+// See the JavaScript target section and docs/js.md.
+enum { AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32, AV_LLVM, AV_LLVM_AARCH64, AV_JS };
 #define ANVIL_HAS_WASM32 1   // for #if: AV_WASM32 exists
+#define ANVIL_HAS_JS 1       // and AV_JS
 #define ANVIL_HAS_LLVM 1     // for #if: AV_LLVM and AV_LLVM_AARCH64 exist
 void av_target(av_module *, int32_t target);
 
@@ -966,6 +977,13 @@ typedef struct {
     // For debugging, and for hosts that call functions by table index:
     // every defined function then has a table slot.
     int32_t       wasmkeepall;
+    // JavaScript (AV_JS): when jsmap is not null, *jsmap is set to a
+    // source map (version 3) of the module's source locations (av_srcfile,
+    // av_loc; empty without them), and the module ends with a
+    // "//# sourceMappingURL=" comment naming jsmapurl when it is given
+    // (where the page or host will find the map, as "prog.js.map").
+    av_str       *jsmap;
+    av_str        jsmapurl;
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -1489,6 +1507,7 @@ struct av_module {
     av_buf      vbytes;      // the lanes of constant vectors (V_VEC), 32-byte aligned
     i32         target;      // AV_X86_64, AV_AARCH64, AV_X86_64_WIN, AV_WASM32
     b32         llvm;        // AV_LLVM, AV_LLVM_AARCH64: LLVM IR, with target's layout
+    b32         js;          // AV_JS: JavaScript, compiled as wasm32 (target AV_WASM32)
     struct av_wimp *wimps; i32 nwimps, cwimps;   // av_wasmimport
     struct av_wexp *wexps; i32 nwexps, cwexps;   // av_wasmexport
     struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
@@ -3983,7 +4002,7 @@ void av_target(av_module *m, int32_t target)
 {
     GUARD(m, );
     if (target != AV_X86_64 && target != AV_AARCH64 && target != AV_X86_64_WIN && target != AV_WASM32
-            && target != AV_LLVM && target != AV_LLVM_AARCH64) {
+            && target != AV_LLVM && target != AV_LLVM_AARCH64 && target != AV_JS) {
         av_merr_(m, "av_target: unknown target %d", target);
         return;
     }
@@ -3995,6 +4014,9 @@ void av_target(av_module *m, int32_t target)
     m->llvm = target == AV_LLVM || target == AV_LLVM_AARCH64;
     if (target == AV_LLVM) target = AV_X86_64;
     if (target == AV_LLVM_AARCH64) target = AV_AARCH64;
+    // JavaScript: compiled as wasm32, translated by av_link
+    m->js = target == AV_JS;
+    if (target == AV_JS) target = AV_WASM32;
     m->target = target;
     m->types[AV_VALIST].size = target == AV_AARCH64 ? 32 : target == AV_X86_64_WIN ? 8 : target == AV_WASM32 ? 4 : 24;
     m->types[AV_VALIST].align = target == AV_WASM32 ? 4 : 8;
@@ -21525,6 +21547,7 @@ static av_str av_writecoff_(av_module *m, av_obj *o)
 
 static av_str av_wasmobj_(av_module *m);
 static av_str av_wasmlink_(av_module *m, av_linkopts const *opt);
+static av_str av_jslink_(av_module *m, av_linkopts const *opt);
 static av_str av_llvmobj_(av_module *m);
 
 static b32 av_partsresolve_(av_module *m);   // Parts
@@ -26476,6 +26499,7 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         av_merr_(m, "av_link: the LLVM target writes LLVM IR (av_object), for LLVM's tools to link");
         return (av_str){0, 0};
     }
+    if (m->js) return av_jslink_(m, opt);
     if (m->target == AV_WASM32) return av_wasmlink_(m, opt);
     if (av_win_(m)) return av_wlink_(m, opt);
     av_str none = {0, 0};
@@ -26592,7 +26616,8 @@ static av_image *av_image_new_(av_module *m, av_str const *objs, i32 nobjs,
 {
     if (!av_partsresolve_(m)) return 0;
     if (m->target == AV_WASM32) {
-        av_merr_(m, "wasm32: no JIT or in-memory image (use av_object or av_link)");
+        av_merr_(m, m->js ? "the JavaScript target: no JIT or in-memory image (av_link writes the module)"
+                          : "wasm32: no JIT or in-memory image (use av_object or av_link)");
         return 0;
     }
     if (m->llvm) {
@@ -26733,6 +26758,9 @@ typedef struct {
     i32     *ctors;  i32 nctors, cctors;   // .init_array: priority, wasm symbol pairs
     i32      sjset, sjtest;                // setjmp: __wasm_setjmp and __wasm_setjmp_test, -1 if unused
     i32      tagsym;                       // the __c_longjmp tag, -1 until used
+    i32      ngen;                         // functions generated so far
+    av_buf   lines;                        // JavaScript: the anvil.lines rows (av_wrow_)
+    i32      nlines;                       // functions with rows
 } av_wout;
 
 // The WebAssembly type a scalar is kept in (aggregates: their address).
@@ -26869,6 +26897,9 @@ typedef struct {
     i32      *sjins, nsj;
     i32       sjval, sjarg;
     i64       sjid;
+    // JavaScript (m->js) with source locations: rows of offset in the
+    // code, file, line, column (nrows ints), where the location changes
+    i32      *rows; i32 nrows, crows;
 } av_wcg;
 
 static void av_wb_(av_wcg *g, i64 x) { av_put1_(g->m, &g->b, x); }
@@ -28070,12 +28101,25 @@ static i32 av_warm_(av_wcg *g, i32 const *tg, i32 lbl)
 static void av_wcodefrom_(av_wcg *g, i32 x, i32 from);
 static void av_wcode_(av_wcg *g, i32 x) { av_wcodefrom_(g, x, g->bstart[x]); }
 
+// A row of the line table for JavaScript's source map (m->js): the code
+// from here on is in->file's in->line.
+static void av_wrow_(av_wcg *g, av_ins const *in)
+{
+    if (!g->m->js || !in->line || !in->file) return;
+    i32 n = g->nrows;   // ints: four a row
+    if (n && g->rows[n - 3] == in->file && g->rows[n - 2] == in->line && g->rows[n - 1] == in->col) return;
+    if (n && g->rows[n - 4] == (i32)g->b.len) g->nrows = n -= 4;   // nothing between: replaced
+    i32 r[4] = {(i32)g->b.len, in->file, in->line, in->col};
+    for (i32 k = 0; k < 4; k++) *PUSH(g->m, g->rows, g->nrows, g->crows) = r[k];
+}
+
 static void av_wcodefrom_(av_wcg *g, i32 x, i32 from)
 {
     av_fn *f = g->f;
-    for (i32 i = from; i < g->bend[x]; i++) av_wins_(g, &f->ins[i]);
+    for (i32 i = from; i < g->bend[x]; i++) { av_wrow_(g, &f->ins[i]); av_wins_(g, &f->ins[i]); }
     i32 e = g->bend[x];
     av_ins *t = e < f->nins ? &f->ins[e] : 0;
+    if (t) av_wrow_(g, t);
     if (t && t->op != O_JMP && t->op != O_BR && t->op != O_SWITCH && t->op != O_RET && t->op != O_UNREACH) t = 0;
     if (!t) {
         if (x + 1 < g->nb) av_wbranch_(g, x, x + 1);
@@ -28412,6 +28456,13 @@ static void av_wgenfn_(av_wout *W, av_fn *f)
     }
     av_putuleb_(m, &W->code, (u64)(hd.len + g->b.len));
     av_put_(m, &W->code, hd.data, hd.len);
+    if (g->nrows) {   // offsets from the body's start (its locals)
+        av_putuleb_(m, &W->lines, (u64)W->ngen);
+        av_putuleb_(m, &W->lines, (u64)(g->nrows / 4));
+        for (i32 i = 0; i < g->nrows; i++) av_putuleb_(m, &W->lines, (u64)(g->rows[i] + (i % 4 ? 0 : (i32)hd.len)));
+        W->nlines++;
+    }
+    W->ngen++;
     iz base = W->code.len;
     av_put_(m, &W->code, g->b.data, g->b.len);
     for (i32 i = 0; i < g->nrel; i++) {
@@ -28939,6 +28990,15 @@ static av_str av_wasmobj_(av_module *m)
     av_wsec_(m, &out, 0, &L);
     if (W.ncrel) av_wrelsec_(&W, &out, "reloc.CODE", codesec, W.crel, W.ncrel);
     if (ndrel) av_wrelsec_(&W, &out, "reloc.DATA", datasec, drel, ndrel);
+    if (W.nlines) {   // JavaScript's source map: the files, then the rows
+        av_buf s = {0};
+        av_wname_(m, &s, S("anvil.lines"));
+        av_putuleb_(m, &s, (u64)m->nfiles);
+        for (i32 i = 0; i < m->nfiles; i++) av_wname_(m, &s, m->files[i]);
+        av_putuleb_(m, &s, (u64)W.nlines);
+        av_put_(m, &s, W.lines.data, W.lines.len);
+        av_wsec_(m, &out, 0, &s);
+    }
     (void)cbase;
     if (m->errors) return (av_str){0, 0};
     return av_bufstr_(m, &out);
@@ -29071,6 +29131,7 @@ typedef struct {
     i32      *fnew;                // defined functions' output indexes
     i32       gbase;               // the output index of its first defined global
     i64      *segaddr;
+    av_str    lines;               // its anvil.lines section (JavaScript's line table), after the name
 } av_wlobj;
 
 typedef struct {
@@ -29348,6 +29409,8 @@ static b32 av_wlread_(av_wld *L, av_wlobj *o, av_str bytes)
                 if (!av_wllinking_(L, o, &s)) s.bad = 1;
             } else if (nm.len > 6 && !av_wcmpmem_(nm.data, "reloc.", 6)) {
                 if (!av_wlrelocs_(L, o, &s)) s.bad = 1;
+            } else if (av_eq_(nm, S("anvil.lines"))) {
+                o->lines = (av_str){(char *)s.p + s.k, s.n - s.k};
             }
         } else if (id == 8) {
             av_merr_(m, "av_link: %S is a linked module, not an object", o->name);
@@ -30174,6 +30237,62 @@ static av_str av_wasmlink_(av_module *m, av_linkopts const *opt)
     av_putuleb_(m, &b, (u64)n.len);
     av_put_(m, &b, n.data, n.len);
     av_wsec_(m, &out, 0, &b);
+    // the objects' line tables (JavaScript's, av_wrow_), as one: the
+    // files, then rows by output function
+    b32 lines = 0;
+    for (i32 oi = 0; oi < L.nobjs; oi++) lines |= L.objs[oi].live && L.objs[oi].lines.len;
+    if (lines) {
+        av_buf fl = {0}, rows = {0};
+        av_str *files = 0;
+        i32 nfiles = 0, cfiles = 0, nrfn = 0;
+        for (i32 oi = 0; oi < L.nobjs; oi++) {
+            av_wlobj *o = &L.objs[oi];
+            if (!o->live || !o->lines.len) continue;
+            av_wrd r = {(u8 const *)o->lines.data, o->lines.len, 0, 0};
+            i32 nf = (i32)av_wrdu_(&r);
+            if (nf < 0 || nf > r.n) break;
+            i32 *fmap = NEW(m, nf + 1, i32);
+            for (i32 i = 0; i < nf && !r.bad; i++) {
+                av_str fname = av_wrdname_(&r);
+                i32 j = 0;
+                while (j < nfiles && !av_eq_(files[j], fname)) j++;
+                if (j == nfiles) *PUSH(m, files, nfiles, cfiles) = fname;
+                fmap[i] = j + 1;
+            }
+            u64 nfn = av_wrdu_(&r);
+            for (u64 i = 0; i < nfn && !r.bad; i++) {
+                u64 k = av_wrdu_(&r), nr = av_wrdu_(&r);
+                if (r.bad || k >= (u64)(o->nfn - o->nfimp) || nr > (u64)r.n) { r.bad = 1; break; }
+                b32 keep = o->flive[k] && o->fnew[k] >= 0;
+                if (keep) {
+                    av_putuleb_(m, &rows, (u64)o->fnew[k]);
+                    av_putuleb_(m, &rows, nr);
+                    nrfn++;
+                }
+                for (u64 j = 0; j < nr && !r.bad; j++) {
+                    u64 off = av_wrdu_(&r), f = av_wrdu_(&r), line = av_wrdu_(&r), col = av_wrdu_(&r);
+                    if (f < 1 || f > (u64)nf) r.bad = 1;
+                    if (!keep || r.bad) continue;
+                    av_putuleb_(m, &rows, off);
+                    av_putuleb_(m, &rows, (u64)fmap[f - 1]);
+                    av_putuleb_(m, &rows, line);
+                    av_putuleb_(m, &rows, col);
+                }
+            }
+            if (r.bad) {
+                av_merr_(m, "av_link: %S: a bad anvil.lines section", o->name);
+                return none;
+            }
+        }
+        b.len = 0;
+        av_wname_(m, &b, S("anvil.lines"));
+        av_putuleb_(m, &fl, (u64)nfiles);
+        for (i32 i = 0; i < nfiles; i++) av_wname_(m, &fl, files[i]);
+        av_put_(m, &b, fl.data, fl.len);
+        av_putuleb_(m, &b, (u64)nrfn);
+        av_put_(m, &b, rows.data, rows.len);
+        av_wsec_(m, &out, 0, &b);
+    }
     if (m->errors) return none;
     return av_bufstr_(m, &out);
 }
@@ -32999,6 +33118,2400 @@ av_str av_partmanifest(av_arena *a, av_module *m)
     m->arena = save;
     if (m->errors) return none;
     return av_bufstr_(m, &b);
+}
+
+// ----------------------------------------------------------------------
+// JavaScript target
+// ----------------------------------------------------------------------
+//
+// AV_JS (m->js; m->target is AV_WASM32). A module is compiled and its
+// objects linked exactly as for wasm32 (av_wasmlink_, with an anvil.lines
+// section of source locations when there are any), and av_jslink_
+// translates the linked WebAssembly module to one ES module, as
+// Emscripten's wasm2js does (and its asm.js before it):
+//
+// - memory is one ArrayBuffer read and written through a DataView (any
+//   alignment, little-endian on any host; an access out of bounds throws a
+//   RangeError, as WebAssembly traps); growing it copies it to a bigger
+//   one, at most 2 GiB (32768 pages: addresses stay positive int32);
+// - an i32 is a number kept in int32 range (| 0, Math.imul); an i64 is
+//   two such numbers, low and high (a pair of locals, results' high half
+//   in the variable H), with helpers for what is not short (mul, div, the
+//   shifts, conversions); f32 is a number rounded by Math.fround, f64 a
+//   number;
+// - structured control flow maps one to one: block and if are labelled
+//   blocks (br: break), loop is a labelled for (;;) (br: continue),
+//   br_table a switch; anvil's irreducible functions are already a loop
+//   over a br_table, so here a loop over a switch. return_call is a call
+//   and a return (JavaScript engines have no tail calls);
+// - functions are JavaScript functions ($name, from the name section);
+//   the table is an array, call_indirect checks the signature as
+//   WebAssembly does; exceptions (setjmp and longjmp) are JavaScript
+//   exceptions of the class Exception, try_table a try and catch;
+// - imports come from instantiate's argument (imports[module][field],
+//   missing ones an error there), converted as the WebAssembly JavaScript
+//   API converts (i64 as BigInt); exports likewise.
+//
+// Values on WebAssembly's stack become JavaScript expressions, folded into
+// the instruction that uses them; one with a side effect (a call, an i64
+// operation, memory.grow) is a statement assigning a temporary, and before
+// a statement that changes what a pending expression reads (a local, a
+// global, memory) that expression is assigned to a temporary first.
+// Unsupported (an error naming the function): SIMD, atomics, reference
+// types beyond what calls need, tables besides the function table, more
+// than one memory, multiple results and block parameters.
+
+enum { JP_ATOM = 20, JP_CALL = 17, JP_UNARY = 14 };
+enum { JV_MEM = 1, JV_GLOB = 2, JV_TRAP = 4, JV_BOOL = 8 };
+enum {   // helpers, emitted when used
+    JH_TRAP, JH_DIVS, JH_DIVU, JH_REMS, JH_REMU, JH_CTZ, JH_POPCNT, JH_ROTL, JH_ROTR,
+    JH_MUL64, JH_DIVS64, JH_DIVU64, JH_REMS64, JH_REMU64, JH_SHL64, JH_SHRS64, JH_SHRU64, JH_ROTL64, JH_ROTR64,
+    JH_CLZ64, JH_CTZ64, JH_POPCNT64, JH_F32S64, JH_F32U64, JH_TR64, JH_TR32S, JH_TR32U, JH_SAT32S, JH_SAT32U,
+    JH_NEAREST, JH_COPYSIGN, JH_F32BITS, JH_BITSF32, JH_F64BITS, JH_BITSF64, JH_MSIZE, JH_MGROW, JH_MCOPY,
+    JH_MFILL, JH_CT, JH_BIG, JH_SPLIT, JH_SCRATCH, JH_ADAPT, JH_COUNT
+};
+
+typedef struct { u8 const *p; i32 np, nr; } av_jtype;   // params, then results
+typedef struct { av_str name; u8 kind; i32 index; } av_jexp;
+typedef struct { i64 at; av_str bytes; } av_jdata;
+
+typedef struct {
+    av_str s, h;    // the value (an i64's low half) and an i64's high half
+    u8     t;       // WT_*, or 0x69 (exnref)
+    u8     prec;    // s's precedence (JP_ATOM: a name or number)
+    u8     fl;      // JV_*: what it reads, may trap, is a boolean
+    u8     nl;      // locals it reads (5: more than four)
+    u8     stable;  // a constant or a temporary: nothing changes it
+    i32    l[4];
+} av_jv;
+
+typedef struct {
+    u8   kind;      // 0 block, 1 loop, 2 if, 3 try_table, 4 the function
+    i32  label;
+    i32  height;    // stack height inside
+    i32  nres;
+    u8  *res;       // result types
+    i32 *rv;        // their temporaries (an i64 two)
+    b32  live0, reached, thenlive, haselse;
+    av_str catches;  // try_table: its catch clauses' text
+} av_jfr;
+
+typedef struct {
+    av_module *m;
+    u8 const  *p; iz n;            // the linked module
+    av_jtype  *types; i32 ntypes;
+    i32       *canon;              // type -> the first of the same signature (call_indirect compares these)
+    i32       *ftype; i32 nfn, nimp;
+    av_str    *fmod, *ffld, *fname, *fid;   // imports; names; JavaScript names
+    iz        *fbody, *fend;       // defined functions' code (locals, then instructions)
+    i64        minpages, maxpages;
+    b32        hasmem, hastab;
+    i32        tabsize;
+    i32       *elem;  i32 nelem;   // the table from 0: function indexes, -1 empty
+    u8        *gtype, *gmut; av_str *ginit; i32 nglob;
+    i32       *tagtype; i32 ntag;
+    av_jexp   *exps; i32 nexp, cexps;
+    i32        start;
+    av_jdata  *data; i32 ndata, cdata;
+    av_str    *files; i32 nfiles;
+    av_str    *lines;              // defined function -> its rows (count, then offset, file, line, col)
+    // output
+    av_buf     out;
+    i32        outline;            // lines of out so far
+    u8         helper[JH_COUNT];
+    // the source map: rows of generated line, column, file, line, column
+    i32       *map; i32 nmap, cmap;
+} av_jm;
+
+typedef struct {
+    av_jm     *M;
+    av_module *m;
+    i32        fi;                 // function index
+    av_buf     b;                  // the body's text
+    i32        line;               // lines of b so far
+    i32        indent;
+    u8        *lt; i32 nlocal;     // locals' types, parameters first
+    i32        ntemp;
+    u8        *ttype; i32 cttype;  // temporaries' types (for declaring them)
+    av_jv     *st; i32 nst, cst;
+    av_jfr    *fr; i32 nfr, cfr;
+    i32        nlabel;
+    u8        *used; i32 cused;    // labels used
+    b32        dead;               // unreachable code (skipped to the next else or end)
+    i32        deadnest;
+    // the source location: this function's rows, the current one, and the
+    // one of the first instruction since the last statement
+    av_wrd     rows; i32 nrows, rowat, rowfile, rowline, rowcol, sfile, sline, scol;
+    char const *err;
+    iz         erroff;
+} av_jf;
+
+// ---- small output helpers
+
+static void av_jput_(av_jf *J, char const *s) { av_putstr_(J->m, &J->b, av_cstr_(s)); }
+static void av_jputs_(av_jf *J, av_str s) { av_putstr_(J->m, &J->b, s); }
+
+// A copy of buf's text in the module's arena.
+static av_str av_jsave_(av_module *m, av_buf *b)
+{
+    char *p = NEW(m, b->len + 1, char);
+    av_cpy_(p, b->data, b->len);
+    av_str s = {p, b->len};
+    return s;
+}
+
+static av_str av_jdec_(av_module *m, i64 v)
+{
+    av_buf b = {0};
+    av_putdec_(m, &b, v);
+    return av_jsave_(m, &b);
+}
+
+// ---- numbers: the shortest decimal that reads back as the same double
+// (Steele and White's free-format algorithm, with bignums)
+
+enum { JBN = 40 };   // 32-bit limbs: 1280 bits, enough for every double's r and s
+typedef struct { u32 d[JBN]; } av_jbig;
+
+static void av_jbset_(av_jbig *a, u64 v) { av_zero_(a, (iz)sizeof *a); a->d[0] = (u32)v; a->d[1] = (u32)(v >> 32); }
+static void av_jbmul_(av_jbig *a, u32 k)
+{
+    u64 c = 0;
+    for (i32 i = 0; i < JBN; i++) { u64 x = (u64)a->d[i] * k + c; a->d[i] = (u32)x; c = x >> 32; }
+}
+static void av_jbshl_(av_jbig *a, i32 n)
+{
+    for (; n >= 32; n -= 32) { for (i32 i = JBN - 1; i > 0; i--) a->d[i] = a->d[i - 1]; a->d[0] = 0; }
+    if (!n) return;
+    for (i32 i = JBN - 1; i > 0; i--) a->d[i] = a->d[i] << n | a->d[i - 1] >> (32 - n);
+    a->d[0] <<= n;
+}
+static i32 av_jbcmp_(av_jbig const *a, av_jbig const *b)
+{
+    for (i32 i = JBN - 1; i >= 0; i--) if (a->d[i] != b->d[i]) return a->d[i] < b->d[i] ? -1 : 1;
+    return 0;
+}
+static void av_jbadd_(av_jbig *r, av_jbig const *a, av_jbig const *b)
+{
+    u64 c = 0;
+    for (i32 i = 0; i < JBN; i++) { u64 x = (u64)a->d[i] + b->d[i] + c; r->d[i] = (u32)x; c = x >> 32; }
+}
+static void av_jbsub_(av_jbig *a, av_jbig const *b)   // a >= b
+{
+    i64 c = 0;
+    for (i32 i = 0; i < JBN; i++) { i64 x = (i64)a->d[i] - b->d[i] + c; a->d[i] = (u32)x; c = x < 0 ? -1 : 0; }
+}
+
+// A double as a JavaScript literal (bits: its IEEE bits).
+static void av_jnum_(av_module *m, av_buf *out, u64 bits)
+{
+    b32 neg = (bits >> 63) != 0;
+    i32 ex = (i32)(bits >> 52 & 0x7ff);
+    u64 f = bits & (((u64)1 << 52) - 1);
+    if (ex == 0x7ff) { av_putstr_(m, out, f ? S("NaN") : neg ? S("-Infinity") : S("Infinity")); return; }
+    if (neg) av_put1_(m, out, '-');
+    if (!ex && !f) { av_put1_(m, out, '0'); return; }
+    b32 lowb = ex > 1 && !f;   // the next value down is nearer: an asymmetric interval
+    if (ex) f |= (u64)1 << 52; else ex = 1;
+    ex -= 1075;   // value = f * 2^ex
+    av_jbig r, s, mp, mm;
+    if (ex >= 0) {
+        av_jbset_(&r, f); av_jbshl_(&r, ex + 1 + (lowb ? 1 : 0));
+        av_jbset_(&s, lowb ? 4 : 2);
+        av_jbset_(&mp, 1); av_jbshl_(&mp, ex + (lowb ? 1 : 0));
+        av_jbset_(&mm, 1); av_jbshl_(&mm, ex);
+    } else {
+        av_jbset_(&r, f); av_jbshl_(&r, lowb ? 2 : 1);
+        av_jbset_(&s, 1); av_jbshl_(&s, (lowb ? 2 : 1) - ex);
+        av_jbset_(&mp, lowb ? 2 : 1);
+        av_jbset_(&mm, 1);
+    }
+    b32 even = (f & 1) == 0;   // IEEE's ties-to-even: the interval's ends read back too
+    // k: the decimal exponent, the first digit's place (value < 10^k)
+    i32 bitlen = 0;
+    for (u64 x = f; x; x >>= 1) bitlen++;
+    i32 k = (i32)(((i64)(ex + bitlen - 1) * 30103 + (ex + bitlen - 1 >= 0 ? 99999 : 0)) / 100000);
+    if (k > 0) for (i32 i = 0; i < k; i++) av_jbmul_(&s, 10);
+    else for (i32 i = 0; i < -k; i++) { av_jbmul_(&r, 10); av_jbmul_(&mp, 10); av_jbmul_(&mm, 10); }
+    av_jbig t;
+    for (;;) {   // fix k up: r + mp below s (or at, not even)
+        av_jbadd_(&t, &r, &mp);
+        i32 c = av_jbcmp_(&t, &s);
+        if (c > 0 || (c == 0 && even)) { av_jbmul_(&s, 10); k++; continue; }
+        av_jbig t10 = t;
+        av_jbmul_(&t10, 10);
+        c = av_jbcmp_(&t10, &s);
+        if (c < 0 || (c == 0 && !even)) { av_jbmul_(&r, 10); av_jbmul_(&mp, 10); av_jbmul_(&mm, 10); k--; continue; }
+        break;
+    }
+    char dg[32];
+    i32 nd = 0;
+    for (;;) {
+        av_jbmul_(&r, 10); av_jbmul_(&mp, 10); av_jbmul_(&mm, 10);
+        i32 d = 0;
+        while (av_jbcmp_(&r, &s) >= 0) { av_jbsub_(&r, &s); d++; }
+        i32 c1 = av_jbcmp_(&r, &mm);
+        av_jbadd_(&t, &r, &mp);
+        i32 c2 = av_jbcmp_(&t, &s);
+        b32 low = c1 < 0 || (even && c1 == 0), high = c2 > 0 || (even && c2 == 0);
+        if (!low && !high && nd < 30) { dg[nd++] = (char)('0' + d); continue; }
+        if (low && high) {   // either: the nearer, ties to even digit
+            av_jbig r2 = r;
+            av_jbshl_(&r2, 1);
+            i32 c = av_jbcmp_(&r2, &s);
+            if (c > 0 || (c == 0 && (d & 1))) d++;
+        } else if (high) {
+            d++;
+        }
+        dg[nd++] = (char)('0' + d);
+        break;
+    }
+    // as JavaScript's own toString writes it: 0.d * 10^k
+    if (k > 0 && k <= 21) {
+        for (i32 i = 0; i < nd || i < k; i++) {
+            if (i == k) av_put1_(m, out, '.');
+            av_put1_(m, out, i < nd ? dg[i] : '0');
+        }
+    } else if (k <= 0 && k > -6) {
+        av_putstr_(m, out, S("0."));
+        for (i32 i = 0; i < -k; i++) av_put1_(m, out, '0');
+        av_put_(m, out, dg, nd);
+    } else {
+        av_put1_(m, out, dg[0]);
+        if (nd > 1) { av_put1_(m, out, '.'); av_put_(m, out, dg + 1, nd - 1); }
+        av_put1_(m, out, 'e');
+        if (k - 1 > 0) av_put1_(m, out, '+');
+        av_putdec_(m, out, k - 1);
+    }
+}
+
+// ---- values
+
+static b32 av_jreads_(av_jv const *v, i32 l)
+{
+    if (v->nl > 4) return 1;
+    for (i32 i = 0; i < v->nl; i++) if (v->l[i] == l) return 1;
+    return 0;
+}
+
+static void av_jdep_(av_jv *v, av_jv const *a)   // v reads what a reads, too
+{
+    v->fl = (u8)(v->fl | (a->fl & (JV_MEM | JV_GLOB | JV_TRAP)));
+    if (v->nl > 4) return;
+    if (a->nl > 4) { v->nl = 5; return; }
+    for (i32 i = 0; i < a->nl; i++) {
+        if (av_jreads_(v, a->l[i])) continue;
+        if (v->nl == 4) { v->nl = 5; return; }
+        v->l[v->nl++] = a->l[i];
+    }
+}
+
+static av_jv av_jatom_(av_str s, u8 t)
+{
+    av_jv v;
+    av_zero_(&v, (iz)sizeof v);
+    v.s = s;
+    v.t = t;
+    v.prec = JP_ATOM;
+    return v;
+}
+
+static av_str av_jlname_(av_jf *J, i32 l, b32 hi)   // local l (its high half)
+{
+    av_buf b = {0};
+    av_put1_(J->m, &b, hi ? 'h' : 'l');
+    av_putdec_(J->m, &b, l);
+    return av_jsave_(J->m, &b);
+}
+
+static av_str av_jtname_(av_jf *J, i32 t)
+{
+    av_buf b = {0};
+    av_put1_(J->m, &b, 't');
+    av_putdec_(J->m, &b, t);
+    return av_jsave_(J->m, &b);
+}
+
+// A new temporary of type t (an i64: two, the second its high half).
+static i32 av_jtemp_(av_jf *J, u8 t)
+{
+    i32 n = t == WT_I64 ? 2 : 1;
+    for (i32 i = 0; i < n; i++) {
+        GROW(J->m, J->ttype, J->ntemp, J->cttype, J->ntemp + 1);
+        J->ttype[J->ntemp++] = i ? WT_I32 : t;
+    }
+    return J->ntemp - n;
+}
+
+// v as an operand needing precedence prec (JP_UNARY: after a unary
+// operator); a boolean becomes a number, +(x), unless cond (a condition)
+static void av_jopndc_(av_jf *J, av_buf *b, av_jv const *v, i32 prec, b32 cond)
+{
+    av_module *m = J->m;
+    i32 p = v->prec;
+    b32 val = (v->fl & JV_BOOL) && !cond;
+    if (val) {
+        b32 paren = p < JP_UNARY || v->s.data[0] == '-' || v->s.data[0] == '+';
+        b32 outer = JP_UNARY < prec;
+        if (outer) av_put1_(m, b, '(');
+        av_put1_(m, b, '+');
+        if (paren) av_put1_(m, b, '(');
+        av_putstr_(m, b, v->s);
+        if (paren) av_put1_(m, b, ')');
+        if (outer) av_put1_(m, b, ')');
+        return;
+    }
+    b32 paren = p < prec || (prec == JP_UNARY && (v->s.data[0] == '-' || v->s.data[0] == '+'));
+    if (paren) av_put1_(m, b, '(');
+    av_putstr_(m, b, v->s);
+    if (paren) av_put1_(m, b, ')');
+}
+static void av_jopnd_(av_jf *J, av_buf *b, av_jv const *v, i32 prec)
+{
+    if (prec < 0) av_jopndc_(J, b, v, 0, 1);   // a condition, as it is
+    else av_jopndc_(J, b, v, prec, 0);
+}
+
+// An expression from a template: {N:P} is operand N at precedence P
+// ({N:c}: as a condition), {N:h} operand N's high half; the result's
+// precedence is prec, its type t; what it reads, the operands'.
+static av_jv av_jexpr_(av_jf *J, u8 t, i32 prec, u8 fl, char const *tpl, av_jv const *a, i32 na)
+{
+    av_module *m = J->m;
+    av_buf b = {0};
+    av_jv v = av_jatom_(S(""), t);
+    for (char const *p = tpl; *p; p++) {
+        if (*p != '{') { av_put1_(m, &b, *p); continue; }
+        i32 k = p[1] - '0';
+        if (p[3] == 'h') av_putstr_(m, &b, a[k].h);
+        else {
+            i32 pr = 0;
+            char const *q = p + 3 + (p[3] == 'c');
+            while (*q >= '0' && *q <= '9') pr = pr * 10 + (*q++ - '0');
+            av_jopndc_(J, &b, &a[k], pr, p[3] == 'c');
+        }
+        while (*p != '}') p++;
+    }
+    for (i32 i = 0; i < na; i++) av_jdep_(&v, &a[i]);
+    v.s = av_jsave_(m, &b);
+    v.prec = (u8)prec;
+    v.fl = (u8)(v.fl | fl);
+    return v;
+}
+
+static void av_jpush_(av_jf *J, av_jv v) { *PUSH(J->m, J->st, J->nst, J->cst) = v; }
+
+static av_jv av_jpop_(av_jf *J)
+{
+    av_jfr *f = &J->fr[J->nfr - 1];
+    if (J->nst <= f->height) {
+        if (!J->err) J->err = "the value stack is empty (a bad module)";
+        return av_jatom_(S("0"), WT_I32);
+    }
+    return J->st[--J->nst];
+}
+
+// ---- statements
+
+static void av_jhelper_(av_jf *J, i32 h) { J->M->helper[h] = 1; }
+
+// The start of a statement's line: indentation, and its source location
+// in the map.
+static void av_jbol_(av_jf *J)
+{
+    av_jm *M = J->M;
+    i32 ind = J->indent < 40 ? J->indent : 40;
+    if (!J->sline) { J->sfile = J->rowfile; J->sline = J->rowline; J->scol = J->rowcol; }
+    if (J->sline) {
+        i32 r[5] = {J->line, 8 + 2 * ind, J->sfile, J->sline, J->scol};
+        for (i32 k = 0; k < 5; k++) *PUSH(J->m, M->map, M->nmap, M->cmap) = r[k];
+    }
+    J->sline = 0;
+    for (i32 i = 0; i < 8 + 2 * ind; i++) av_put1_(J->m, &J->b, ' ');
+}
+static void av_jeol_(av_jf *J) { av_put1_(J->m, &J->b, '\n'); J->line++; }
+
+// A statement line of text s (with its ';' if any).
+static void av_jstmt_(av_jf *J, av_str s)
+{
+    av_jbol_(J);
+    av_jputs_(J, s);
+    av_jeol_(J);
+}
+
+// Assign v to new temporaries; the atom that reads them.
+static av_jv av_jtotemp_(av_jf *J, av_jv v)
+{
+    u8 t = v.t == 0x69 ? 0x69 : v.t;
+    i32 k = av_jtemp_(J, t == WT_I64 ? WT_I64 : t);
+    av_jbol_(J);
+    av_jv r = av_jatom_(av_jtname_(J, k), v.t);
+    av_jputs_(J, r.s);
+    av_jput_(J, " = ");
+    av_jputs_(J, v.s);   // a boolean stays one
+    av_jput_(J, ";");
+    if (t == WT_I64) {
+        r.h = av_jtname_(J, k + 1);
+        av_jput_(J, " ");
+        av_jputs_(J, r.h);
+        av_jput_(J, " = ");
+        av_jputs_(J, v.h);
+        av_jput_(J, ";");
+    }
+    av_jeol_(J);
+    r.fl = (u8)(v.fl & JV_BOOL);
+    r.stable = 1;
+    return r;
+}
+
+// Every pending value that is not a constant or temporary to a
+// temporary: before code that is not straight-line (a block, a branch),
+// so that what it reads is read here.
+static void av_jsettle_(av_jf *J)
+{
+    for (i32 i = 0; i < J->nst; i++) if (!J->st[i].stable) J->st[i] = av_jtotemp_(J, J->st[i]);
+}
+
+// Before a statement that writes local l (-1: none) or what fl names
+// (JV_MEM: memory, JV_GLOB: globals): pending values that read it to
+// temporaries (with JV_MEM, values that may trap too).
+static void av_jspill_(av_jf *J, i32 l, u8 fl)
+{
+    for (i32 i = 0; i < J->nst; i++) {
+        av_jv *v = &J->st[i];
+        b32 hit = (l >= 0 && av_jreads_(v, l)) || ((fl & JV_MEM) && (v->fl & (JV_MEM | JV_TRAP))) || ((fl & JV_GLOB) && (v->fl & JV_GLOB));
+        if (hit) *v = av_jtotemp_(J, *v);
+    }
+}
+
+// v as an atom (a temporary unless it is one, or a constant)
+static av_jv av_jasatom_(av_jf *J, av_jv v)
+{
+    if (v.prec == JP_ATOM && !(v.fl & JV_BOOL)) return v;
+    return av_jtotemp_(J, v);
+}
+
+// The statement "name = value" for a value, and the value (as a boolean
+// becomes a number); i64: both halves.
+static void av_jassign_(av_jf *J, av_str lo, av_str hi, av_jv const *v)
+{
+    av_module *m = J->m;
+    av_buf b = {0};
+    av_putstr_(m, &b, lo);
+    av_putstr_(m, &b, S(" = "));
+    av_jopnd_(J, &b, v, 1);
+    av_put1_(m, &b, ';');
+    if (v->t == WT_I64) {
+        av_put1_(m, &b, ' ');
+        av_putstr_(m, &b, hi);
+        av_putstr_(m, &b, S(" = "));
+        av_putstr_(m, &b, v->h);
+        av_put1_(m, &b, ';');
+    }
+    av_jstmt_(J, av_bufstr_(m, &b));
+}
+
+// An i64 result: lo = expression (a statement), hi from the expression
+// hexpr (if not null) or H, as new temporaries.
+static av_jv av_ji64_(av_jf *J, av_jv lo, char const *hexpr, av_str hsrc)
+{
+    i32 k = av_jtemp_(J, WT_I64);
+    av_jv r = av_jatom_(av_jtname_(J, k), WT_I64);
+    r.h = av_jtname_(J, k + 1);
+    r.stable = 1;
+    av_buf b = {0};
+    av_putstr_(J->m, &b, r.s);
+    av_putstr_(J->m, &b, S(" = "));
+    av_jopnd_(J, &b, &lo, 1);
+    av_putstr_(J->m, &b, S("; "));
+    av_putstr_(J->m, &b, r.h);
+    av_putstr_(J->m, &b, S(" = "));
+    if (hexpr) {   // in terms of the low half's temporary: $ is it
+        for (char const *p = hexpr; *p; p++) {
+            if (*p == '$') av_putstr_(J->m, &b, r.s);
+            else av_put1_(J->m, &b, *p);
+        }
+    } else {
+        av_putstr_(J->m, &b, hsrc.len ? hsrc : S("H"));
+    }
+    av_put1_(J->m, &b, ';');
+    av_jstmt_(J, av_bufstr_(J->m, &b));
+    r.stable = 1;
+    return r;
+}
+
+// ---- control
+
+static void av_jlabel_(av_jf *J, i32 label)   // a label's mark, replaced when the function is done
+{
+    av_put1_(J->m, &J->b, 1);
+    av_putdec_(J->m, &J->b, label);
+    av_put1_(J->m, &J->b, 2);
+}
+
+static av_jfr *av_jopen_(av_jf *J, u8 kind, i32 nres, u8 const *res)
+{
+    av_jfr *f = PUSH(J->m, J->fr, J->nfr, J->cfr);
+    av_zero_(f, (iz)sizeof *f);
+    f->kind = kind;
+    f->label = J->nlabel++;
+    GROW(J->m, J->used, J->nlabel - 1, J->cused, J->nlabel);
+    J->used[f->label] = 0;
+    f->height = J->nst;
+    f->nres = nres;
+    f->res = NEW(J->m, nres + 1, u8);
+    f->rv = NEW(J->m, nres + 1, i32);
+    for (i32 i = 0; i < nres; i++) {
+        f->res[i] = res[i];
+        f->rv[i] = kind == 4 ? -1 : av_jtemp_(J, res[i]);
+    }
+    f->live0 = !J->dead;
+    return f;
+}
+
+// The results of frame f from the stack into its temporaries (or
+// returned, for the function).
+static void av_jresults_(av_jf *J, av_jfr *f, b32 keep)
+{
+    i32 n = f->nres;
+    if (J->nst - n < J->fr[J->nfr - 1].height) {
+        if (!J->err) J->err = "too few values for a branch (a bad module)";
+        return;
+    }
+    av_jv *v = &J->st[J->nst - n];
+    if (keep) for (i32 i = 0; i < n; i++) v[i] = av_jasatom_(J, v[i]);
+    if (f->kind == 4) {   // return
+        av_buf b = {0};
+        if (n == 1 && v[0].t == WT_I64) {
+            av_putstr_(J->m, &b, S("H = "));
+            av_putstr_(J->m, &b, v[0].h);
+            av_putstr_(J->m, &b, S("; "));
+        }
+        av_putstr_(J->m, &b, S("return"));
+        if (n == 1) { av_put1_(J->m, &b, ' '); av_jopnd_(J, &b, &v[0], 1); }
+        av_put1_(J->m, &b, ';');
+        av_jstmt_(J, av_bufstr_(J->m, &b));
+    } else {
+        for (i32 i = 0; i < n; i++) {
+            av_str lo = av_jtname_(J, f->rv[i]), hi = f->res[i] == WT_I64 ? av_jtname_(J, f->rv[i] + 1) : S("");
+            av_jassign_(J, lo, hi, &v[i]);
+        }
+    }
+    if (!keep) J->nst -= n;
+}
+
+// A branch to frame f (from the top) with its values on the stack:
+// assignments, then break, continue or return. keep: the values stay
+// (br_if).
+static void av_jbranch_(av_jf *J, i32 depth, b32 keep)
+{
+    if (depth < 0 || depth >= J->nfr) { if (!J->err) J->err = "a branch to no block (a bad module)"; return; }
+    av_jfr *f = &J->fr[J->nfr - 1 - depth];
+    if (f->kind == 1) {   // a loop: no values (its parameters are not supported)
+        av_jbol_(J);
+        av_jput_(J, "continue L");
+        av_putdec_(J->m, &J->b, f->label);
+        av_jput_(J, ";");
+        av_jeol_(J);
+        J->used[f->label] = 1;
+        return;
+    }
+    av_jresults_(J, f, keep);
+    if (f->kind == 4) return;
+    f->reached = 1;
+    J->used[f->label] = 1;
+    av_jbol_(J);
+    av_jput_(J, "break L");
+    av_putdec_(J->m, &J->b, f->label);
+    av_jput_(J, ";");
+    av_jeol_(J);
+}
+
+// The type of a block: its results (params: an error)
+static i32 av_jblocktype_(av_jf *J, av_wrd *r, u8 const **res)
+{
+    static u8 const vt[6] = {WT_I32, WT_I64, WT_F32, WT_F64, 0x69, 0x6f};
+    u8 c = r->k < r->n ? r->p[r->k] : 0;
+    if (c == 0x40) { r->k++; *res = 0; return 0; }
+    for (i32 i = 0; i < 6; i++) if (c == vt[i]) { r->k++; *res = &vt[i]; return 1; }
+    i64 t = av_wrds_(r);
+    if (t < 0 || t >= J->M->ntypes) { r->bad = 1; return 0; }
+    av_jtype *ty = &J->M->types[t];
+    if (ty->np && !J->err) J->err = "block parameters (multi-value)";
+    *res = ty->p + ty->np;
+    return ty->nr;
+}
+
+// ---- instructions
+
+static char const *const av_jcmp32_[] = {   // 0x46 .. 0x4f
+    "{0:8} === {1:9}", "{0:8} !== {1:9}", "{0:9} < {1:10}", "({0:10} >>> 0) < ({1:10} >>> 0)",
+    "{0:9} > {1:10}", "({0:10} >>> 0) > ({1:10} >>> 0)", "{0:9} <= {1:10}", "({0:10} >>> 0) <= ({1:10} >>> 0)",
+    "{0:9} >= {1:10}", "({0:10} >>> 0) >= ({1:10} >>> 0)",
+};
+static char const *const av_jcmp64_[] = {   // 0x51 .. 0x5a, on halves (a: {0}, {0:h}; b: {1}, {1:h})
+    "{0:20} === {1:20} && {0:h} === {1:h}", "{0:20} !== {1:20} || {0:h} !== {1:h}",
+    "{0:h} < {1:h} || {0:h} === {1:h} && ({0:20} >>> 0) < ({1:20} >>> 0)",
+    "({0:h} >>> 0) < ({1:h} >>> 0) || {0:h} === {1:h} && ({0:20} >>> 0) < ({1:20} >>> 0)",
+    "{0:h} > {1:h} || {0:h} === {1:h} && ({0:20} >>> 0) > ({1:20} >>> 0)",
+    "({0:h} >>> 0) > ({1:h} >>> 0) || {0:h} === {1:h} && ({0:20} >>> 0) > ({1:20} >>> 0)",
+    "{0:h} < {1:h} || {0:h} === {1:h} && ({0:20} >>> 0) <= ({1:20} >>> 0)",
+    "({0:h} >>> 0) < ({1:h} >>> 0) || {0:h} === {1:h} && ({0:20} >>> 0) <= ({1:20} >>> 0)",
+    "{0:h} > {1:h} || {0:h} === {1:h} && ({0:20} >>> 0) >= ({1:20} >>> 0)",
+    "({0:h} >>> 0) > ({1:h} >>> 0) || {0:h} === {1:h} && ({0:20} >>> 0) >= ({1:20} >>> 0)",
+};
+static char const *const av_jcmpf_[] = {   // eq ne lt gt le ge
+    "{0:8} === {1:9}", "{0:8} !== {1:9}", "{0:9} < {1:10}", "{0:9} > {1:10}", "{0:9} <= {1:10}", "{0:9} >= {1:10}",
+};
+
+static void av_jbad_(av_jf *J, char const *what)
+{
+    if (!J->err) J->err = what;
+}
+
+// a binary or unary operation by template
+static void av_jop_(av_jf *J, i32 nargs, u8 t, i32 prec, u8 fl, char const *tpl)
+{
+    av_jv a[2];
+    for (i32 i = nargs - 1; i >= 0; i--) a[i] = av_jpop_(J);
+    av_jpush_(J, av_jexpr_(J, t, prec, fl, tpl, a, nargs));
+}
+
+// a helper call by name (h: the helper), i32 or f64 result
+static void av_jcall1_(av_jf *J, i32 nargs, u8 t, i32 h, char const *name, u8 fl)
+{
+    av_jhelper_(J, h);
+    av_buf b = {0};
+    av_putstr_(J->m, &b, av_cstr_(name));
+    av_put1_(J->m, &b, '(');
+    for (i32 i = 0; i < nargs; i++) {
+        if (i) av_putstr_(J->m, &b, S(", "));
+        av_putstr_(J->m, &b, S("{"));
+        av_put1_(J->m, &b, '0' + i);
+        av_putstr_(J->m, &b, S(":1}"));
+    }
+    av_put1_(J->m, &b, ')');
+    av_jop_(J, nargs, t, JP_CALL, fl, (char const *)av_bufstr_(J->m, &b).data);
+}
+
+// an i64 helper on i64 (and i32) operands: lo = name(args), hi = H
+static void av_jcall64_(av_jf *J, char const *name, i32 h, i32 nargs, b32 trap)
+{
+    av_jhelper_(J, h);
+    av_jv a[2];
+    for (i32 i = nargs - 1; i >= 0; i--) a[i] = av_jasatom_(J, av_jpop_(J));
+    if (trap) av_jspill_(J, -1, JV_MEM);   // it may throw: what is pending first
+    av_buf b = {0};
+    av_putstr_(J->m, &b, av_cstr_(name));
+    av_put1_(J->m, &b, '(');
+    for (i32 i = 0; i < nargs; i++) {
+        if (i) av_putstr_(J->m, &b, S(", "));
+        av_putstr_(J->m, &b, a[i].s);
+        if (a[i].t == WT_I64) { av_putstr_(J->m, &b, S(", ")); av_putstr_(J->m, &b, a[i].h); }
+    }
+    av_put1_(J->m, &b, ')');
+    av_jv lo = av_jatom_(av_bufstr_(J->m, &b), WT_I64);
+    lo.prec = JP_CALL;
+    av_jpush_(J, av_ji64_(J, lo, 0, S("")));
+}
+
+// memarg: the address expression with its offset, e.g. "l3 + 8"
+static av_jv av_jaddr_(av_jf *J, av_wrd *r)
+{
+    u32 al = (u32)av_wrdu_(r);
+    if (al & 0x40) { av_wrdu_(r); av_jbad_(J, "more than one memory"); }
+    u64 off = av_wrdu_(r);
+    av_jv a = av_jpop_(J);
+    if (!off) return a;
+    av_jv o = av_jatom_(av_jdec_(J->m, (i64)off), WT_I32);
+    av_jv x[2] = {a, o};
+    return av_jexpr_(J, WT_I32, 11, 0, "{0:11} + {1:12}", x, 2);
+}
+
+static void av_jload_(av_jf *J, av_wrd *r, u8 t, char const *get, b32 le)
+{
+    av_jv a = av_jaddr_(J, r);
+    av_buf b = {0};
+    av_putstr_(J->m, &b, S("dv."));
+    av_putstr_(J->m, &b, av_cstr_(get));
+    av_putstr_(J->m, &b, S("({0:1}"));
+    if (le) av_putstr_(J->m, &b, S(", true"));
+    av_put1_(J->m, &b, ')');
+    av_jv v = av_jexpr_(J, t, JP_CALL, JV_MEM | JV_TRAP, (char const *)av_bufstr_(J->m, &b).data, &a, 1);
+    av_jpush_(J, v);
+}
+
+// i64 loads: lo from get (its high half: hexpr of the low temporary, or a
+// second load for i64.load)
+static void av_jload64_(av_jf *J, av_wrd *r, char const *get, b32 le, char const *hexpr)
+{
+    av_jv a = av_jasatom_(J, av_jaddr_(J, r));
+    av_buf b = {0};
+    av_putstr_(J->m, &b, S("dv."));
+    av_putstr_(J->m, &b, av_cstr_(get));
+    av_put1_(J->m, &b, '(');
+    av_putstr_(J->m, &b, a.s);
+    if (le) av_putstr_(J->m, &b, S(", true"));
+    av_put1_(J->m, &b, ')');
+    av_jv lo = av_jatom_(av_bufstr_(J->m, &b), WT_I32);
+    lo.prec = JP_CALL;
+    if (hexpr) { av_jpush_(J, av_ji64_(J, lo, hexpr, S(""))); return; }
+    av_buf h = {0};
+    av_putstr_(J->m, &h, S("dv.getInt32("));
+    av_putstr_(J->m, &h, a.s);
+    av_putstr_(J->m, &h, S(" + 4, true)"));
+    av_jpush_(J, av_ji64_(J, lo, 0, av_bufstr_(J->m, &h)));
+}
+
+static void av_jstore_(av_jf *J, av_wrd *r, char const *set, b32 le, i32 half)
+{
+    av_jv v = av_jpop_(J);
+    av_jv a = av_jaddr_(J, r);
+    av_jspill_(J, -1, JV_MEM);
+    if (half == 2) a = av_jasatom_(J, a);
+    av_buf b = {0};
+    av_putstr_(J->m, &b, S("dv."));
+    av_putstr_(J->m, &b, av_cstr_(set));
+    av_put1_(J->m, &b, '(');
+    av_jopnd_(J, &b, &a, 1);
+    av_putstr_(J->m, &b, S(", "));
+    if (v.t == WT_I64) av_putstr_(J->m, &b, v.s);
+    else av_jopnd_(J, &b, &v, 1);
+    if (le) av_putstr_(J->m, &b, S(", true"));
+    av_putstr_(J->m, &b, S(");"));
+    if (half == 2) {   // i64.store: the high half too
+        av_putstr_(J->m, &b, S(" dv.setInt32("));
+        av_putstr_(J->m, &b, a.s);
+        av_putstr_(J->m, &b, S(" + 4, "));
+        av_putstr_(J->m, &b, v.h);
+        av_putstr_(J->m, &b, S(", true);"));
+    }
+    av_jstmt_(J, av_bufstr_(J->m, &b));
+}
+
+// call (or call_indirect: idx the table index, ty the type) of function
+// fn; tail: a return after it
+static void av_jcall_(av_jf *J, i32 fn, i32 ty, b32 indirect, b32 tail)
+{
+    av_jm *M = J->M;
+    av_jtype *t = &M->types[ty];
+    av_jv idx = av_jatom_(S(""), WT_I32);
+    if (indirect) idx = av_jpop_(J);
+    if (J->nst - t->np < J->fr[J->nfr - 1].height) { av_jbad_(J, "too few arguments (a bad module)"); return; }
+    av_jv *a = &J->st[J->nst - t->np];
+    J->nst -= t->np;
+    if (indirect) idx = av_jasatom_(J, idx);
+    for (i32 i = 0; i < t->np; i++) if (a[i].t == WT_I64) a[i] = av_jasatom_(J, a[i]);
+    av_jspill_(J, -1, JV_MEM | JV_GLOB);
+    if (t->nr > 1) { av_jbad_(J, "multiple results (multi-value)"); return; }
+    av_buf b = {0};
+    if (indirect) {
+        av_jhelper_(J, JH_CT);
+        av_putstr_(J->m, &b, S("ct("));
+        av_putstr_(J->m, &b, idx.s);
+        av_putstr_(J->m, &b, S(", "));
+        av_putdec_(J->m, &b, M->canon[ty]);
+        av_putstr_(J->m, &b, S(")("));
+    } else {
+        av_putstr_(J->m, &b, M->fid[fn]);
+        av_put1_(J->m, &b, '(');
+    }
+    for (i32 i = 0; i < t->np; i++) {
+        if (i) av_putstr_(J->m, &b, S(", "));
+        av_jopnd_(J, &b, &a[i], 1);
+        if (a[i].t == WT_I64) { av_putstr_(J->m, &b, S(", ")); av_putstr_(J->m, &b, a[i].h); }
+    }
+    av_put1_(J->m, &b, ')');
+    av_jv c = av_jatom_(av_bufstr_(J->m, &b), t->nr ? t->p[t->np] : 0);
+    c.prec = JP_CALL;
+    if (tail) {   // no tail calls in JavaScript: a call, then return
+        av_buf s = {0};
+        if (t->nr && t->p[t->np] == WT_I64) {
+            av_jpush_(J, av_ji64_(J, c, 0, S("")));
+            av_jbranch_(J, J->nfr - 1, 0);
+        } else {
+            av_putstr_(J->m, &s, S("return "));
+            av_putstr_(J->m, &s, c.s);
+            av_put1_(J->m, &s, ';');
+            av_jstmt_(J, av_bufstr_(J->m, &s));
+        }
+        J->dead = 1;
+        return;
+    }
+    if (!t->nr) {
+        av_buf s = {0};
+        av_putstr_(J->m, &s, c.s);
+        av_put1_(J->m, &s, ';');
+        av_jstmt_(J, av_bufstr_(J->m, &s));
+    } else if (t->p[t->np] == WT_I64) {
+        av_jpush_(J, av_ji64_(J, c, 0, S("")));
+    } else {
+        av_jpush_(J, av_jtotemp_(J, c));
+    }
+}
+
+static u64 av_jrd64_(av_wrd *r, i32 n)
+{
+    u64 v = 0;
+    if (r->k + n > r->n) { r->bad = 1; return 0; }
+    for (i32 i = 0; i < n; i++) v |= (u64)r->p[r->k + i] << (8 * i);
+    r->k += n;
+    return v;
+}
+
+static av_jv av_jfconst_(av_jf *J, u64 bits, u8 t)
+{
+    av_buf b = {0};
+    if ((bits & 0x7ff0000000000000u) == 0x7ff0000000000000u && (bits & 0xfffffffffffffu) && bits != 0x7ff8000000000000u) {
+        // a NaN with a payload or sign: from its bits
+        av_jhelper_(J, JH_BITSF64);
+        av_putstr_(J->m, &b, S("bitsf64("));
+        av_putdec_(J->m, &b, (i32)(u32)bits);
+        av_putstr_(J->m, &b, S(", "));
+        av_putdec_(J->m, &b, (i32)(u32)(bits >> 32));
+        av_put1_(J->m, &b, ')');
+        av_jv v = av_jatom_(av_bufstr_(J->m, &b), t);
+        v.prec = JP_CALL;
+        v.stable = 1;
+        return v;
+    }
+    av_jnum_(J->m, &b, bits);
+    av_jv v = av_jatom_(av_bufstr_(J->m, &b), t);
+    if (b.data[0] == '-') v.prec = JP_UNARY;
+    v.stable = 1;
+    return v;
+}
+
+static av_jv av_jiconst_(av_jf *J, i64 x)
+{
+    av_jv v = av_jatom_(av_jdec_(J->m, (i32)x), WT_I32);
+    if ((i32)x < 0) v.prec = JP_UNARY;
+    v.stable = 1;
+    return v;
+}
+
+// One function's body: J->b.
+static void av_jbody_(av_jf *J)
+{
+    av_jm *M = J->M;
+    av_module *m = J->m;
+    i32 k = J->fi - M->nimp;
+    av_wrd r = {M->p, M->fend[k], M->fbody[k], 0};
+    iz body0 = M->fbody[k];
+    av_jtype *ft = &M->types[M->ftype[J->fi]];
+    // locals: parameters, then the declared ones
+    u64 nruns = av_wrdu_(&r);
+    i32 nloc = ft->np;
+    u8 *lt = NEW(m, ft->np + 1, u8);
+    for (i32 i = 0; i < ft->np; i++) lt[i] = ft->p[i];
+    for (u64 i = 0; i < nruns && !r.bad; i++) {
+        u64 c = av_wrdu_(&r);
+        u8 t = av_wrd1_(&r);
+        if (c > 50000 || nloc + (i64)c > 100000) { r.bad = 1; break; }
+        u8 *nl = NEW(m, nloc + (iz)c + 1, u8);
+        av_cpy_(nl, lt, nloc);
+        for (u64 j = 0; j < c; j++) nl[nloc + (i32)j] = t;
+        lt = nl;
+        nloc += (i32)c;
+    }
+    J->lt = lt;
+    J->nlocal = nloc;
+    for (i32 i = 0; i < nloc; i++) {
+        u8 t = lt[i];
+        if (t != WT_I32 && t != WT_I64 && t != WT_F32 && t != WT_F64 && t != 0x69) av_jbad_(J, "a local of a reference type");
+    }
+    av_jopen_(J, 4, ft->nr, ft->p + ft->np);
+    if (ft->nr > 1) av_jbad_(J, "multiple results (multi-value)");
+    J->indent = 0;
+    while (r.k < r.n && !r.bad && !J->err) {
+        iz at = r.k - body0;
+        // the source location of the code from here
+        while (J->nrows > 0 && J->rowat <= at) {
+            J->rowfile = (i32)av_wrdu_(&J->rows);
+            J->rowline = (i32)av_wrdu_(&J->rows);
+            J->rowcol = (i32)av_wrdu_(&J->rows);
+            J->nrows--;
+            J->rowat = J->nrows > 0 ? (i32)av_wrdu_(&J->rows) : 0x7fffffff;
+        }
+        if (J->rowline && !J->sline) { J->sfile = J->rowfile; J->sline = J->rowline; J->scol = J->rowcol; }
+        J->erroff = r.k;
+        u8 op = av_wrd1_(&r);
+        if (J->dead) {   // skip to the else or end that ends it, reading immediates
+            if (op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1f) {
+                J->deadnest++;
+                u8 const *res;
+                av_jblocktype_(J, &r, &res);
+                if (op == 0x1f) {
+                    u64 n = av_wrdu_(&r);
+                    for (u64 i = 0; i < n && !r.bad; i++) { u8 c = av_wrd1_(&r); if (c < 2) av_wrdu_(&r); av_wrdu_(&r); }
+                }
+                continue;
+            }
+            if (J->deadnest && (op == 0x0b)) { J->deadnest--; continue; }
+            if (J->deadnest && op == 0x05) continue;
+            if (op != 0x0b && op != 0x05) {
+                // immediates of everything else
+                switch (op) {
+                case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
+                case 0x08: case 0x25: case 0x26: case 0x3f: case 0x40: case 0xd2: case 0xd0:
+                    av_wrdu_(&r); break;
+                case 0x11: case 0x13: av_wrdu_(&r); av_wrdu_(&r); break;
+                case 0x0e: { u64 n = av_wrdu_(&r); for (u64 i = 0; i <= n && !r.bad; i++) av_wrdu_(&r); } break;
+                case 0x1c: { u64 n = av_wrdu_(&r); r.k += (iz)n; } break;
+                case 0x41: case 0x42: av_wrds_(&r); break;
+                case 0x43: r.k += 4; break;
+                case 0x44: r.k += 8; break;
+                case 0xfc: {
+                    u64 s = av_wrdu_(&r);
+                    if (s == 8) { av_wrdu_(&r); av_wrd1_(&r); }
+                    else if (s == 9) av_wrdu_(&r);
+                    else if (s == 10) { av_wrd1_(&r); av_wrd1_(&r); }
+                    else if (s == 11) av_wrd1_(&r);
+                    else if (s > 7) av_jbad_(J, "table instructions");
+                } break;
+                default:
+                    if (op >= 0x28 && op <= 0x3e) { u32 al = (u32)av_wrdu_(&r); if (al & 0x40) av_wrdu_(&r); av_wrdu_(&r); }
+                    else if (op == 0xfd || op == 0xfe || op == 0xfb) av_jbad_(J, op == 0xfd ? "SIMD (vector) instructions" : op == 0xfe ? "atomic instructions (threads)" : "GC instructions");
+                }
+                continue;
+            }
+        }
+        switch (op) {
+        case 0x00:   // unreachable
+            av_jhelper_(J, JH_TRAP);
+            av_jstmt_(J, S("trap(\"unreachable\");"));
+            J->dead = 1;
+            break;
+        case 0x01: break;
+        case 0x02: case 0x03: case 0x04: {   // block, loop, if
+            u8 const *res;
+            i32 nr = av_jblocktype_(J, &r, &res);
+            av_jv c = av_jatom_(S("0"), WT_I32);
+            if (op == 0x04) c = av_jpop_(J);
+            av_jsettle_(J);   // pending values: assigned before the block
+            av_jfr *f = av_jopen_(J, op == 0x02 ? 0 : op == 0x03 ? 1 : 2, nr, res);
+            av_jbol_(J);
+            av_jlabel_(J, f->label);
+            if (op == 0x02) av_jput_(J, "{");
+            else if (op == 0x03) av_jput_(J, "for (;;) {");
+            else {
+                av_jput_(J, "if (");
+                av_jopnd_(J, &J->b, &c, -1);
+                av_jput_(J, ") {");
+            }
+            av_jeol_(J);
+            J->indent++;
+        } break;
+        case 0x1f: {   // try_table: a try; its catches branch out of the catch
+            u8 const *res;
+            i32 nr = av_jblocktype_(J, &r, &res);
+            u64 nc = av_wrdu_(&r);
+            if (nc > (u64)(r.n - r.k)) { r.bad = 1; break; }
+            u8 *ck = NEW(m, (iz)nc + 1, u8);
+            i32 *ctag = NEW(m, (iz)nc + 1, i32), *clab = NEW(m, (iz)nc + 1, i32);
+            for (u64 i = 0; i < nc && !r.bad; i++) {
+                ck[i] = av_wrd1_(&r);
+                ctag[i] = ck[i] < 2 ? (i32)av_wrdu_(&r) : -1;
+                clab[i] = (i32)av_wrdu_(&r);
+            }
+            av_jsettle_(J);
+            // the catches, in terms of the frames outside: the payload (the
+            // tag's values, the exception for catch_ref) to the target's
+            // temporaries, then out to it
+            av_buf cb = {0};
+            i32 ind = 8 + 2 * ((J->indent < 39 ? J->indent : 39) + 1);
+            for (u64 i = 0; i < nc; i++) {
+                i32 d = clab[i];
+                if (d < 0 || d >= J->nfr) { av_jbad_(J, "a catch to no block"); break; }
+                av_jfr *t = &J->fr[J->nfr - 1 - d];
+                i32 np = 0;
+                u8 const *pt = 0;
+                if (ctag[i] >= 0) {
+                    if (ctag[i] >= M->ntag) { av_jbad_(J, "a catch of no tag"); break; }
+                    av_jtype *tt = &M->types[M->tagtype[ctag[i]]];
+                    np = tt->np;
+                    pt = tt->p;
+                }
+                b32 ref = ck[i] == 1 || ck[i] == 3;
+                if (t->kind == 1 || t->kind == 4 || t->nres != np + ref) { av_jbad_(J, "a catch's values do not fit its block"); break; }
+                for (i32 j = 0; j < ind; j++) av_put1_(m, &cb, ' ');
+                if (ctag[i] >= 0) {
+                    av_putstr_(m, &cb, S("if (e instanceof Exception && e.tag === tag"));
+                    av_putdec_(m, &cb, ctag[i]);
+                    av_putstr_(m, &cb, S(") { "));
+                } else {
+                    av_putstr_(m, &cb, S("if (e instanceof Exception) { "));
+                }
+                i32 slot = 0;
+                for (i32 j = 0; j < np + ref; j++) {
+                    av_put1_(m, &cb, 't');
+                    av_putdec_(m, &cb, t->rv[j]);
+                    if (j == np) { av_putstr_(m, &cb, S(" = e; ")); continue; }
+                    av_putstr_(m, &cb, S(" = e.args["));
+                    av_putdec_(m, &cb, slot++);
+                    av_putstr_(m, &cb, S("]; "));
+                    if (pt[j] == WT_I64) {
+                        av_put1_(m, &cb, 't');
+                        av_putdec_(m, &cb, t->rv[j] + 1);
+                        av_putstr_(m, &cb, S(" = e.args["));
+                        av_putdec_(m, &cb, slot++);
+                        av_putstr_(m, &cb, S("]; "));
+                    }
+                }
+                av_putstr_(m, &cb, S("break L"));
+                av_putdec_(m, &cb, t->label);
+                av_putstr_(m, &cb, S("; }\n"));
+                t->reached = 1;
+                J->used[t->label] = 1;
+            }
+            av_jfr *f = av_jopen_(J, 3, nr, res);
+            f->catches = av_jsave_(m, &cb);
+            av_jbol_(J);
+            av_jlabel_(J, f->label);
+            av_jput_(J, "try {");
+            av_jeol_(J);
+            J->indent++;
+        } break;
+        case 0x05: {   // else
+            av_jfr *f = &J->fr[J->nfr - 1];
+            if (f->kind != 2 || f->haselse) { av_jbad_(J, "else without if"); break; }
+            if (!J->dead) av_jresults_(J, f, 0);
+            f->thenlive = !J->dead;
+            J->nst = f->height;
+            J->dead = !f->live0;
+            f->haselse = 1;
+            J->indent--;
+            av_jbol_(J);
+            av_jput_(J, "} else {");
+            av_jeol_(J);
+            J->indent++;
+        } break;
+        case 0x0b: {   // end
+            av_jfr *f = &J->fr[J->nfr - 1];
+            b32 live = !J->dead;
+            if (f->kind == 4) {
+                if (live && f->nres) av_jresults_(J, f, 0);
+                J->nfr--;
+                if (r.k != r.n) av_jbad_(J, "code after the function's end");
+                break;
+            }
+            if (live) av_jresults_(J, f, 0);
+            if (live && f->kind == 1) {   // a loop's end: out of it
+                av_jbol_(J);
+                av_jput_(J, "break L");
+                av_putdec_(m, &J->b, f->label);
+                av_jput_(J, ";");
+                av_jeol_(J);
+                J->used[f->label] = 1;
+            }
+            b32 after = live || f->reached;
+            if (f->kind == 1) after = live;
+            if (f->kind == 2) after = live || f->reached || (f->haselse ? f->thenlive : f->live0);
+            J->indent--;
+            av_jbol_(J);
+            av_jput_(J, "}");
+            if (f->kind == 3) {   // the catches
+                av_jput_(J, " catch (e) {");
+                av_jeol_(J);
+                av_jputs_(J, f->catches);
+                for (iz i = 0; i < f->catches.len; i++) if (f->catches.data[i] == '\n') J->line++;
+                J->indent++;
+                av_jbol_(J);
+                av_jput_(J, "throw e;");
+                av_jeol_(J);
+                J->indent--;
+                av_jbol_(J);
+                av_jput_(J, "}");
+            }
+            av_jeol_(J);
+            J->nst = f->height;
+            J->nfr--;
+            J->dead = !after;
+            if (after) {
+                for (i32 i = 0; i < f->nres; i++) {
+                    av_jv v = av_jatom_(av_jtname_(J, f->rv[i]), f->res[i]);
+                    if (f->res[i] == WT_I64) v.h = av_jtname_(J, f->rv[i] + 1);
+                    v.stable = 1;
+                    av_jpush_(J, v);
+                }
+            }
+        } break;
+        case 0x08: {   // throw
+            u64 tg = av_wrdu_(&r);
+            if (tg >= (u64)M->ntag) { av_jbad_(J, "throw of no tag"); break; }
+            av_jtype *tt = &M->types[M->tagtype[tg]];
+            if (J->nst - tt->np < J->fr[J->nfr - 1].height) { av_jbad_(J, "too few values for throw"); break; }
+            av_jv *a = &J->st[J->nst - tt->np];
+            J->nst -= tt->np;
+            av_jspill_(J, -1, JV_MEM | JV_GLOB);
+            av_buf b = {0};
+            av_putstr_(m, &b, S("throw new Exception(tag"));
+            av_putdec_(m, &b, (i32)tg);
+            av_putstr_(m, &b, S(", ["));
+            for (i32 i = 0; i < tt->np; i++) {
+                if (i) av_putstr_(m, &b, S(", "));
+                av_jopnd_(J, &b, &a[i], 1);
+                if (a[i].t == WT_I64) { av_putstr_(m, &b, S(", ")); av_putstr_(m, &b, a[i].h); }
+            }
+            av_putstr_(m, &b, S("]);"));
+            av_jstmt_(J, av_bufstr_(m, &b));
+            J->dead = 1;
+        } break;
+        case 0x0a: {   // throw_ref
+            av_jv e = av_jpop_(J);
+            av_jspill_(J, -1, JV_MEM | JV_GLOB);
+            av_buf b = {0};
+            av_putstr_(m, &b, S("throw "));
+            av_putstr_(m, &b, e.s);
+            av_put1_(m, &b, ';');
+            av_jstmt_(J, av_bufstr_(m, &b));
+            J->dead = 1;
+        } break;
+        case 0x0c:   // br
+            av_jspill_(J, -1, JV_MEM | JV_GLOB);
+            av_jbranch_(J, (i32)av_wrdu_(&r), 0);
+            J->dead = 1;
+            break;
+        case 0x0d: {   // br_if
+            i32 d = (i32)av_wrdu_(&r);
+            av_jv c = av_jpop_(J);
+            av_jsettle_(J);
+            av_jbol_(J);
+            av_jput_(J, "if (");
+            av_jopnd_(J, &J->b, &c, -1);
+            av_jput_(J, ") {");
+            av_jeol_(J);
+            J->indent++;
+            av_jbranch_(J, d, 1);
+            J->indent--;
+            av_jbol_(J);
+            av_jput_(J, "}");
+            av_jeol_(J);
+        } break;
+        case 0x0e: {   // br_table: a switch
+            u64 n = av_wrdu_(&r);
+            if (n > (u64)(r.n - r.k)) { r.bad = 1; break; }
+            i32 *tg = NEW(m, (iz)n + 1, i32);
+            for (u64 i = 0; i <= n && !r.bad; i++) tg[i] = (i32)av_wrdu_(&r);
+            av_jv c = av_jpop_(J);
+            av_jsettle_(J);
+            av_jbol_(J);
+            av_jput_(J, "switch (");
+            av_jopnd_(J, &J->b, &c, 0);
+            av_jput_(J, ") {");
+            av_jeol_(J);
+            u8 *done = NEW(m, (iz)n + 1, u8);
+            for (u64 i = 0; i < n; i++) {   // cases with the same target together
+                if (done[i] || tg[i] == tg[n]) continue;
+                av_jbol_(J);
+                for (u64 j = i; j < n; j++) {
+                    if (tg[j] != tg[i]) continue;
+                    done[j] = 1;
+                    av_jput_(J, j > i ? " case " : "case ");
+                    av_putdec_(m, &J->b, (i64)j);
+                    av_jput_(J, ":");
+                }
+                av_jeol_(J);
+                J->indent++;
+                av_jbranch_(J, tg[i], 1);
+                J->indent--;
+            }
+            av_jbol_(J);
+            av_jput_(J, "default:");
+            av_jeol_(J);
+            J->indent++;
+            av_jbranch_(J, tg[n], 1);
+            J->indent--;
+            av_jbol_(J);
+            av_jput_(J, "}");
+            av_jeol_(J);
+            J->dead = 1;
+        } break;
+        case 0x0f:   // return
+            av_jspill_(J, -1, JV_MEM | JV_GLOB);
+            av_jbranch_(J, J->nfr - 1, 0);
+            J->dead = 1;
+            break;
+        case 0x10: case 0x12: {   // call, return_call
+            u64 fn = av_wrdu_(&r);
+            if (fn >= (u64)M->nfn) { av_jbad_(J, "a call of no function"); break; }
+            av_jcall_(J, (i32)fn, M->ftype[fn], 0, op == 0x12);
+        } break;
+        case 0x11: case 0x13: {   // call_indirect, return_call_indirect
+            u64 ty = av_wrdu_(&r), tb = av_wrdu_(&r);
+            if (tb || ty >= (u64)M->ntypes) { av_jbad_(J, "call_indirect: a table besides the function table"); break; }
+            av_jcall_(J, -1, (i32)ty, 1, op == 0x13);
+        } break;
+        case 0x1a: {   // drop: what may trap or has to happen still happens
+            av_jv v = av_jpop_(J);
+            if (v.fl & JV_TRAP) {
+                av_buf b = {0};
+                av_jopnd_(J, &b, &v, 1);
+                av_put1_(m, &b, ';');
+                av_jstmt_(J, av_bufstr_(m, &b));
+            }
+        } break;
+        case 0x1b: case 0x1c: {   // select
+            if (op == 0x1c) { u64 n = av_wrdu_(&r); r.k += (iz)n; }
+            av_jv c = av_jpop_(J), b2 = av_jpop_(J), a1 = av_jpop_(J);
+            if (a1.t == WT_I64) {
+                c = av_jasatom_(J, c);
+                av_jv x[3] = {a1, b2, c};
+                av_jv lo = av_jexpr_(J, WT_I32, 2, 0, "{2:c3} ? {0:3} : {1:2}", x, 3);
+                av_jv hx[3] = {av_jatom_(a1.h, WT_I32), av_jatom_(b2.h, WT_I32), c};
+                av_jv hi = av_jexpr_(J, WT_I32, 2, 0, "{2:c3} ? {0:3} : {1:2}", hx, 3);
+                i32 k = av_jtemp_(J, WT_I64);
+                av_jv v = av_jatom_(av_jtname_(J, k), WT_I64);
+                v.stable = 1;
+                v.h = av_jtname_(J, k + 1);
+                av_jassign_(J, v.s, S(""), &lo);
+                av_jassign_(J, v.h, S(""), &hi);
+                av_jpush_(J, v);
+            } else {
+                av_jv x[3] = {a1, b2, c};
+                av_jpush_(J, av_jexpr_(J, a1.t, 2, 0, "{2:c3} ? {0:3} : {1:2}", x, 3));
+                // (a condition of a lower precedence than ?'s operand: parenthesized)
+            }
+        } break;
+        case 0x20: {   // local.get
+            u64 l = av_wrdu_(&r);
+            if (l >= (u64)J->nlocal) { av_jbad_(J, "no such local"); break; }
+            av_jv v = av_jatom_(av_jlname_(J, (i32)l, 0), J->lt[l]);
+            if (v.t == WT_I64) v.h = av_jlname_(J, (i32)l, 1);
+            v.nl = 1;
+            v.l[0] = (i32)l;
+            av_jpush_(J, v);
+        } break;
+        case 0x21: case 0x22: {   // local.set, local.tee
+            u64 l = av_wrdu_(&r);
+            if (l >= (u64)J->nlocal) { av_jbad_(J, "no such local"); break; }
+            av_jv v = av_jpop_(J);
+            av_jspill_(J, (i32)l, 0);
+            av_jassign_(J, av_jlname_(J, (i32)l, 0), av_jlname_(J, (i32)l, 1), &v);
+            if (op == 0x22) {
+                av_jv x = av_jatom_(av_jlname_(J, (i32)l, 0), J->lt[l]);
+                if (x.t == WT_I64) x.h = av_jlname_(J, (i32)l, 1);
+                x.nl = 1;
+                x.l[0] = (i32)l;
+                av_jpush_(J, x);
+            }
+        } break;
+        case 0x23: {   // global.get
+            u64 g = av_wrdu_(&r);
+            if (g >= (u64)M->nglob) { av_jbad_(J, "no such global"); break; }
+            av_buf b = {0};
+            av_putstr_(m, &b, S("g"));
+            av_putdec_(m, &b, (i64)g);
+            av_jv v = av_jatom_(av_bufstr_(m, &b), M->gtype[g]);
+            if (v.t == WT_I64) {
+                av_buf h = {0};
+                av_putstr_(m, &h, S("gh"));
+                av_putdec_(m, &h, (i64)g);
+                v.h = av_bufstr_(m, &h);
+            }
+            if (M->gmut[g]) v.fl = JV_GLOB;
+            av_jpush_(J, v);
+        } break;
+        case 0x24: {   // global.set
+            u64 g = av_wrdu_(&r);
+            if (g >= (u64)M->nglob) { av_jbad_(J, "no such global"); break; }
+            av_jv v = av_jpop_(J);
+            av_jspill_(J, -1, JV_GLOB);
+            av_buf b = {0}, h = {0};
+            av_putstr_(m, &b, S("g"));
+            av_putdec_(m, &b, (i64)g);
+            av_putstr_(m, &h, S("gh"));
+            av_putdec_(m, &h, (i64)g);
+            av_jassign_(J, av_bufstr_(m, &b), av_bufstr_(m, &h), &v);
+        } break;
+        case 0x28: av_jload_(J, &r, WT_I32, "getInt32", 1); break;
+        case 0x29: av_jload64_(J, &r, "getInt32", 1, 0); break;
+        case 0x2a: av_jload_(J, &r, WT_F32, "getFloat32", 1); break;
+        case 0x2b: av_jload_(J, &r, WT_F64, "getFloat64", 1); break;
+        case 0x2c: av_jload_(J, &r, WT_I32, "getInt8", 0); break;
+        case 0x2d: av_jload_(J, &r, WT_I32, "getUint8", 0); break;
+        case 0x2e: av_jload_(J, &r, WT_I32, "getInt16", 1); break;
+        case 0x2f: av_jload_(J, &r, WT_I32, "getUint16", 1); break;
+        case 0x30: av_jload64_(J, &r, "getInt8", 0, "$ >> 31"); break;
+        case 0x31: av_jload64_(J, &r, "getUint8", 0, "0"); break;
+        case 0x32: av_jload64_(J, &r, "getInt16", 1, "$ >> 31"); break;
+        case 0x33: av_jload64_(J, &r, "getUint16", 1, "0"); break;
+        case 0x34: av_jload64_(J, &r, "getInt32", 1, "$ >> 31"); break;
+        case 0x35: av_jload64_(J, &r, "getInt32", 1, "0"); break;
+        case 0x36: av_jstore_(J, &r, "setInt32", 1, 0); break;
+        case 0x37: av_jstore_(J, &r, "setInt32", 1, 2); break;
+        case 0x38: av_jstore_(J, &r, "setFloat32", 1, 0); break;
+        case 0x39: av_jstore_(J, &r, "setFloat64", 1, 0); break;
+        case 0x3a: case 0x3c: av_jstore_(J, &r, "setInt8", 0, 0); break;
+        case 0x3b: case 0x3d: av_jstore_(J, &r, "setInt16", 1, 0); break;
+        case 0x3e: av_jstore_(J, &r, "setInt32", 1, 0); break;
+        case 0x3f:   // memory.size
+            if (av_wrdu_(&r)) av_jbad_(J, "more than one memory");
+            av_jhelper_(J, JH_MSIZE);
+            { av_jv v = av_jatom_(S("msize()"), WT_I32); v.prec = JP_CALL; v.fl = JV_MEM; av_jpush_(J, v); }
+            break;
+        case 0x40: {   // memory.grow
+            if (av_wrdu_(&r)) av_jbad_(J, "more than one memory");
+            av_jhelper_(J, JH_MGROW);
+            av_jv n = av_jpop_(J);
+            av_jspill_(J, -1, JV_MEM);
+            av_jv v = av_jexpr_(J, WT_I32, JP_CALL, 0, "mgrow({0:1})", &n, 1);
+            av_jpush_(J, av_jtotemp_(J, v));
+        } break;
+        case 0x41: av_jpush_(J, av_jiconst_(J, av_wrds_(&r))); break;
+        case 0x42: {
+            i64 x = av_wrds_(&r);
+            av_jv v = av_jiconst_(J, (i32)x);
+            av_jv h = av_jiconst_(J, (i32)(x >> 32));
+            v.t = WT_I64;
+            if (v.prec != JP_ATOM || h.prec != JP_ATOM) {   // halves are atoms: negative ones parenthesized
+                av_buf b = {0};
+                if (v.prec != JP_ATOM) { av_put1_(m, &b, '('); av_putstr_(m, &b, v.s); av_put1_(m, &b, ')'); v.s = av_jsave_(m, &b); }
+                b.len = 0;
+                if (h.prec != JP_ATOM) { av_put1_(m, &b, '('); av_putstr_(m, &b, h.s); av_put1_(m, &b, ')'); h.s = av_jsave_(m, &b); }
+                v.prec = JP_ATOM;
+            }
+            v.h = h.s;
+            av_jpush_(J, v);
+        } break;
+        case 0x43: {
+            u32 x = (u32)av_jrd64_(&r, 4);
+            // the f32 as a double: sign, exponent rebased, fraction
+            u64 s = (u64)(x >> 31) << 63, e = x >> 23 & 0xff, fr = x & 0x7fffff, bits;
+            if (e == 0xff) bits = s | 0x7ff0000000000000u | fr << 29;
+            else if (e) bits = s | (e - 127 + 1023) << 52 | fr << 29;
+            else if (!fr) bits = s;
+            else {   // subnormal: normalized as a double
+                i32 sh = 0;
+                while (!(fr & 0x800000)) { fr <<= 1; sh++; }
+                bits = s | (u64)(1023 - 126 - sh) << 52 | (fr & 0x7fffff) << 29;
+            }
+            if (e == 0xff && fr && fr != 0x400000) {   // a NaN payload: from the bits
+                av_jhelper_(J, JH_BITSF32);
+                av_buf b = {0};
+                av_putstr_(m, &b, S("bitsf32("));
+                av_putdec_(m, &b, (i32)x);
+                av_put1_(m, &b, ')');
+                av_jv v = av_jatom_(av_bufstr_(m, &b), WT_F32);
+                v.prec = JP_CALL;
+                av_jpush_(J, v);
+            } else {
+                av_jpush_(J, av_jfconst_(J, bits, WT_F32));
+            }
+        } break;
+        case 0x44: av_jpush_(J, av_jfconst_(J, av_jrd64_(&r, 8), WT_F64)); break;
+        // i32
+        case 0x45: av_jop_(J, 1, WT_I32, JP_UNARY, JV_BOOL, "!{0:c14}"); break;
+        case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d: case 0x4e: case 0x4f:
+            av_jop_(J, 2, WT_I32, op <= 0x47 ? 8 : 9, JV_BOOL, av_jcmp32_[op - 0x46]);
+            break;
+        case 0x50: {   // i64.eqz
+            av_jv a = av_jpop_(J);
+            av_jpush_(J, av_jexpr_(J, WT_I32, JP_UNARY, JV_BOOL, "!({0:20} | {0:h})", &a, 1));
+        } break;
+        case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5a:
+            av_jop_(J, 2, WT_I32, op == 0x51 ? 4 : 3, JV_BOOL, av_jcmp64_[op - 0x51]);
+            break;
+        case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0x60:
+            av_jop_(J, 2, WT_I32, op <= 0x5c ? 8 : 9, JV_BOOL, av_jcmpf_[op - 0x5b]);
+            break;
+        case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:
+            av_jop_(J, 2, WT_I32, op <= 0x62 ? 8 : 9, JV_BOOL, av_jcmpf_[op - 0x61]);
+            break;
+        case 0x67: av_jop_(J, 1, WT_I32, JP_CALL, 0, "Math.clz32({0:1})"); break;
+        case 0x68: av_jcall1_(J, 1, WT_I32, JH_CTZ, "ctz", 0); break;
+        case 0x69: av_jcall1_(J, 1, WT_I32, JH_POPCNT, "popcnt", 0); break;
+        case 0x6a: case 0x6b: {   // add, sub: a negative constant the other way
+            av_jv b2 = av_jpop_(J), a1 = av_jpop_(J);
+            av_jv x[2] = {a1, b2};
+            b32 neg = b2.prec == JP_UNARY && b2.s.data[0] == '-' && b2.s.len > 1 && b2.s.data[1] >= '0' && b2.s.data[1] <= '9'
+                      && !av_eq_(b2.s, S("-2147483648"));
+            if (neg) x[1].s = (av_str){b2.s.data + 1, b2.s.len - 1}, x[1].prec = JP_ATOM;
+            b32 sub = (op == 0x6b) != neg;
+            av_jpush_(J, av_jexpr_(J, WT_I32, 5, 0, sub ? "{0:11} - {1:12} | 0" : "{0:11} + {1:12} | 0", x, 2));
+        } break;
+        case 0x6c: av_jop_(J, 2, WT_I32, JP_CALL, 0, "Math.imul({0:1}, {1:1})"); break;
+        case 0x6d: case 0x6e: case 0x6f: case 0x70: {   // div, rem: a constant divisor inline
+            av_jv b2 = J->nst ? J->st[J->nst - 1] : av_jatom_(S(""), 0);
+            b32 c = b2.prec == JP_ATOM && b2.s.len && b2.s.data[0] >= '1' && b2.s.data[0] <= '9';
+            if (b2.prec == JP_UNARY && b2.s.len > 1 && b2.s.data[0] == '-' && b2.s.data[1] >= '0' && b2.s.data[1] <= '9'
+                && !av_eq_(b2.s, S("-1"))) c = op == 0x6d || op == 0x6f;   // signed by a negative constant, not -1
+            if (c) {
+                static char const *const t[4] = {"{0:12} / {1:13} | 0", "({0:10} >>> 0) / ({1:10} >>> 0) | 0",
+                                                 "{0:12} % {1:13} | 0", "({0:10} >>> 0) % ({1:10} >>> 0) | 0"};
+                av_jop_(J, 2, WT_I32, 5, 0, t[op - 0x6d]);
+            } else {
+                static char const *const n[4] = {"divs", "divu", "rems", "remu"};
+                av_jhelper_(J, JH_TRAP);
+                av_jcall1_(J, 2, WT_I32, JH_DIVS + op - 0x6d, n[op - 0x6d], JV_TRAP);
+            }
+        } break;
+        case 0x71: av_jop_(J, 2, WT_I32, 7, 0, "{0:7} & {1:8}"); break;
+        case 0x72: av_jop_(J, 2, WT_I32, 5, 0, "{0:5} | {1:6}"); break;
+        case 0x73: av_jop_(J, 2, WT_I32, 6, 0, "{0:6} ^ {1:7}"); break;
+        case 0x74: av_jop_(J, 2, WT_I32, 10, 0, "{0:10} << {1:11}"); break;
+        case 0x75: av_jop_(J, 2, WT_I32, 10, 0, "{0:10} >> {1:11}"); break;
+        case 0x76: av_jop_(J, 2, WT_I32, 5, 0, "{0:10} >>> {1:11} | 0"); break;
+        case 0x77: av_jcall1_(J, 2, WT_I32, JH_ROTL, "rotl", 0); break;
+        case 0x78: av_jcall1_(J, 2, WT_I32, JH_ROTR, "rotr", 0); break;
+        // i64
+        case 0x79: av_jcall64_(J, "clz64", JH_CLZ64, 1, 0); break;
+        case 0x7a: av_jhelper_(J, JH_CTZ); av_jcall64_(J, "ctz64", JH_CTZ64, 1, 0); break;
+        case 0x7b: av_jhelper_(J, JH_POPCNT); av_jcall64_(J, "popcnt64", JH_POPCNT64, 1, 0); break;
+        case 0x7c: case 0x7d: {   // add, sub: inline, the carry from the low halves
+            av_jv b2 = av_jasatom_(J, av_jpop_(J)), a1 = av_jasatom_(J, av_jpop_(J));
+            av_jv x[2] = {a1, b2};
+            av_jv lo = av_jexpr_(J, WT_I32, 5, 0, op == 0x7c ? "{0:11} + {1:12} | 0" : "{0:11} - {1:12} | 0", x, 2);
+            i32 k = av_jtemp_(J, WT_I64);
+            av_jv v = av_jatom_(av_jtname_(J, k), WT_I64);
+                v.stable = 1;
+            v.h = av_jtname_(J, k + 1);
+            av_jassign_(J, v.s, S(""), &lo);
+            av_jv y[3] = {av_jatom_(a1.h, WT_I32), av_jatom_(b2.h, WT_I32), av_jatom_(op == 0x7c ? v.s : a1.s, WT_I32)};
+            av_jv y2 = av_jatom_(op == 0x7c ? a1.s : b2.s, WT_I32);
+            av_jv z[4] = {y[0], y[1], y[2], y2};
+            av_jv hi = av_jexpr_(J, WT_I32, 5, 0, op == 0x7c ? "{0:11} + {1:12} + (({2:10} >>> 0) < ({3:10} >>> 0)) | 0"
+                                                             : "{0:11} - {1:12} - (({2:10} >>> 0) < ({3:10} >>> 0)) | 0", z, 4);
+            av_jassign_(J, v.h, S(""), &hi);
+            av_jpush_(J, v);
+        } break;
+        case 0x7e: {   // mul: inline, as the helper mul64 does it
+            av_jv b2 = av_jasatom_(J, av_jpop_(J)), a1 = av_jasatom_(J, av_jpop_(J));
+            if (a1.h.len == 1 && a1.h.data[0] == '0' && a1.s.len && a1.s.data[0] >= '0' && a1.s.data[0] <= '9') {
+                av_jv x = a1;   // a constant second
+                a1 = b2;
+                b2 = x;
+            }
+            i32 t = av_jtemp_(J, WT_I64), p = av_jtemp_(J, WT_I64);   // p, p + 1: the cross products
+            av_jv v = av_jatom_(av_jtname_(J, t), WT_I64);
+            v.h = av_jtname_(J, t + 1);
+            v.stable = 1;
+            av_buf st = {0};
+            i32 c = -1;   // a constant below 65536: one product per half
+            if (b2.h.len == 1 && b2.h.data[0] == '0' && b2.s.len && b2.s.len < 6 && b2.s.data[0] >= '0' && b2.s.data[0] <= '9') {
+                c = 0;
+                for (iz i = 0; i < b2.s.len; i++) c = b2.s.data[i] >= '0' && b2.s.data[i] <= '9' && c >= 0 ? c * 10 + (b2.s.data[i] - '0') : -1;
+                if (c > 65535) c = -1;
+            }
+            if (c >= 0) {
+                av_fmt_(m, &st, "%S = ((%S >>> 16) * %d + ((%S & 65535) * %d >>> 16) >>> 16) + Math.imul(%S, %d) | 0;", v.h, a1.s, c, a1.s, c, a1.h, c);
+                av_jstmt_(J, av_bufstr_(m, &st));
+                st = (av_buf){0};
+                av_fmt_(m, &st, "%S = Math.imul(%S, %d);", v.s, a1.s, c);
+                av_jstmt_(J, av_bufstr_(m, &st));
+                av_jpush_(J, v);
+                break;
+            }
+            av_fmt_(m, &st, "t%d = (%S & 65535) * (%S >>> 16); t%d = (%S >>> 16) * (%S & 65535);", p, a1.s, b2.s, p + 1, a1.s, b2.s);
+            av_jstmt_(J, av_bufstr_(m, &st));
+            st = (av_buf){0};
+            av_fmt_(m, &st, "%S = (%S >>> 16) * (%S >>> 16) + (t%d >>> 16) + (t%d >>> 16) + (((%S & 65535) * (%S & 65535) >>> 16) + (t%d & 65535) + (t%d & 65535) >>> 16)",
+                    v.h, a1.s, b2.s, p, p + 1, a1.s, b2.s, p, p + 1);
+            av_fmt_(m, &st, " + Math.imul(%S, %S) + Math.imul(%S, %S) | 0;", a1.s, b2.h, a1.h, b2.s);
+            av_jstmt_(J, av_bufstr_(m, &st));
+            st = (av_buf){0};
+            av_fmt_(m, &st, "%S = Math.imul(%S, %S);", v.s, a1.s, b2.s);
+            av_jstmt_(J, av_bufstr_(m, &st));
+            av_jpush_(J, v);
+        } break;
+        case 0x7f: av_jhelper_(J, JH_TRAP); av_jhelper_(J, JH_BIG); av_jhelper_(J, JH_SPLIT); av_jcall64_(J, "divs64", JH_DIVS64, 2, 1); break;
+        case 0x80: av_jhelper_(J, JH_TRAP); av_jhelper_(J, JH_BIG); av_jhelper_(J, JH_SPLIT); av_jcall64_(J, "divu64", JH_DIVU64, 2, 1); break;
+        case 0x81: av_jhelper_(J, JH_TRAP); av_jhelper_(J, JH_BIG); av_jhelper_(J, JH_SPLIT); av_jcall64_(J, "rems64", JH_REMS64, 2, 1); break;
+        case 0x82: av_jhelper_(J, JH_TRAP); av_jhelper_(J, JH_BIG); av_jhelper_(J, JH_SPLIT); av_jcall64_(J, "remu64", JH_REMU64, 2, 1); break;
+        case 0x83: case 0x84: case 0x85: {   // and, or, xor: by halves
+            av_jv b2 = av_jasatom_(J, av_jpop_(J)), a1 = av_jasatom_(J, av_jpop_(J));
+            static char const *const t[3] = {"{0:7} & {1:8}", "{0:5} | {1:6}", "{0:6} ^ {1:7}"};
+            static u8 const pr[3] = {7, 5, 6};
+            av_jv x[2] = {a1, b2};
+            av_jv lo = av_jexpr_(J, WT_I32, pr[op - 0x83], 0, t[op - 0x83], x, 2);
+            av_jv y[2] = {av_jatom_(a1.h, WT_I32), av_jatom_(b2.h, WT_I32)};
+            av_jv hi = av_jexpr_(J, WT_I32, pr[op - 0x83], 0, t[op - 0x83], y, 2);
+            i32 k = av_jtemp_(J, WT_I64);
+            av_jv v = av_jatom_(av_jtname_(J, k), WT_I64);
+                v.stable = 1;
+            v.h = av_jtname_(J, k + 1);
+            av_jassign_(J, v.s, S(""), &lo);
+            av_jassign_(J, v.h, S(""), &hi);
+            av_jpush_(J, v);
+        } break;
+        case 0x86: case 0x87: case 0x88: case 0x89: case 0x8a: {   // shifts, rotates: the count's low half
+            static char const *const n[5] = {"shl64", "shrs64", "shru64", "rotl64", "rotr64"};
+            av_jv c = av_jasatom_(J, av_jpop_(J));
+            i32 k = -1;   // a constant count: inline
+            if (c.stable && c.s.len && c.s.len < 4 && c.s.data[0] >= '0' && c.s.data[0] <= '9') {
+                k = 0;
+                for (iz i = 0; i < c.s.len; i++) k = k * 10 + (c.s.data[i] - '0');
+                k &= 63;
+            }
+            if (k > 0 && op <= 0x88) {
+                av_jv x = av_jasatom_(J, av_jpop_(J));
+                av_buf lo = {0}, hi = {0};
+                if (op == 0x86) {
+                    if (k < 32) av_fmt_(m, &lo, "%S << %d", x.s, k), av_fmt_(m, &hi, "%S << %d | %S >>> %d", x.h, k, x.s, 32 - k);
+                    else av_fmt_(m, &lo, "0"), av_fmt_(m, &hi, "%S << %d", x.s, k - 32);
+                } else {
+                    if (k < 32) av_fmt_(m, &lo, "%S >>> %d | %S << %d", x.s, k, x.h, 32 - k);
+                    else av_fmt_(m, &lo, op == 0x87 ? "%S >> %d" : "%S >>> %d | 0", x.h, k - 32);
+                    if (op == 0x87) av_fmt_(m, &hi, "%S >> %d", x.h, k < 32 ? k : 31);
+                    else if (k < 32) av_fmt_(m, &hi, "%S >>> %d | 0", x.h, k);
+                    else av_fmt_(m, &hi, "0");
+                }
+                i32 t = av_jtemp_(J, WT_I64);
+                av_jv v = av_jatom_(av_jtname_(J, t), WT_I64);
+                v.h = av_jtname_(J, t + 1);
+                v.stable = 1;
+                av_buf st = {0};
+                av_fmt_(m, &st, "%S = %S; %S = %S;", v.s, av_bufstr_(m, &lo), v.h, av_bufstr_(m, &hi));
+                av_jstmt_(J, av_bufstr_(m, &st));
+                av_jpush_(J, v);
+                break;
+            }
+            c.t = WT_I32;
+            av_jpush_(J, c);
+            if (op == 0x8a) av_jhelper_(J, JH_ROTL64);
+            av_jcall64_(J, n[op - 0x86], JH_SHL64 + op - 0x86, 2, 0);
+        } break;
+        // f32, f64
+        case 0x8b: case 0x99: av_jop_(J, 1, op == 0x8b ? WT_F32 : WT_F64, JP_CALL, 0, "Math.abs({0:1})"); break;
+        case 0x8c: case 0x9a: av_jop_(J, 1, op == 0x8c ? WT_F32 : WT_F64, JP_UNARY, 0, "-{0:14}"); break;
+        case 0x8d: case 0x9b: av_jop_(J, 1, op == 0x8d ? WT_F32 : WT_F64, JP_CALL, 0, "Math.ceil({0:1})"); break;
+        case 0x8e: case 0x9c: av_jop_(J, 1, op == 0x8e ? WT_F32 : WT_F64, JP_CALL, 0, "Math.floor({0:1})"); break;
+        case 0x8f: case 0x9d: av_jop_(J, 1, op == 0x8f ? WT_F32 : WT_F64, JP_CALL, 0, "Math.trunc({0:1})"); break;
+        case 0x90: case 0x9e: av_jcall1_(J, 1, op == 0x90 ? WT_F32 : WT_F64, JH_NEAREST, "nearest", 0); break;
+        case 0x91: av_jop_(J, 1, WT_F32, JP_CALL, 0, "Math.fround(Math.sqrt({0:1}))"); break;
+        case 0x9f: av_jop_(J, 1, WT_F64, JP_CALL, 0, "Math.sqrt({0:1})"); break;
+        case 0x92: av_jop_(J, 2, WT_F32, JP_CALL, 0, "Math.fround({0:11} + {1:12})"); break;
+        case 0x93: av_jop_(J, 2, WT_F32, JP_CALL, 0, "Math.fround({0:11} - {1:12})"); break;
+        case 0x94: av_jop_(J, 2, WT_F32, JP_CALL, 0, "Math.fround({0:12} * {1:13})"); break;
+        case 0x95: av_jop_(J, 2, WT_F32, JP_CALL, 0, "Math.fround({0:12} / {1:13})"); break;
+        case 0xa0: av_jop_(J, 2, WT_F64, 11, 0, "{0:11} + {1:12}"); break;
+        case 0xa1: av_jop_(J, 2, WT_F64, 11, 0, "{0:11} - {1:12}"); break;
+        case 0xa2: av_jop_(J, 2, WT_F64, 12, 0, "{0:12} * {1:13}"); break;
+        case 0xa3: av_jop_(J, 2, WT_F64, 12, 0, "{0:12} / {1:13}"); break;
+        case 0x96: case 0xa4: av_jop_(J, 2, op == 0x96 ? WT_F32 : WT_F64, JP_CALL, 0, "Math.min({0:1}, {1:1})"); break;
+        case 0x97: case 0xa5: av_jop_(J, 2, op == 0x97 ? WT_F32 : WT_F64, JP_CALL, 0, "Math.max({0:1}, {1:1})"); break;
+        case 0x98: case 0xa6: av_jhelper_(J, JH_SCRATCH); av_jcall1_(J, 2, op == 0x98 ? WT_F32 : WT_F64, JH_COPYSIGN, "copysign", 0); break;
+        // conversions
+        case 0xa7: {   // i32.wrap_i64: the low half
+            av_jv v = av_jpop_(J);
+            v.t = WT_I32;
+            v.h = S("");
+            av_jpush_(J, v);
+        } break;
+        case 0xa8: case 0xaa: av_jhelper_(J, JH_TRAP); av_jcall1_(J, 1, WT_I32, JH_TR32S, "tr32s", JV_TRAP); break;
+        case 0xa9: case 0xab: av_jhelper_(J, JH_TRAP); av_jcall1_(J, 1, WT_I32, JH_TR32U, "tr32u", JV_TRAP); break;
+        case 0xac: case 0xc4: {   // i64.extend_i32_s, extend32_s
+            av_jv lo = av_jpop_(J);
+            lo.t = WT_I32;
+            lo.h = S("");
+            av_jpush_(J, av_ji64_(J, lo, "$ >> 31", S("")));
+        } break;
+        case 0xad: {   // i64.extend_i32_u
+            av_jv a = av_jasatom_(J, av_jpop_(J));
+            a.t = WT_I64;
+            a.h = S("0");
+            av_jpush_(J, a);
+        } break;
+        case 0xc2: case 0xc3: {   // i64.extend8_s, extend16_s
+            av_jv lo = av_jpop_(J);
+            lo.t = WT_I32;
+            av_jv lx = av_jexpr_(J, WT_I32, 10, 0, op == 0xc2 ? "{0:10} << 24 >> 24" : "{0:10} << 16 >> 16", &lo, 1);
+            av_jpush_(J, av_ji64_(J, lx, "$ >> 31", S("")));
+        } break;
+        case 0xae: case 0xaf: case 0xb0: case 0xb1: {   // i64.trunc_f32/f64_s/u
+            av_jhelper_(J, JH_TRAP); av_jhelper_(J, JH_SPLIT);
+            av_jv a = av_jpop_(J);
+            av_jspill_(J, -1, JV_MEM);
+            av_jv l = av_jexpr_(J, WT_I32, JP_CALL, 0, (op & 1) ? "tr64({0:1}, 1, 0)" : "tr64({0:1}, 0, 0)", &a, 1);
+            av_jhelper_(J, JH_TR64);
+            av_jpush_(J, av_ji64_(J, l, 0, S("")));
+        } break;
+        case 0xb2: case 0xb7: av_jop_(J, 1, op == 0xb2 ? WT_F32 : WT_F64, op == 0xb2 ? JP_CALL : JP_ATOM, 0, op == 0xb2 ? "Math.fround({0:1})" : "{0:20}"); break;
+        case 0xb3: av_jop_(J, 1, WT_F32, JP_CALL, 0, "Math.fround({0:10} >>> 0)"); break;
+        case 0xb8: av_jop_(J, 1, WT_F64, 10, 0, "{0:10} >>> 0"); break;
+        case 0xb4: case 0xb5: {   // f32.convert_i64_s/u
+            av_jhelper_(J, JH_BIG);
+            av_jv a = av_jasatom_(J, av_jpop_(J));
+            av_jhelper_(J, op == 0xb4 ? JH_F32S64 : JH_F32U64);
+            av_jpush_(J, av_jexpr_(J, WT_F32, JP_CALL, 0, op == 0xb4 ? "f32s64({0:20}, {0:h})" : "f32u64({0:20}, {0:h})", &a, 1));
+        } break;
+        case 0xb9: case 0xba: {   // f64.convert_i64_s/u: one rounding of an exact sum
+            av_jv a = av_jasatom_(J, av_jpop_(J));
+            av_jpush_(J, av_jexpr_(J, WT_F64, 11, 0, op == 0xb9 ? "{0:h} * 4294967296 + ({0:20} >>> 0)" : "({0:h} >>> 0) * 4294967296 + ({0:20} >>> 0)", &a, 1));
+        } break;
+        case 0xb6: av_jop_(J, 1, WT_F32, JP_CALL, 0, "Math.fround({0:1})"); break;   // f32.demote_f64
+        case 0xbb: { av_jv a = av_jpop_(J); a.t = WT_F64; av_jpush_(J, a); } break;   // f64.promote_f32: exact
+        case 0xbc: av_jhelper_(J, JH_SCRATCH); av_jcall1_(J, 1, WT_I32, JH_F32BITS, "f32bits", 0); break;
+        case 0xbe: av_jhelper_(J, JH_SCRATCH); av_jcall1_(J, 1, WT_F32, JH_BITSF32, "bitsf32", 0); break;
+        case 0xbd: {   // i64.reinterpret_f64
+            av_jhelper_(J, JH_SCRATCH);
+            av_jhelper_(J, JH_F64BITS);
+            av_jv a = av_jpop_(J);
+            av_jv l = av_jexpr_(J, WT_I32, JP_CALL, 0, "f64bits({0:1})", &a, 1);
+            av_jpush_(J, av_ji64_(J, l, 0, S("")));
+        } break;
+        case 0xbf: {   // f64.reinterpret_i64
+            av_jhelper_(J, JH_SCRATCH);
+            av_jhelper_(J, JH_BITSF64);
+            av_jv a = av_jasatom_(J, av_jpop_(J));
+            av_jpush_(J, av_jexpr_(J, WT_F64, JP_CALL, 0, "bitsf64({0:20}, {0:h})", &a, 1));
+        } break;
+        case 0xc0: av_jop_(J, 1, WT_I32, 10, 0, "{0:10} << 24 >> 24"); break;
+        case 0xc1: av_jop_(J, 1, WT_I32, 10, 0, "{0:10} << 16 >> 16"); break;
+        case 0xfc: {
+            u64 s = av_wrdu_(&r);
+            if (s <= 3) {   // i32.trunc_sat_f32/f64_s/u
+                av_jcall1_(J, 1, WT_I32, s & 1 ? JH_SAT32U : JH_SAT32S, s & 1 ? "sat32u" : "sat32s", 0);
+            } else if (s <= 7) {   // i64.trunc_sat
+                av_jhelper_(J, JH_SPLIT);
+                av_jhelper_(J, JH_TR64);
+                av_jhelper_(J, JH_TRAP);
+                av_jv a = av_jpop_(J);
+                av_jv l = av_jexpr_(J, WT_I32, JP_CALL, 0, s & 1 ? "tr64({0:1}, 1, 1)" : "tr64({0:1}, 0, 1)", &a, 1);
+                av_jpush_(J, av_ji64_(J, l, 0, S("")));
+            } else if (s == 10 || s == 11) {   // memory.copy, memory.fill
+                av_wrd1_(&r);
+                if (s == 10) av_wrd1_(&r);
+                av_jv n = av_jpop_(J), b2 = av_jpop_(J), a1 = av_jpop_(J);
+                av_jspill_(J, -1, JV_MEM);
+                av_jhelper_(J, JH_TRAP);
+                av_jhelper_(J, s == 10 ? JH_MCOPY : JH_MFILL);
+                av_jv x[3] = {a1, b2, n};
+                av_jv c = av_jexpr_(J, 0, JP_CALL, 0, s == 10 ? "mcopy({0:1}, {1:1}, {2:1});" : "mfill({0:1}, {1:1}, {2:1});", x, 3);
+                av_jstmt_(J, c.s);
+            } else {
+                av_jbad_(J, s == 8 || s == 9 ? "passive data segments (memory.init, data.drop)" : "table instructions");
+            }
+        } break;
+        case 0xfd: av_jbad_(J, "SIMD (vector) instructions"); break;
+        case 0xfe: av_jbad_(J, "atomic instructions (threads)"); break;
+        default: av_jbad_(J, "this instruction"); break;
+        }
+    }
+    if (r.bad && !J->err) J->err = "a bad function body";
+}
+
+// ---- the runtime: helpers, emitted when used (inside instantiate: they
+// see buf, dv, u8, H)
+
+static char const *const av_jhelpers_[JH_COUNT] = {
+    [JH_TRAP] = "function trap(what) { throw new RuntimeError(what); }",
+    [JH_DIVS] = "function divs(a, b) {\n"
+                "    if (b === 0) trap(\"integer divide by zero\");\n"
+                "    if (a === -2147483648 && b === -1) trap(\"integer overflow\");\n"
+                "    return a / b | 0;\n}",
+    [JH_DIVU] = "function divu(a, b) { if (b === 0) trap(\"integer divide by zero\"); return (a >>> 0) / (b >>> 0) | 0; }",
+    [JH_REMS] = "function rems(a, b) { if (b === 0) trap(\"integer divide by zero\"); return a % b | 0; }",
+    [JH_REMU] = "function remu(a, b) { if (b === 0) trap(\"integer divide by zero\"); return (a >>> 0) % (b >>> 0) | 0; }",
+    [JH_CTZ] = "function ctz(a) { return a === 0 ? 32 : 31 - Math.clz32(a & -a); }",
+    [JH_POPCNT] = "function popcnt(a) {\n"
+                  "    a = a - (a >>> 1 & 0x55555555);\n"
+                  "    a = (a & 0x33333333) + (a >>> 2 & 0x33333333);\n"
+                  "    return Math.imul(a + (a >>> 4) & 0x0f0f0f0f, 0x01010101) >>> 24;\n}",
+    [JH_ROTL] = "function rotl(a, b) { return a << b | a >>> 32 - b; }",
+    [JH_ROTR] = "function rotr(a, b) { return a >>> b | a << 32 - b; }",
+    // i64 as two int32 halves: the result's low half returned, its high
+    // half in H
+    [JH_MUL64] = "function mul64(al, ah, bl, bh) {   // the high half: al * bl's in 16-bit pieces, and the cross terms\n"
+                 "    const a0 = al & 65535, a1 = al >>> 16, b0 = bl & 65535, b1 = bl >>> 16, p01 = a0 * b1, p10 = a1 * b0;\n"
+                 "    const mid = (a0 * b0 >>> 16) + (p01 & 65535) + (p10 & 65535);\n"
+                 "    H = a1 * b1 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16) + Math.imul(al, bh) + Math.imul(ah, bl) | 0;\n"
+                 "    return Math.imul(al, bl);\n}",
+    [JH_SPLIT] = "function split(x) { H = Math.floor(x / 4294967296) | 0; return x | 0; }   // an integral number, |x| < 2^64",
+    [JH_BIG] = "function big(l, h) { return BigInt(h) << 32n | BigInt(l >>> 0); }\n"
+               "function ubig(l, h) { return BigInt(h >>> 0) << 32n | BigInt(l >>> 0); }\n"
+               "function unbig(x) { H = Number(BigInt.asIntN(32, x >> 32n)); return Number(BigInt.asIntN(32, x)); }",
+    // division: by numbers when both fit 32 bits, else BigInt
+    [JH_DIVS64] = "function divs64(al, ah, bl, bh) {\n"
+                  "    if ((bl | bh) === 0) trap(\"integer divide by zero\");\n"
+                  "    if (ah === al >> 31 && bh === bl >> 31) { const q = Math.trunc(al / bl); H = q < 0 ? -1 : 0; return q | 0; }\n"
+                  "    if (ah === -2147483648 && al === 0 && bl === -1 && bh === -1) trap(\"integer overflow\");\n"
+                  "    return unbig(big(al, ah) / big(bl, bh));\n}",
+    [JH_DIVU64] = "function divu64(al, ah, bl, bh) {\n"
+                  "    if ((bl | bh) === 0) trap(\"integer divide by zero\");\n"
+                  "    if ((ah | bh) === 0) { H = 0; return Math.floor((al >>> 0) / (bl >>> 0)) | 0; }\n"
+                  "    return unbig(ubig(al, ah) / ubig(bl, bh));\n}",
+    [JH_REMS64] = "function rems64(al, ah, bl, bh) {\n"
+                  "    if ((bl | bh) === 0) trap(\"integer divide by zero\");\n"
+                  "    if (ah === al >> 31 && bh === bl >> 31) { const r = al % bl; H = r < 0 ? -1 : 0; return r | 0; }\n"
+                  "    return unbig(big(al, ah) % big(bl, bh));\n}",
+    [JH_REMU64] = "function remu64(al, ah, bl, bh) {\n"
+                  "    if ((bl | bh) === 0) trap(\"integer divide by zero\");\n"
+                  "    if ((ah | bh) === 0) { H = 0; return (al >>> 0) % (bl >>> 0) | 0; }\n"
+                  "    return unbig(ubig(al, ah) % ubig(bl, bh));\n}",
+    [JH_SHL64] = "function shl64(al, ah, b) {\n"
+                 "    b &= 63;\n"
+                 "    if (b === 0) { H = ah; return al; }\n"
+                 "    if (b < 32) { H = ah << b | al >>> 32 - b; return al << b; }\n"
+                 "    H = al << b - 32; return 0;\n}",
+    [JH_SHRS64] = "function shrs64(al, ah, b) {\n"
+                  "    b &= 63;\n"
+                  "    if (b === 0) { H = ah; return al; }\n"
+                  "    if (b < 32) { H = ah >> b; return al >>> b | ah << 32 - b; }\n"
+                  "    H = ah >> 31; return ah >> b - 32;\n}",
+    [JH_SHRU64] = "function shru64(al, ah, b) {\n"
+                  "    b &= 63;\n"
+                  "    if (b === 0) { H = ah; return al; }\n"
+                  "    if (b < 32) { H = ah >>> b | 0; return al >>> b | ah << 32 - b; }\n"
+                  "    H = 0; return ah >>> b - 32 | 0;\n}",
+    [JH_ROTL64] = "function rotl64(al, ah, b) {\n"
+                  "    b &= 63;\n"
+                  "    if (b >= 32) { const t = al; al = ah; ah = t; b -= 32; }\n"
+                  "    if (b === 0) { H = ah; return al; }\n"
+                  "    H = ah << b | al >>> 32 - b; return al << b | ah >>> 32 - b;\n}",
+    [JH_ROTR64] = "function rotr64(al, ah, b) { return rotl64(al, ah, 64 - (b & 63)); }",
+    [JH_CLZ64] = "function clz64(al, ah) { H = 0; return ah !== 0 ? Math.clz32(ah) : 32 + Math.clz32(al); }",
+    [JH_CTZ64] = "function ctz64(al, ah) { H = 0; return al !== 0 ? ctz(al) : 32 + ctz(ah); }",
+    [JH_POPCNT64] = "function popcnt64(al, ah) { H = 0; return popcnt(al) + popcnt(ah); }",
+    // to f32 with one rounding: exact below 2^53, else rounded to odd at
+    // 53 bits first (BigInt)
+    [JH_F32S64] = "function f32s64(al, ah) {\n"
+                  "    if (ah >= -2097152 && ah < 2097152) return Math.fround(ah * 4294967296 + (al >>> 0));\n"
+                  "    return f32big(big(al, ah));\n}\n"
+                  "function f32big(x) {\n"
+                  "    const neg = x < 0n, m = neg ? -x : x, k = m.toString(2).length - 53;\n"
+                  "    let t = m >> BigInt(k);\n"
+                  "    if (t << BigInt(k) !== m) t |= 1n;\n"
+                  "    const r = Math.fround(Number(t) * 2 ** k);\n"
+                  "    return neg ? -r : r;\n}",
+    [JH_F32U64] = "function f32u64(al, ah) {\n"
+                  "    if (ah >>> 0 < 2097152) return Math.fround((ah >>> 0) * 4294967296 + (al >>> 0));\n"
+                  "    return f32big(ubig(al, ah));\n}",
+    [JH_TR64] = "function tr64(x, u, sat) {   // i64.trunc (_sat): x to an integer, low half returned\n"
+                "    if (x !== x) { if (sat) { H = 0; return 0; } trap(\"invalid conversion to integer\"); }\n"
+                "    x = Math.trunc(x);\n"
+                "    if (u ? x < 0 || x >= 18446744073709551616 : x < -9223372036854775808 || x >= 9223372036854775808) {\n"
+                "        if (!sat) trap(\"integer overflow\");\n"
+                "        if (u) { H = x < 0 ? 0 : -1; return H; }\n"
+                "        H = x < 0 ? -2147483648 : 2147483647; return x < 0 ? 0 : -1;\n"
+                "    }\n"
+                "    return split(x);\n}",
+    [JH_TR32S] = "function tr32s(x) {\n"
+                 "    if (!(x > -2147483649 && x < 2147483648)) trap(x !== x ? \"invalid conversion to integer\" : \"integer overflow\");\n"
+                 "    return x | 0;\n}",
+    [JH_TR32U] = "function tr32u(x) {\n"
+                 "    if (!(x > -1 && x < 4294967296)) trap(x !== x ? \"invalid conversion to integer\" : \"integer overflow\");\n"
+                 "    return x >>> 0 | 0;\n}",
+    [JH_SAT32S] = "function sat32s(x) { return x !== x ? 0 : x <= -2147483648 ? -2147483648 : x >= 2147483647 ? 2147483647 : x | 0; }",
+    [JH_SAT32U] = "function sat32u(x) { return x !== x || x <= 0 ? 0 : x >= 4294967295 ? -1 : x >>> 0 | 0; }",
+    [JH_NEAREST] = "function nearest(x) { const r = Math.round(x); return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r; }",
+    [JH_SCRATCH] = "const sdv = new DataView(new ArrayBuffer(8));",
+    [JH_COPYSIGN] = "function copysign(a, b) { sdv.setFloat64(0, b); return sdv.getUint8(0) & 128 ? -Math.abs(a) : Math.abs(a); }",
+    [JH_F32BITS] = "function f32bits(x) { sdv.setFloat32(0, x, true); return sdv.getInt32(0, true); }",
+    [JH_BITSF32] = "function bitsf32(i) { sdv.setInt32(0, i, true); return sdv.getFloat32(0, true); }",
+    [JH_F64BITS] = "function f64bits(x) { sdv.setFloat64(0, x, true); H = sdv.getInt32(4, true); return sdv.getInt32(0, true); }",
+    [JH_BITSF64] = "function bitsf64(l, h) { sdv.setInt32(0, l, true); sdv.setInt32(4, h, true); return sdv.getFloat64(0, true); }",
+    [JH_MSIZE] = "function msize() { return buf.byteLength / 65536; }",
+    // growing: a new buffer, the old one copied (as WebAssembly's, the old
+    // buffer is no longer the memory)
+    [JH_MGROW] = "function mgrow(n) {\n"
+                 "    const old = buf.byteLength / 65536;\n"
+                 "    n >>>= 0;\n"
+                 "    if (old + n > MAXPAGES) return -1;\n"
+                 "    if (n === 0) return old;\n"
+                 "    let nb;\n"
+                 "    try { nb = new ArrayBuffer((old + n) * 65536); } catch { return -1; }\n"
+                 "    new Uint8Array(nb).set(u8);\n"
+                 "    buf = nb; dv = new DataView(nb); u8 = new Uint8Array(nb);\n"
+                 "    return old;\n}",
+    [JH_MCOPY] = "function mcopy(d, s, n) {\n"
+                 "    d >>>= 0; s >>>= 0; n >>>= 0;\n"
+                 "    if (d + n > buf.byteLength || s + n > buf.byteLength) trap(\"out of bounds memory access\");\n"
+                 "    if (n > 64) u8.copyWithin(d, s, s + n);   // a call's cost: short ones by bytes\n"
+                 "    else if (d <= s) for (let i = 0; i < n; i++) u8[d + i] = u8[s + i];\n"
+                 "    else for (let i = n - 1; i >= 0; i--) u8[d + i] = u8[s + i];\n}",
+    [JH_MFILL] = "function mfill(d, v, n) {\n"
+                 "    d >>>= 0; n >>>= 0;\n"
+                 "    if (d + n > buf.byteLength) trap(\"out of bounds memory access\");\n"
+                 "    if (n > 64) u8.fill(v, d, d + n);\n"
+                 "    else for (let i = 0; i < n; i++) u8[d + i] = v;\n}",
+    // call_indirect: the table's function if its type is t
+    [JH_CT] = "function ct(i, t) {\n"
+              "    if (TT[i] !== t) trap(T[i] == null ? \"uninitialized element\" : \"indirect call signature mismatch\");\n"
+              "    return T[i];\n}",
+    // a function of type s (\"ij:d\": i32 i64 to f64) as the host sees it
+    [JH_ADAPT] = "function adapt(f, s) {\n"
+                 "    const [p, r] = s.split(\":\");\n"
+                 "    return (...a) => {\n"
+                 "        const b = [];\n"
+                 "        for (let k = 0; k < p.length; k++) {\n"
+                 "            const c = p[k], x = a[k];\n"
+                 "            if (c === \"i\") b.push(x | 0);\n"
+                 "            else if (c === \"j\") { const y = BigInt.asIntN(64, x); b.push(Number(BigInt.asIntN(32, y)), Number(y >> 32n)); }\n"
+                 "            else b.push(c === \"f\" ? Math.fround(x) : +x);\n"
+                 "        }\n"
+                 "        const v = f(...b);\n"
+                 "        return r === \"j\" ? BigInt(H) << 32n | BigInt(v >>> 0) : r === \"\" ? undefined : v;\n"
+                 "    };\n}",
+};
+
+// ---- the module
+
+// A JavaScript identifier for a name: $ and its letters, digits and _,
+// other bytes as $xx.
+static av_str av_jident_(av_module *m, av_str name)
+{
+    static char const hex[] = "0123456789abcdef";
+    av_buf b = {0};
+    av_put1_(m, &b, '$');
+    for (iz i = 0; i < name.len; i++) {
+        u8 c = (u8)name.data[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') av_put1_(m, &b, c);
+        else { av_put1_(m, &b, '$'); av_put1_(m, &b, hex[c >> 4]); av_put1_(m, &b, hex[c & 15]); }
+    }
+    return av_bufstr_(m, &b);
+}
+
+static void av_jquote_(av_module *m, av_buf *b, av_str s)   // a string literal
+{
+    static char const hex[] = "0123456789abcdef";
+    av_put1_(m, b, '"');
+    for (iz i = 0; i < s.len; i++) {
+        u8 c = (u8)s.data[i];
+        if (c == '"' || c == '\\') { av_put1_(m, b, '\\'); av_put1_(m, b, c); }
+        else if (c >= 0x20 && c < 0x7f) av_put1_(m, b, c);
+        else { av_putstr_(m, b, S("\\x")); av_put1_(m, b, hex[c >> 4]); av_put1_(m, b, hex[c & 15]); }
+    }
+    av_put1_(m, b, '"');
+}
+
+// Read the linked module: 0 (and an error) if something in it is beyond
+// the JavaScript target.
+static b32 av_jread_(av_jm *M)
+{
+    av_module *m = M->m;
+    av_wrd r = {M->p, M->n, 8, 0};
+    M->start = -1;
+    while (r.k < r.n && !r.bad) {
+        u8 id = av_wrd1_(&r);
+        u64 len = av_wrdu_(&r);
+        if (r.bad || len > (u64)(r.n - r.k)) { r.bad = 1; break; }
+        av_wrd s = {r.p + r.k, (iz)len, 0, 0};
+        r.k += (iz)len;
+        if (id == 1) {
+            M->ntypes = (i32)av_wrdu_(&s);
+            if (M->ntypes < 0 || M->ntypes > s.n) { s.bad = 1; break; }
+            M->types = NEW(m, M->ntypes + 1, av_jtype);
+            for (i32 i = 0; i < M->ntypes && !s.bad; i++) {
+                if (av_wrd1_(&s) != 0x60) { s.bad = 1; break; }
+                av_jtype *t = &M->types[i];
+                t->np = (i32)av_wrdu_(&s);
+                t->p = s.p + s.k;
+                s.k += t->np;
+                t->nr = (i32)av_wrdu_(&s);
+                if (s.k + t->nr > s.n) { s.bad = 1; break; }
+                // params and results contiguous: copied so
+                u8 *p = NEW(m, t->np + t->nr + 1, u8);
+                av_cpy_(p, t->p, t->np);
+                av_cpy_(p + t->np, s.p + s.k, t->nr);
+                s.k += t->nr;
+                t->p = p;
+                for (i32 j = 0; j < t->np + t->nr; j++) {
+                    u8 c = p[j];
+                    if (c != WT_I32 && c != WT_I64 && c != WT_F32 && c != WT_F64) {
+                        av_merr_(m, "av_link: js: function type %d has a vector or reference type", i);
+                        return 0;
+                    }
+                }
+            }
+        } else if (id == 2) {
+            u64 n = av_wrdu_(&s);
+            if (n > (u64)s.n) { s.bad = 1; break; }
+            M->fmod = NEW(m, (iz)n + 1, av_str);
+            M->ffld = NEW(m, (iz)n + 1, av_str);
+            M->ftype = NEW(m, (iz)n + 1, i32);
+            for (u64 i = 0; i < n && !s.bad; i++) {
+                av_str mod = av_wrdname_(&s), fld = av_wrdname_(&s);
+                u8 kind = av_wrd1_(&s);
+                if (kind != 0) {
+                    av_merr_(m, "av_link: js: the import %S.%S is not a function (only functions are imported)", mod, fld);
+                    return 0;
+                }
+                M->fmod[M->nimp] = mod;
+                M->ffld[M->nimp] = fld;
+                M->ftype[M->nimp++] = (i32)av_wrdu_(&s);
+            }
+            M->nfn = M->nimp;
+        } else if (id == 3) {
+            u64 n = av_wrdu_(&s);
+            if (n > (u64)s.n) { s.bad = 1; break; }
+            i32 *t = NEW(m, M->nimp + (iz)n + 1, i32);
+            for (i32 i = 0; i < M->nimp; i++) t[i] = M->ftype[i];
+            for (u64 i = 0; i < n; i++) t[M->nimp + (i32)i] = (i32)av_wrdu_(&s);
+            M->ftype = t;
+            M->nfn = M->nimp + (i32)n;
+        } else if (id == 4) {
+            u64 n = av_wrdu_(&s);
+            if (n > 1) { av_merr_(m, "av_link: js: more than one table"); return 0; }
+            if (n) {
+                if (av_wrd1_(&s) != 0x70) { av_merr_(m, "av_link: js: a table not of functions"); return 0; }
+                u8 fl = av_wrd1_(&s);
+                M->tabsize = (i32)av_wrdu_(&s);
+                if (fl & 1) av_wrdu_(&s);
+                M->hastab = 1;
+            }
+        } else if (id == 5) {
+            u64 n = av_wrdu_(&s);
+            if (n > 1) { av_merr_(m, "av_link: js: more than one memory"); return 0; }
+            if (n) {
+                u8 fl = av_wrd1_(&s);
+                if (fl & ~1) { av_merr_(m, "av_link: js: a shared or 64-bit memory"); return 0; }
+                M->minpages = (i64)av_wrdu_(&s);
+                M->maxpages = fl & 1 ? (i64)av_wrdu_(&s) : 65536;
+                M->hasmem = 1;
+            }
+        } else if (id == 6) {
+            M->nglob = (i32)av_wrdu_(&s);
+            if (M->nglob < 0 || M->nglob > s.n) { s.bad = 1; break; }
+            M->gtype = NEW(m, M->nglob + 1, u8);
+            M->gmut = NEW(m, M->nglob + 1, u8);
+            M->ginit = NEW(m, M->nglob + 1, av_str);
+            for (i32 i = 0; i < M->nglob && !s.bad; i++) {
+                M->gtype[i] = av_wrd1_(&s);
+                M->gmut[i] = av_wrd1_(&s);
+                u8 op = av_wrd1_(&s);
+                av_buf b = {0};
+                if (op == 0x41) av_putdec_(m, &b, (i32)av_wrds_(&s));
+                else if (op == 0x42) {
+                    i64 v = av_wrds_(&s);
+                    av_putdec_(m, &b, (i32)v);
+                    av_putstr_(m, &b, S(", gh"));
+                    av_putdec_(m, &b, i);
+                    av_putstr_(m, &b, S(" = "));
+                    av_putdec_(m, &b, (i32)(v >> 32));
+                } else if (op == 0x44) av_jnum_(m, &b, av_jrd64_(&s, 8));
+                else {
+                    av_merr_(m, "av_link: js: global %d: an initializer that is not a constant", i);
+                    return 0;
+                }
+                if (av_wrd1_(&s) != 0x0b) s.bad = 1;
+                M->ginit[i] = av_bufstr_(m, &b);
+            }
+        } else if (id == 7) {
+            u64 n = av_wrdu_(&s);
+            for (u64 i = 0; i < n && !s.bad; i++) {
+                av_jexp *e = PUSH(m, M->exps, M->nexp, M->cexps);
+                e->name = av_wrdname_(&s);
+                e->kind = av_wrd1_(&s);
+                e->index = (i32)av_wrdu_(&s);
+                if (e->kind == 3 || e->kind == 4) { av_merr_(m, "av_link: js: the export %S is a global or tag", e->name); return 0; }
+            }
+        } else if (id == 8) {
+            M->start = (i32)av_wrdu_(&s);
+        } else if (id == 9) {
+            u64 n = av_wrdu_(&s);
+            for (u64 i = 0; i < n && !s.bad; i++) {
+                u64 fl = av_wrdu_(&s);
+                if (fl != 0 || av_wrd1_(&s) != 0x41) { av_merr_(m, "av_link: js: an element segment that is not active, at a constant"); return 0; }
+                i64 at = av_wrds_(&s);
+                if (av_wrd1_(&s) != 0x0b) s.bad = 1;
+                u64 k = av_wrdu_(&s);
+                if (at < 0 || k > (u64)s.n || at + (i64)k > M->tabsize) { s.bad = 1; break; }
+                if (!M->elem) {
+                    M->elem = NEW(m, M->tabsize + 1, i32);
+                    for (i32 j = 0; j < M->tabsize; j++) M->elem[j] = -1;
+                    M->nelem = M->tabsize;
+                }
+                for (u64 j = 0; j < k; j++) M->elem[at + (i64)j] = (i32)av_wrdu_(&s);
+            }
+        } else if (id == 10) {
+            u64 n = av_wrdu_(&s);
+            if (n != (u64)(M->nfn - M->nimp)) { s.bad = 1; break; }
+            M->fbody = NEW(m, (iz)n + 1, iz);
+            M->fend = NEW(m, (iz)n + 1, iz);
+            for (u64 k = 0; k < n && !s.bad; k++) {
+                u64 sz = av_wrdu_(&s);
+                if (s.bad || sz > (u64)(s.n - s.k)) { s.bad = 1; break; }
+                M->fbody[k] = (s.p - M->p) + s.k;
+                s.k += (iz)sz;
+                M->fend[k] = (s.p - M->p) + s.k;
+            }
+        } else if (id == 11) {
+            u64 n = av_wrdu_(&s);
+            for (u64 i = 0; i < n && !s.bad; i++) {
+                u64 fl = av_wrdu_(&s);
+                if (fl != 0 || av_wrd1_(&s) != 0x41) { av_merr_(m, "av_link: js: a data segment that is not active, at a constant"); return 0; }
+                av_jdata *d = PUSH(m, M->data, M->ndata, M->cdata);
+                d->at = (i64)(u32)av_wrds_(&s);
+                if (av_wrd1_(&s) != 0x0b) s.bad = 1;
+                d->bytes = av_wrdname_(&s);
+            }
+        } else if (id == 12) {
+            av_wrdu_(&s);
+        } else if (id == 13) {
+            M->ntag = (i32)av_wrdu_(&s);
+            if (M->ntag < 0 || M->ntag > s.n) { s.bad = 1; break; }
+            M->tagtype = NEW(m, M->ntag + 1, i32);
+            for (i32 i = 0; i < M->ntag && !s.bad; i++) {
+                av_wrd1_(&s);
+                M->tagtype[i] = (i32)av_wrdu_(&s);
+            }
+        } else if (id == 0) {
+            av_str nm = av_wrdname_(&s);
+            if (av_eq_(nm, S("name"))) {
+                while (s.k < s.n && !s.bad) {
+                    u8 sub = av_wrd1_(&s);
+                    u64 sl = av_wrdu_(&s);
+                    if (s.bad || sl > (u64)(s.n - s.k)) break;
+                    av_wrd q = {s.p + s.k, (iz)sl, 0, 0};
+                    s.k += (iz)sl;
+                    if (sub != 1) continue;
+                    M->fname = NEW(m, M->nfn + 1, av_str);
+                    u64 c = av_wrdu_(&q);
+                    for (u64 i = 0; i < c && !q.bad; i++) {
+                        u64 k = av_wrdu_(&q);
+                        av_str v = av_wrdname_(&q);
+                        if (k < (u64)M->nfn) M->fname[k] = v;
+                    }
+                }
+            } else if (av_eq_(nm, S("anvil.lines"))) {
+                M->nfiles = (i32)av_wrdu_(&s);
+                if (M->nfiles < 0 || M->nfiles > s.n) { s.bad = 1; break; }
+                M->files = NEW(m, M->nfiles + 1, av_str);
+                for (i32 i = 0; i < M->nfiles; i++) M->files[i] = av_wrdname_(&s);
+                M->lines = NEW(m, M->nfn - M->nimp + 1, av_str);
+                u64 c = av_wrdu_(&s);
+                for (u64 i = 0; i < c && !s.bad; i++) {
+                    u64 fn = av_wrdu_(&s);
+                    iz at = s.k;
+                    u64 nr = av_wrdu_(&s);
+                    for (u64 j = 0; j < 4 * nr && !s.bad; j++) av_wrdu_(&s);
+                    if (fn >= (u64)M->nimp && fn < (u64)M->nfn) M->lines[fn - (u64)M->nimp] = (av_str){(char *)s.p + at, s.k - at};
+                }
+            }
+        } else {
+            av_merr_(m, "av_link: js: section %d is not supported", id);
+            return 0;
+        }
+        if (s.bad) r.bad = 1;
+    }
+    if (r.bad) { av_merr_(m, "av_link: js: a bad module (internal error)"); return 0; }
+    return 1;
+}
+
+// The rest of av_link for AV_JS: the module w as JavaScript.
+static av_str av_jsmodule_(av_module *m, av_str w, av_linkopts const *opt)
+{
+    av_str none = {0, 0};
+    av_jm MM, *M = &MM;
+    av_zero_(M, (iz)sizeof *M);
+    M->m = m;
+    M->p = (u8 const *)w.data;
+    M->n = w.len;
+    if (!av_jread_(M)) return none;
+    // names: from the name section, unique as JavaScript identifiers
+    M->fid = NEW(m, M->nfn + 1, av_str);
+    {
+        i32 cap = 64;
+        while (cap < 2 * M->nfn + 2) cap *= 2;
+        i32 *ht = NEW(m, cap, i32);   // identifier -> function + 1
+        for (i32 i = 0; i < M->nfn; i++) {
+            av_str nm = M->fname && M->fname[i].len ? M->fname[i] : i < M->nimp ? M->ffld[i] : S("");
+            av_str id;
+            if (nm.len) id = av_jident_(m, nm);
+            else { av_buf b = {0}; av_putstr_(m, &b, S("$f")); av_putdec_(m, &b, i); id = av_bufstr_(m, &b); }
+            for (;;) {
+                u64 h = av_hash_(id) & (u64)(cap - 1);
+                b32 taken = 0;
+                for (; ht[h]; h = (h + 1) & (u64)(cap - 1)) if (av_eq_(M->fid[ht[h] - 1], id)) { taken = 1; break; }
+                if (!taken) { ht[h] = i + 1; break; }
+                av_buf b = {0};
+                av_putstr_(m, &b, id);
+                av_put1_(m, &b, '$');
+                av_putdec_(m, &b, i);
+                id = av_bufstr_(m, &b);
+            }
+            M->fid[i] = id;
+        }
+    }
+    // canonical types: call_indirect compares structure, not indexes
+    i32 *canon = M->canon = NEW(m, M->ntypes + 1, i32);
+    for (i32 i = 0; i < M->ntypes; i++) {
+        canon[i] = i;
+        for (i32 j = 0; j < i; j++) {
+            av_jtype *a = &M->types[i], *b = &M->types[j];
+            if (a->np == b->np && a->nr == b->nr && !av_wcmpmem_(a->p, b->p, (size_t)(a->np + a->nr))) { canon[i] = canon[j]; break; }
+        }
+    }
+    av_buf *o = &M->out;
+    av_putstr_(m, o, S("// Generated by anvil's JavaScript target. instantiate(imports) returns\n"
+                       "// what a WebAssembly instance's exports would be: functions (i64 as\n"
+                       "// BigInt), memory (its buffer, grow) and __indirect_function_table.\n"
+                       "export class RuntimeError extends Error {}\n"
+                       "export class Exception { constructor(tag, args) { this.tag = tag; this.args = args; } }\n"));
+    // data: base64, at its address
+    static char const b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    av_putstr_(m, o, S("const data = [\n"));
+    for (i32 i = 0; i < M->ndata; i++) {
+        av_jdata *d = &M->data[i];
+        av_putstr_(m, o, S("    ["));
+        av_putdec_(m, o, d->at);
+        av_putstr_(m, o, S(", \""));
+        u8 const *p = (u8 const *)d->bytes.data;
+        for (iz k = 0; k < d->bytes.len; k += 3) {
+            u32 x = (u32)p[k] << 16 | (k + 1 < d->bytes.len ? (u32)p[k + 1] << 8 : 0) | (k + 2 < d->bytes.len ? p[k + 2] : 0);
+            av_put1_(m, o, b64[x >> 18]);
+            av_put1_(m, o, b64[x >> 12 & 63]);
+            av_put1_(m, o, k + 1 < d->bytes.len ? b64[x >> 6 & 63] : '=');
+            av_put1_(m, o, k + 2 < d->bytes.len ? b64[x & 63] : '=');
+        }
+        av_putstr_(m, o, S("\"],\n"));
+    }
+    av_putstr_(m, o, S("];\n"));
+    i64 maxp = M->maxpages < 32768 ? M->maxpages : 32768;
+    av_fmt_(m, o, "const MAXPAGES = %D;   // 2 GiB at most: addresses stay positive int32\n", maxp);
+    av_putstr_(m, o, S("export function instantiate(imports = {}) {\n"));
+    if (M->nimp) {
+        av_putstr_(m, o, S("    function imp(m, f) {\n"
+                           "        const x = imports[m] && imports[m][f];\n"
+                           "        if (typeof x !== \"function\") throw new TypeError(`import ${m}.${f} is not a function`);\n"
+                           "        return x;\n"
+                           "    }\n"));
+    }
+    av_fmt_(m, o, "    let buf = new ArrayBuffer(%D), dv = new DataView(buf), u8 = new Uint8Array(buf);\n", M->minpages * 65536);
+    av_putstr_(m, o, S("    let H = 0;   // an i64 result's high half\n"));
+    for (i32 i = 0; i < M->nglob; i++) av_fmt_(m, o, "    let g%d = %S;\n", i, M->ginit[i]);
+    for (i32 i = 0; i < M->ntag; i++) av_fmt_(m, o, "    const tag%d = {};\n", i);
+    // imports: called as the WebAssembly JavaScript API calls them
+    for (i32 i = 0; i < M->nimp; i++) {
+        av_jtype *t = &M->types[M->ftype[i]];
+        av_fmt_(m, o, "    const i%d = imp(", i);
+        av_jquote_(m, o, M->fmod[i]);
+        av_putstr_(m, o, S(", "));
+        av_jquote_(m, o, M->ffld[i]);
+        av_fmt_(m, o, ");\n    function %S(", M->fid[i]);
+        av_buf args = {0};
+        for (i32 k = 0; k < t->np; k++) {
+            if (k) { av_putstr_(m, o, S(", ")); av_putstr_(m, &args, S(", ")); }
+            av_fmt_(m, o, "a%d", k);
+            if (t->p[k] == WT_I64) {
+                av_fmt_(m, o, ", b%d", k);
+                av_fmt_(m, &args, "big(a%d, b%d)", k, k);
+                M->helper[JH_BIG] = 1;
+            } else {
+                av_fmt_(m, &args, "a%d", k);
+            }
+        }
+        av_put1_(m, &args, 0);
+        args.len--;
+        char const *call = (char const *)args.data;
+        av_putstr_(m, o, S(") { "));
+        u8 rt = t->nr ? t->p[t->np] : 0;
+        if (!rt) av_fmt_(m, o, "i%d(%s); }\n", i, call ? call : "");
+        else if (rt == WT_I32) av_fmt_(m, o, "return i%d(%s) | 0; }\n", i, call ? call : "");
+        else if (rt == WT_F32) av_fmt_(m, o, "return Math.fround(i%d(%s)); }\n", i, call ? call : "");
+        else if (rt == WT_F64) av_fmt_(m, o, "return +i%d(%s); }\n", i, call ? call : "");
+        else { av_fmt_(m, o, "return unbig(BigInt.asIntN(64, i%d(%s))); }\n", i, call ? call : ""); M->helper[JH_BIG] = 1; }
+    }
+    // functions
+    M->outline = 0;
+    for (iz i = 0; i < o->len; i++) M->outline += o->data[i] == '\n';
+    for (i32 fi = M->nimp; fi < M->nfn && !m->errors; fi++) {
+        av_jf JJ, *J = &JJ;
+        av_zero_(J, (iz)sizeof *J);
+        J->M = M;
+        J->m = m;
+        J->fi = fi;
+        av_str rows = M->lines ? M->lines[fi - M->nimp] : S("");
+        J->rows = (av_wrd){(u8 const *)rows.data, rows.len, 0, 0};
+        J->nrows = rows.len ? (i32)av_wrdu_(&J->rows) : 0;
+        J->rowat = J->nrows > 0 ? (i32)av_wrdu_(&J->rows) : 0x7fffffff;
+        i32 map0 = M->nmap;
+        av_jbody_(J);
+        if (J->err) {
+            av_buf e = {0};
+            av_fmt_(m, &e, "%S", M->fname && M->fname[fi].len ? M->fname[fi] : M->fid[fi]);
+            if (J->rowline && J->rowfile >= 1 && J->rowfile <= M->nfiles) av_fmt_(m, &e, " (%S:%d)", M->files[J->rowfile - 1], J->rowline);
+            av_merr_(m, "av_link: js: %S: the JavaScript target does not support %s", av_bufstr_(m, &e), J->err);
+            break;
+        }
+        // the header: parameters, then locals and temporaries
+        av_jtype *ft = &M->types[M->ftype[fi]];
+        iz h0 = o->len;
+        av_fmt_(m, o, "    function %S(", M->fid[fi]);
+        for (i32 i = 0; i < ft->np; i++) {
+            av_fmt_(m, o, i ? ", l%d" : "l%d", i);
+            if (ft->p[i] == WT_I64) av_fmt_(m, o, ", h%d", i);
+        }
+        av_putstr_(m, o, S(") {\n"));
+        i32 hdr = 0, n = 0;
+        for (i32 i = ft->np; i < J->nlocal + J->ntemp; i++) {
+            b32 tmp = i >= J->nlocal;
+            i32 k = tmp ? i - J->nlocal : i;
+            u8 t = tmp ? J->ttype[k] : J->lt[i];
+            av_putstr_(m, o, n % 12 ? S(", ") : n ? S(";\n        let ") : S("        let "));
+            av_fmt_(m, o, tmp ? "t%d = %s" : "l%d = %s", k, t == 0x69 ? "null" : "0");
+            if (!tmp && t == WT_I64) av_fmt_(m, o, ", h%d = 0", k);
+            n++;
+        }
+        if (n) av_putstr_(m, o, S(";\n"));
+        for (iz i = h0; i < o->len; i++) hdr += o->data[i] == '\n';
+        i32 blines = 0;
+        for (iz i = 0; i < J->b.len; i++) blines += J->b.data[i] == '\n';
+        // the body, labels used named, the rest dropped
+        for (iz i = 0; i < J->b.len; i++) {
+            u8 c = J->b.data[i];
+            if (c != 1) { av_put1_(m, o, c); continue; }
+            i32 lb = 0;
+            while (J->b.data[++i] != 2) lb = lb * 10 + (J->b.data[i] - '0');
+            if (J->used[lb]) av_fmt_(m, o, "L%d: ", lb);
+        }
+        av_putstr_(m, o, S("    }\n"));
+        if (M->nmap > map0) {   // what follows maps to no source
+            i32 x[5] = {J->line, 4, 0, 0, 0};
+            for (i32 k = 0; k < 5; k++) *PUSH(m, M->map, M->nmap, M->cmap) = x[k];
+        }
+        for (i32 k = map0; k < M->nmap; k += 5) M->map[k] += M->outline + hdr;
+        M->outline += hdr + blines + 1;
+    }
+    if (m->errors) return none;
+    // the table: functions, their types; the host gets them through adapt
+    if (M->hastab) {
+        av_putstr_(m, o, S("    const T = ["));
+        for (i32 i = 0; i < M->nelem; i++) {
+            if (i) av_putstr_(m, o, S(", "));
+            if (i % 8 == 7) av_putstr_(m, o, S("\n        "));
+            if (M->elem[i] < 0 || M->elem[i] >= M->nfn) av_putstr_(m, o, S("null"));
+            else av_putstr_(m, o, M->fid[M->elem[i]]);
+        }
+        av_putstr_(m, o, S("];\n    const TT = ["));
+        for (i32 i = 0; i < M->nelem; i++) {
+            if (i) av_putstr_(m, o, S(", "));
+            if (i % 16 == 15) av_putstr_(m, o, S("\n        "));
+            av_putdec_(m, o, M->elem[i] < 0 || M->elem[i] >= M->nfn ? -1 : canon[M->ftype[M->elem[i]]]);
+        }
+        av_putstr_(m, o, S("];\n    const SIG = ["));
+        for (i32 i = 0; i < M->ntypes; i++) {
+            static char const vc[4] = {'d', 'f', 'j', 'i'};   // f64 f32 i64 i32
+            av_jtype *t = &M->types[i];
+            av_putstr_(m, o, i ? S(", \"") : S("\""));
+            for (i32 k = 0; k < t->np + t->nr; k++) {
+                if (k == t->np) av_put1_(m, o, ':');
+                av_put1_(m, o, vc[t->p[k] - WT_F64]);
+            }
+            if (!t->nr) av_put1_(m, o, ':');
+            av_put1_(m, o, '"');
+        }
+        av_putstr_(m, o, S("];\n"));
+    }
+    for (i32 i = 0; i < M->nexp; i++) {
+        if (M->exps[i].kind == 2) M->helper[JH_MGROW] = 1;
+        if (M->exps[i].kind == 1) M->helper[JH_ADAPT] = 1;
+    }
+    // helpers
+    if (M->helper[JH_ROTR64]) M->helper[JH_ROTL64] = 1;
+    if (M->helper[JH_CTZ64]) M->helper[JH_CTZ] = 1;
+    if (M->helper[JH_POPCNT64]) M->helper[JH_POPCNT] = 1;
+    if (M->helper[JH_F32S64] || M->helper[JH_F32U64]) { M->helper[JH_F32S64] = 1; M->helper[JH_BIG] = 1; }
+    if (M->helper[JH_COPYSIGN] || M->helper[JH_F32BITS] || M->helper[JH_BITSF32] || M->helper[JH_F64BITS] || M->helper[JH_BITSF64]) M->helper[JH_SCRATCH] = 1;
+    if (M->helper[JH_DIVS] || M->helper[JH_DIVU] || M->helper[JH_REMS] || M->helper[JH_REMU] || M->helper[JH_CT] || M->helper[JH_MCOPY]
+        || M->helper[JH_MFILL] || M->helper[JH_TR64] || M->helper[JH_TR32S] || M->helper[JH_TR32U] || M->helper[JH_DIVS64]) M->helper[JH_TRAP] = 1;
+    for (i32 h = 0; h < JH_COUNT; h++) {
+        if (!M->helper[h] || !av_jhelpers_[h]) continue;
+        av_putstr_(m, o, S("    "));
+        for (char const *p = av_jhelpers_[h]; *p; p++) {
+            av_put1_(m, o, *p);
+            if (*p == '\n') av_putstr_(m, o, S("    "));
+        }
+        av_put1_(m, o, '\n');
+    }
+    // memory's contents, the start function
+    av_putstr_(m, o, S("    for (const [at, s] of data) { const b = atob(s); for (let i = 0; i < b.length; i++) u8[at + i] = b.charCodeAt(i); }\n"));
+    if (M->start >= 0 && M->start < M->nfn) av_fmt_(m, o, "    %S();\n", M->fid[M->start]);
+    // exports
+    av_putstr_(m, o, S("    return {\n"));
+    for (i32 i = 0; i < M->nexp; i++) {
+        av_jexp *e = &M->exps[i];
+        av_putstr_(m, o, S("        "));
+        av_jquote_(m, o, e->name);
+        av_putstr_(m, o, S(": "));
+        if (e->kind == 2) {
+            av_putstr_(m, o, S("{ get buffer() { return buf; }, grow(n) { const r = mgrow(n); if (r < 0) throw new RangeError(\"memory.grow failed\"); return r; } },\n"));
+            continue;
+        }
+        if (e->kind == 1) {
+            av_putstr_(m, o, S("{ get length() { return T.length; }, get(i) { return T[i] == null ? null : adapt(T[i], SIG[TT[i]]); } },\n"));
+            continue;
+        }
+        if (e->index < 0 || e->index >= M->nfn) continue;
+        av_jtype *t = &M->types[M->ftype[e->index]];
+        b32 wide = 0;
+        for (i32 k = 0; k < t->np + t->nr; k++) wide |= t->p[k] == WT_I64;
+        av_put1_(m, o, '(');
+        for (i32 k = 0; k < t->np; k++) av_fmt_(m, o, k ? ", a%d" : "a%d", k);
+        av_putstr_(m, o, S(") => "));
+        if (wide) {
+            av_putstr_(m, o, S("{ "));
+            for (i32 k = 0; k < t->np; k++) if (t->p[k] == WT_I64) av_fmt_(m, o, "const x%d = BigInt.asIntN(64, a%d); ", k, k);
+            av_putstr_(m, o, t->nr && t->p[t->np] == WT_I64 ? S("const r = ") : S("return "));
+        }
+        av_fmt_(m, o, "%S(", M->fid[e->index]);
+        for (i32 k = 0; k < t->np; k++) {
+            if (k) av_putstr_(m, o, S(", "));
+            switch (t->p[k]) {
+            case WT_I32: av_fmt_(m, o, "a%d | 0", k); break;
+            case WT_F32: av_fmt_(m, o, "Math.fround(a%d)", k); break;
+            case WT_F64: av_fmt_(m, o, "+a%d", k); break;
+            default: av_fmt_(m, o, "Number(BigInt.asIntN(32, x%d)), Number(x%d >> 32n)", k, k);
+            }
+        }
+        av_put1_(m, o, ')');
+        if (wide) {
+            if (t->nr && t->p[t->np] == WT_I64) av_putstr_(m, o, S("; return BigInt(H) << 32n | BigInt(r >>> 0);"));
+            else av_put1_(m, o, ';');
+            av_putstr_(m, o, S(" }"));
+        }
+        av_putstr_(m, o, S(",\n"));
+    }
+    av_putstr_(m, o, S("    };\n}\n"));
+    // the source map: version 3, the generated lines' segments
+    // [column, source, line, column], each relative to the one before
+    if (opt && opt->jsmap) {
+        static char const v64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        av_buf mp = {0};
+        av_putstr_(m, &mp, S("{\"version\":3,\"sources\":["));
+        for (i32 i = 0; i < M->nfiles; i++) {
+            if (i) av_put1_(m, &mp, ',');
+            av_jquote_(m, &mp, M->files[i]);
+        }
+        av_putstr_(m, &mp, S("],\"names\":[],\"mappings\":\""));
+        i32 line = 0, last = -1, pfile = 0, pline = 0, pcol = 0;
+        for (i32 k = 0; k < M->nmap; k += 5) {
+            i32 *x = &M->map[k];
+            if (x[0] <= last) continue;   // one segment a line, its statement's start
+            last = x[0];
+            while (line < x[0]) { av_put1_(m, &mp, ';'); line++; }
+            i32 v[4] = {x[1], x[2] - 1 - pfile, x[3] - 1 - pline, (x[4] > 0 ? x[4] - 1 : 0) - pcol};
+            i32 nv = x[2] ? 4 : 1;   // file 0: unmapped from here
+            if (x[2]) { pfile = x[2] - 1; pline = x[3] - 1; pcol = x[4] > 0 ? x[4] - 1 : 0; }
+            for (i32 j = 0; j < nv; j++) {   // VLQ: sign in the low bit, 5 bits a digit
+                u32 u = v[j] < 0 ? ((u32)-v[j] << 1) | 1 : (u32)v[j] << 1;
+                do {
+                    u32 dgt = u & 31;
+                    u >>= 5;
+                    av_put1_(m, &mp, v64[dgt | (u ? 32 : 0)]);
+                } while (u);
+            }
+        }
+        av_putstr_(m, &mp, S("\"}\n"));
+        *opt->jsmap = av_bufstr_(m, &mp);
+    }
+    if (opt && opt->jsmapurl.len) {
+        av_putstr_(m, o, S("//# sourceMappingURL="));
+        av_putstr_(m, o, opt->jsmapurl);
+        av_put1_(m, o, '\n');
+    }
+    return av_bufstr_(m, o);
+}
+
+static av_str av_jslink_(av_module *m, av_linkopts const *opt)
+{
+    av_linkopts o = {0};
+    if (opt) o = *opt;
+    if (!o.wasmmaxpages || o.wasmmaxpages > 32768) o.wasmmaxpages = 32768;   // 2 GiB
+    av_str w = av_wasmlink_(m, &o);
+    if (!w.len || m->errors) return (av_str){0, 0};
+    return av_jsmodule_(m, w, opt);
 }
 
 // ----------------------------------------------------------------------

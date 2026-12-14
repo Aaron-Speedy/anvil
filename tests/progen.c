@@ -15,7 +15,8 @@
 // freestanding (for clang --target=aarch64, with tests/a64rt.c's printf);
 // x links any number of objects. With ANVIL_TARGET=win64 it is for Windows
 // (a COFF object; x links a PE executable). With ANVIL_TARGET=wasm32 it is
-// a relocatable object for wasm-ld (the C half for clang --target=wasm32).
+// a relocatable object for wasm-ld (the C half for clang --target=wasm32);
+// with ANVIL_TARGET=js the same, the module's target AV_JS.
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -565,6 +566,7 @@ int main(int argc, char **argv)
     if (a64) av_target(M, tgt[0] == 'l' ? AV_LLVM_AARCH64 : AV_AARCH64);
     if (tgt && !strcmp(tgt, "win64")) av_target(M, AV_X86_64_WIN);
     if (tgt && !strcmp(tgt, "wasm32")) av_target(M, AV_WASM32);
+    if (tgt && !strcmp(tgt, "js")) av_target(M, AV_JS);   // o: a wasm32 object, for av_link's JavaScript
     if (tgt && !strcmp(tgt, "llvm")) av_target(M, AV_LLVM);   // o: LLVM IR
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
     if (getenv("ANVIL_OPTSTOP")) av_optstop_ = atoi(getenv("ANVIL_OPTSTOP"));

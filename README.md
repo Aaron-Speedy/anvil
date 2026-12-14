@@ -11,7 +11,9 @@ x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
 modules, linked with wasm objects and archives. And it writes textual
 LLVM IR (x86-64 and AArch64 Linux, the C ABI lowered as clang lowers it,
-with debug info) for opt, llc, lli or clang to finish.
+with debug info) for opt, llc, lli or clang to finish, and JavaScript: one
+ES module translated from the wasm32 code, for where WebAssembly is off
+(`docs/js.md`).
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -349,6 +351,12 @@ and leaves out the frame pointer where nothing needs it. See
   the module, and (through `tests/wasmld.c`, a wasm-ld on it) the
   language tests, ABI tests, random programs and anvil itself with
   wasi-libc in place of wasm-ld.
+- JavaScript (`tests/js.sh`, with node, clang and wasi-libc; chromium
+  when there): avcc `-target js` on the language tests at -O0, -O1 and
+  -O2 against clang's wasm32 output, the random ABI tests and random
+  programs against clang's C halves, the API's modules run by the wasm32
+  host code, source maps in node's stack traces, and a headless page with
+  and without the JIT (`--jitless`: no WebAssembly).
 - LLVM IR (`tests/llvm.sh`, with opt and clang; lli, gdb and qemu when
   there): avcc `-target llvm` on the language tests at -O0 and -O2,
   each through `opt -passes=verify` and clang at -O0 and -O2, against
@@ -404,6 +412,12 @@ They run under node, wasmtime or a browser's WASI shim:
 
     ./avcc -target wasm32-wasi --sysroot=$WASI_SYSROOT -O2 -o prog.wasm prog.c
 
+With `-target js` it makes JavaScript the same way (`docs/js.md`): a
+program is one ES module (`-g`: and a source map) that `js/wasi.js` runs
+in node or a page; `-S` makes one file's module:
+
+    ./avcc -target js -O2 -o prog.js prog.c
+
 With `-target llvm` (x86-64 Linux; `llvm-aarch64` for AArch64), or
 `-emit-llvm` as clang spells it, it writes LLVM IR: `-S` makes `prog.ll`,
 `-c` an object (bitcode with `-emit-llvm`) and a link an executable,
@@ -441,6 +455,9 @@ through clang (`AVCC_LLVMCC`) at avcc's `-O` level:
   wasi-libc's libsetjmp; a struct holding only an `__int128`
   is not passed as clang passes it (an error); no JIT, `AV_F80`, inline
   assembly, vector values or threads.
+- JavaScript (`AV_JS`): wasm32's limits, and memory up to 2 GiB, no
+  tail calls (a call and a return), 1.1x to 5x slower than WebAssembly with
+  a JIT and 2x to 3x its size gzipped (`docs/js.md`).
 - LLVM IR (`AV_LLVM`, `AV_LLVM_AARCH64`): triples
   `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, opaque
   pointers, no data layout (LLVM takes the triple's); tested with LLVM 23

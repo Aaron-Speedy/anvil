@@ -17,7 +17,8 @@
 // of objects. With ANVIL_TARGET=win64: Windows (COFF objects, PE executables;
 // the C half for mingw-w64 gcc). With ANVIL_TARGET=wasm32: a relocatable
 // object for wasm-ld beside clang --target=wasm32-wasip1's C half (long
-// double is double in anvil there, so none is generated).
+// double is double in anvil there, so none is generated). ANVIL_TARGET=js:
+// the same, the module's target AV_JS (its object is a wasm32 object).
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "../anvil.h"
@@ -443,7 +444,7 @@ int main(int argc, char **argv)
     rng = strtoull(argv[1], 0, 10) * 0x9e3779b97f4a7c15ull + 1;
     for (int i = 0; i < 4; i++) rnd(2);
     char const *tgt = getenv("ANVIL_TARGET");
-    w32 = tgt && !strcmp(tgt, "wasm32");
+    w32 = tgt && (!strcmp(tgt, "wasm32") || !strcmp(tgt, "js"));
     a64 = (tgt && (!strcmp(tgt, "aarch64") || !strcmp(tgt, "llvm-aarch64"))) || w32;
     gensig();
     char mode = argv[2][0];
@@ -455,7 +456,7 @@ int main(int argc, char **argv)
     }
     av_arena a = av_newarena(1 << 22);
     av_module *m = av_new(&a);
-    if (w32) av_target(m, AV_WASM32);
+    if (w32) av_target(m, strcmp(tgt, "js") ? AV_WASM32 : AV_JS);
     else if (a64) av_target(m, AV_AARCH64);
     if (tgt && !strcmp(tgt, "win64")) av_target(m, AV_X86_64_WIN);
     if (tgt && !strcmp(tgt, "llvm")) av_target(m, AV_LLVM);   // o: LLVM IR

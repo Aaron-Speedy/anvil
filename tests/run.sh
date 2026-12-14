@@ -148,6 +148,10 @@ if [ -f ../cparse/cparse.h ]; then
     NCSMITH=$((full ? 100 : 20)) tests/wasm.sh $T/avcc > $T/wasm 2>&1; r=$(last $T/wasm)
     case "$r" in *skipped*) note "wasm32 (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "wasm32 (node)" "ok: ${r#wasm tests: }";;
         *) note "wasm32 (node)" "$r"; head -10 $T/wasm;; esac
+    # JavaScript: avcc -target js under node and headless chromium (tests/js.sh)
+    NABIGEN=$((full ? 100 : 20)) NPROGEN=$((full ? 60 : 20)) tests/js.sh $T/avcc > $T/js 2>&1; r=$(last $T/js)
+    case "$r" in *skipped*) note "JavaScript (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "JavaScript (node)" "ok: ${r#js tests: }";;
+        *) note "JavaScript" "$r"; head -10 $T/js;; esac
 else
     note "avcc" "skipped (no ../cparse/cparse.h)"
 fi
