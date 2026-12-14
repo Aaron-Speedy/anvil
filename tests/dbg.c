@@ -2,7 +2,8 @@
 //
 //   dbg DIR    writes DIR/dbg.c (the source it pretends to be compiled
 //              from) and DIR/dbg (the executable, linked by anvil); built
-//              with -DDBG_JIT it runs the code in the JIT instead
+//              with -DDBG_JIT it runs the code in the JIT instead; also
+//              DIR/inl.c and DIR/inl (and inl.o): calls inlined at -O1
 // (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
 // this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
@@ -35,9 +36,70 @@ static char const source[] =
     "    return !big(r);\n"                         // 22
     "}\n";                                          // 23
 
+static char const inl_source[] =
+    "static int twice(int x)\n"                   // 1
+    "{\n"                                          // 2
+    "    return x * 2;\n"                          // 3
+    "}\n"                                          // 4
+    "static int thrice(int x)\n"                  // 5
+    "{\n"                                          // 6
+    "    return twice(x) + x;\n"                   // 7
+    "}\n"                                          // 8
+    "int main(int argc, char **argv)\n"           // 9
+    "{\n"                                          // 10
+    "    return thrice(argc) - 6;\n"               // 11
+    "}\n";                                         // 12
+
+// inl.c's program at -O1: twice inlined into thrice, thrice into main
+static int inl(char const *dir)
+{
+    char path[4096];
+    av_arena a = av_newarena(1 << 20);
+    av_module *m = av_new(&a);
+    av_optlevel(m, 1);
+    snprintf(path, sizeof(path), "%s/inl.c", dir);
+    av_srcfile(m, (av_str){path, (ptrdiff_t)strlen(path)});
+    FILE *f = fopen(path, "w");
+    if (!f) return 1;
+    fputs(inl_source, f);
+    fclose(f);
+    av_fn *tw = av_func(m, AV_S("twice"), AV_I32);
+    av_symflags(m, AV_S("twice"), AV_STATIC);
+    av_loc(tw, 1, 1);
+    av_val x = av_param(tw, AV_I32);
+    av_name(tw, x, AV_S("x"));
+    av_loc(tw, 3, 5);
+    av_ret(tw, av_mul(tw, x, av_int(tw, AV_I32, 2)));
+    av_fn *th = av_func(m, AV_S("thrice"), AV_I32);
+    av_symflags(m, AV_S("thrice"), AV_STATIC);
+    av_loc(th, 5, 1);
+    av_val y = av_param(th, AV_I32);
+    av_name(th, y, AV_S("x"));
+    av_loc(th, 7, 5);
+    av_ret(th, av_add(th, av_call(th, av_sym(th, AV_S("twice")), AV_I32, AV_ARGS(y)), y));
+    av_fn *mn = av_func(m, AV_S("main"), AV_I32);
+    av_loc(mn, 9, 1);
+    av_val argc = av_param(mn, AV_I32);
+    av_name(mn, argc, AV_S("argc"));
+    av_param(mn, AV_PTR);
+    av_loc(mn, 11, 5);
+    av_ret(mn, av_sub(mn, av_call(mn, av_sym(mn, AV_S("thrice")), AV_I32, AV_ARGS(argc)), av_int(mn, AV_I32, 6)));
+    av_str exe = av_link(&a, m, 0);
+    if (!exe.data) return av_printerrors(m);
+    snprintf(path, sizeof(path), "%s/inl", dir);
+    if (!av_writefile(path, exe, 1)) return 1;
+    av_str obj = av_object(&a, m);
+    if (!obj.data) return av_printerrors(m);
+    snprintf(path, sizeof(path), "%s/inl.o", dir);
+    return !av_writefile(path, obj, 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
+#ifndef DBG_JIT
+    if (inl(argv[1])) return 1;
+#endif
     char path[4096];
     av_arena a = av_newarena(1 << 20);
     av_module *m = av_new(&a);

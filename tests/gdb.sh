@@ -1,7 +1,9 @@
 #!/bin/sh
 # Debug info under gdb: breakpoints by line and function, backtraces,
 # stepping, arguments, locals and a struct, for an executable linked by
-# anvil, the same object linked by cc, and the code run in the JIT.
+# anvil, the same object linked by cc, and the code run in the JIT; and
+# calls inlined at -O1 (DW_TAG_inlined_subroutine): a breakpoint in a
+# function inlined twice over, the backtrace through both calls' lines.
 cd "$(dirname "$0")/.." || exit 1
 command -v gdb > /dev/null || { echo "gdb tests: skipped (no gdb)"; exit 0; }
 T=${TMPDIR:-/tmp}/anvil-gdb.$$
@@ -9,6 +11,7 @@ mkdir -p $T
 . tests/lib.sh
 cc -std=c99 -w -o $T/mk tests/dbg.c $(anvil_o -O0) && $T/mk $T || { echo "gdb tests: build failed"; exit 1; }
 cc -o $T/dbg-cc $T/dbg.o || exit 1
+cc -o $T/inl-cc $T/inl.o || exit 1
 cc -std=c99 -w -DDBG_JIT -o $T/dbg-jit tests/dbg.c $(anvil_o -O0) || exit 1
 fail=0
 check() {   # exe, description, gdb commands; expected patterns on stdin
@@ -64,6 +67,13 @@ check $exe "tbreak, until and frame info" "tbreak sum" "run" "up" "info frame" "
 caller of frame
 sum (n=4) at .*dbg.c:12
 = 14
+P
+done
+for exe in $T/inl $T/inl-cc; do
+check $exe "inlined calls: break in one, backtrace" "break twice" "run" "bt" <<'P'
+#0 .*twice .*at .*inl.c:3
+#1 .*thrice .*at .*inl.c:7
+#2 .*main .*at .*inl.c:11
 P
 done
 rm -rf $T

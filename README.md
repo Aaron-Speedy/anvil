@@ -280,7 +280,8 @@ I/O, and the JIT (mmap, dlsym).
   JSPI or, in every browser, in a Worker (`Atomics.wait`).
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
-  registers by optimized code, and `.eh_frame` for unwinding.
+  registers by optimized code, inlined calls (DW_TAG_inlined_subroutine,
+  with the line of each call), and `.eh_frame` for unwinding.
 
 Optimization levels (`av_optlevel`): 0 compiles fastest and gives about
 `gcc -O0` code. 1 works on SSA form:

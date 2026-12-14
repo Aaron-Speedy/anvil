@@ -1544,7 +1544,19 @@ typedef struct {
     i32     line;
     i16     col;
     i16     file;
+    i32     inl;       // the inlined call it came from: 1 + index into its function's inls, 0 if none
 } av_ins;
+
+// A call inlined (av_inline_): the callee's name and declaration, and the
+// call's place, inside the inlined call parent (1 + index, 0: the function
+// itself). Debug info's DW_TAG_inlined_subroutine.
+typedef struct {
+    i32    parent;
+    i32    sym;          // the callee's module symbol
+    av_str name;         // its name in debug info
+    i32    declline, declfile;
+    i32    line, col, file;   // the call
+} av_inl;
 
 typedef struct {
     av_type type;
@@ -1590,7 +1602,9 @@ struct av_fn {
     b32        dead;       // current position is unreachable
     i32        block;      // current label, for errors
     i32        line, col, file, declline, declfile;
+    i32        inl;         // the inlined call being made (av_ins.inl) by av_emit_
     av_str     dbgname;     // av_dbgname: its name in debug info, or none
+    av_inl    *inls;   i32 ninls, cinls;     // the calls inlined into it
 
     av_value  *vals;   i32 nvals, cvals;
     av_ins    *ins;    i32 nins,  cins;
@@ -2947,6 +2961,7 @@ static av_ins *av_emit_(av_fn *f, u8 op)
     in->line = f->line;
     in->col  = (i16)(f->col > 32767 ? 32767 : f->col < 0 ? 0 : f->col);
     in->file = (i16)f->file;
+    in->inl  = f->inl;
     if (av_isterm_(op)) f->dead = 1;
     return in;
 }
@@ -5945,7 +5960,7 @@ static const u8 av_wgpargs_[4] = {RCX, RDX, R8, R9};
 // Code generation
 // ----------------------------------------------------------------------
 
-typedef struct { iz off; i32 file, line, col; b32 pe; } av_row;
+typedef struct { iz off; i32 file, line, col; b32 pe; i32 inl; } av_row;
 
 // DWARF's numbers of the integer registers
 static const u8 av_dwreg_[16] = {0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -5965,6 +5980,8 @@ typedef struct {
     av_str   name;
     iz       start, end;
     i32      line, file;
+    i32      row0, row1;   // its rows in the output's
+    av_inl  *inls;  i32 ninls;   // the calls inlined into it
     av_type  ret;
     av_dtype retdt;
     b32      global;
@@ -6053,7 +6070,7 @@ typedef struct {
     i64        swpool;     // the pool index of the switch being lowered
     i32        fop;
     b32        ffloat;
-    i32        lastline, lastfile;
+    i32        lastline, lastfile, lastinl;
     i32        cur;             // block being emitted
     i32       *tmp;  i32 ntmp, ctmp;
     av_dfn    *dfn;
@@ -11607,14 +11624,16 @@ static void av_genins_(av_cg *g, i32 i)
     av_ins *in = &f->ins[i];
     av_module *m = g->m;
     if (g->out->debug && in->line && in->op != O_LABEL
-            && (in->line != g->lastline || in->file != g->lastfile)) {
+            && (in->line != g->lastline || in->file != g->lastfile || in->inl != g->lastinl)) {
         av_row *r = PUSH(m, g->out->rows, g->out->nrows, g->out->crows);
         r->off  = a->b->len;
         r->file = in->file;
         r->line = in->line;
         r->col  = in->col;
+        r->inl  = in->inl;
         g->lastline = in->line;
         g->lastfile = in->file;
+        g->lastinl  = in->inl;
     }
     if (g->dead && g->dead[i]) return;
     b32 x87 = in->type == AV_F80;
@@ -12739,6 +12758,20 @@ static void av_inline_(av_module *m, av_fn *f)
         for (i32 l = 0; l < g->nlbls; l++) if (av_iscold_(g, l)) av_setcold_(f, lmap[l]);
         i32 cont = av_newlbl_(f);
         av_ins base = call;   // location of the call
+        // debug info: the call's inline site (in the call's own), then the
+        // callee's sites under it
+        i32 site = f->ninls + 1;
+        av_inl *st = PUSH(m, f->inls, f->ninls, f->cinls);
+        st->parent = call.inl;
+        st->sym = f->vals[call.a].ref;
+        st->name = g->dbgname.len ? g->dbgname : m->syms[g->sym].name;
+        st->declline = g->declline, st->declfile = g->declfile;
+        st->line = call.line, st->col = call.col, st->file = call.file;
+        for (i32 k = 0; k < g->ninls; k++) {
+            av_inl *x = PUSH(m, f->inls, f->ninls, f->cinls);
+            *x = g->inls[k];
+            x->parent += site;   // 0 (g itself) -> the call's site
+        }
         // parameters from the arguments
         for (i32 p = 0; p < g->nparams; p++) {
             GROW(m, ni, nn, cnew, nn + 1);
@@ -12750,6 +12783,7 @@ static void av_inline_(av_module *m, av_fn *f)
             c->type = f->vals[c->dst].type;
             c->line = base.line;
             c->file = base.file;
+            c->inl = base.inl;
             if (av_isagg_(c->type)) {   // an aggregate: its bytes into the callee's slot
                 i32 da = av_slotaddr_(f, c->dst), sa = av_slotaddr_(f, (i32)f->pool[call.b + p]);
                 c = &ni[nn - 1];
@@ -12762,6 +12796,7 @@ static void av_inline_(av_module *m, av_fn *f)
         // the entry block of the callee has no label: it follows directly
         for (i32 k = 0; k < g->nins; k++) {
             av_ins in = g->ins[k];
+            in.inl += site;
             if (in.dst) in.dst = vmap[in.dst];
             if (in.a && in.op != O_LABEL && in.op != O_JMP) in.a = vmap[in.a];
             if (in.idx) in.idx = vmap[in.idx];
@@ -12814,6 +12849,7 @@ static void av_inline_(av_module *m, av_fn *f)
                     c->type = f->vals[call.dst].type;
                     c->line = in.line;
                     c->file = in.file;
+                    c->inl = in.inl;
                     if (av_isagg_(c->type)) {   // an aggregate result: its bytes
                         i32 da = av_slotaddr_(f, call.dst), sa = av_slotaddr_(f, in.a);
                         c = &ni[nn - 1];
@@ -14055,6 +14091,7 @@ static b32 av_orange_(av_opt *o, av_ob *b, i32 pos, i32 *def, i32 *nuse, i32 nv)
     si->b = av_intval_(f, t, lo);
     si->line = in->line;
     si->file = in->file;
+    si->inl  = in->inl;
     in = &f->ins[b->ins[pos]];
     in->op = O_CMP;
     in->sub = AV_ULE;
@@ -14251,6 +14288,7 @@ static void av_opeep_(av_opt *o)
                                 f->ins[d].dst = q = av_newval_(f, in->type, V_REG);
                                 f->ins[d].line = f->ins[rem].line;
                                 f->ins[d].file = f->ins[rem].file;
+                                f->ins[d].inl  = f->ins[rem].inl;
                                 ins3[n++] = d;
                             }
                             i32 mi = av_onew_(o, O_BIN);
@@ -14270,6 +14308,7 @@ static void av_opeep_(av_opt *o)
                             }
                             mu->line = in->line;
                             mu->file = in->file;
+                            mu->inl  = in->inl;
                             ins3[n++] = mi;
                             in->sub = B_SUB;
                             in->b = mu->dst;
@@ -16465,6 +16504,7 @@ static void av_osplitagg_(av_module *m, av_fn *f)
             c->line = in.line;
             c->col = in.col;
             c->file = in.file;
+            c->inl = in.inl;
             if (q < np) c->dst = r[q] = av_newval_(f, p->t, V_REG);
             else c->b = r[q - np];
         }
@@ -16599,7 +16639,7 @@ static void av_opromote_(av_module *m, av_fn *f)
     av_ins *old = f->ins;
     i32 nold = f->nins;
     b32 dead = f->dead;
-    i32 line = f->line, col = f->col, file = f->file;
+    i32 line = f->line, col = f->col, file = f->file, inl = f->inl;
     f->ins = 0;
     f->nins = f->cins = 0;
     f->dead = 0;
@@ -16614,6 +16654,7 @@ static void av_opromote_(av_module *m, av_fn *f)
         f->line = in.line;
         f->col = in.col;
         f->file = in.file;
+        f->inl = in.inl;
         av_type t = in.type, vt = g->vt, it = av_intofsize_(m->types[t].size);
         i64 sh = (pa->off - g->lo) * 8;
         b32 whole = pa->off == g->lo && m->types[t].size == m->types[vt].size;
@@ -16694,6 +16735,7 @@ static void av_opromote_(av_module *m, av_fn *f)
     f->line = line;
     f->col = col;
     f->file = file;
+    f->inl = inl;
     for (i32 i = 0; i < f->nins; i++) if (f->ins[i].op == O_LABEL) f->lbl[f->ins[i].imm] = i;
 }
 
@@ -16830,7 +16872,7 @@ static void av_otailrec_(av_module *m, av_fn *f)
     i32 cap = n + 8 + nsite * (f->nparams * 2 + 6), nn = 0;
     av_ins *ni = NEW(m, cap, av_ins);
     av_ins *old = f->ins;
-#define TR_EMIT(o_) (GROW(m, ni, nn, cap, nn + 1), av_zero_(&ni[nn], (iz)sizeof(av_ins)), ni[nn].op = (o_), ni[nn].line = at.line, ni[nn].file = at.file, &ni[nn++])
+#define TR_EMIT(o_) (GROW(m, ni, nn, cap, nn + 1), av_zero_(&ni[nn], (iz)sizeof(av_ins)), ni[nn].op = (o_), ni[nn].line = at.line, ni[nn].file = at.file, ni[nn].inl = at.inl, &ni[nn++])
     av_ins at = old[0], *e;
     if (acc) {
         i64 id = aop == B_MUL ? 1 : aop == B_AND ? -1 : 0;
@@ -17328,6 +17370,7 @@ static void av_taildup_(av_module *m, av_fn *f)
                 ni[n] = f->ins[b + k];
                 ni[n].line = in->line;   // where the jump was
                 ni[n].file = in->file;
+                ni[n].inl = in->inl;
                 n++;
             }
             continue;
@@ -17552,6 +17595,7 @@ static void av_splitloops_(av_cg *g, av_module *m, av_fn *f)
                 c->type = f->vals[pr[k].v].type;
                 c->line = f->ins[i].line;
                 c->file = f->ins[i].file;
+                c->inl = f->ins[i].inl;
             }
         }
         ni[nn++] = f->ins[i];
@@ -17776,6 +17820,9 @@ static void av_genfn_(av_out *out, av_fn *f)
     df->ret   = f->ret;
     df->retdt = f->retdt;
     df->global = !(m->syms[f->sym].flags & AV_STATIC);
+    df->row0  = out->nrows;
+    df->inls  = f->inls;
+    df->ninls = f->ninls;
     av_asm *a = &g->a;
     if (out->debug) {   // line 0 without one: not the previous function's last line
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
@@ -17825,11 +17872,12 @@ static void av_genfn_(av_out *out, av_fn *f)
     av_genparams_(g);
     if (out->debug) {
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
-        i32 line = f->declline, file = f->declfile;
+        i32 line = f->declline, file = f->declfile, inl = 0;
         for (i32 i = 0; i < f->nins; i++) {
             if (f->ins[i].line) {
                 line = f->ins[i].line;
                 file = f->ins[i].file;
+                inl = f->ins[i].inl;
                 break;
             }
         }
@@ -17837,8 +17885,10 @@ static void av_genfn_(av_out *out, av_fn *f)
         r->file = file;
         r->line = line;
         r->pe   = 1;
+        r->inl  = inl;
         g->lastline = line;
         g->lastfile = file;
+        g->lastinl  = inl;
     }
     iz *boff = NEW(m, g->nblk + 1, iz);
     i32 *fwd = NEW(m, g->nblk + 1, i32);   // a block whose code is one jmp: its target
@@ -17891,6 +17941,7 @@ static void av_genfn_(av_out *out, av_fn *f)
         else av_patch32_(a, fx->at, boff[fx->blk]);
     }
     df->end = a->b->len;
+    df->row1 = out->nrows;
     out->o.syms[df->sym].value = start;
     out->o.syms[df->sym].size  = df->end - start;
     av_dbgvars_(g, start);
@@ -19805,14 +19856,16 @@ static void av_agenins_(av_cg *g, i32 i)
     av_ins *in = &f->ins[i];
     av_module *m = g->m;
     if (g->out->debug && in->line && in->op != O_LABEL
-            && (in->line != g->lastline || in->file != g->lastfile)) {
+            && (in->line != g->lastline || in->file != g->lastfile || in->inl != g->lastinl)) {
         av_row *r = PUSH(m, g->out->rows, g->out->nrows, g->out->crows);
         r->off  = av_apc_(g);
         r->file = in->file;
         r->line = in->line;
         r->col  = in->col;
+        r->inl  = in->inl;
         g->lastline = in->line;
         g->lastfile = in->file;
+        g->lastinl  = in->inl;
     }
     if (g->dead && g->dead[i]) return;
     switch (in->op) {
@@ -20228,6 +20281,9 @@ static void av_agenfn_(av_out *out, av_fn *f)
     df->ret   = f->ret;
     df->retdt = f->retdt;
     df->global = !(m->syms[f->sym].flags & AV_STATIC);
+    df->row0  = out->nrows;
+    df->inls  = f->inls;
+    df->ninls = f->ninls;
     if (out->debug) {   // line 0 without one: not the previous function's last line
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
         r->off  = start;
@@ -20262,11 +20318,12 @@ static void av_agenfn_(av_out *out, av_fn *f)
     av_agenparams_(g);
     if (out->debug) {
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
-        i32 line = f->declline, file = f->declfile;
+        i32 line = f->declline, file = f->declfile, inl = 0;
         for (i32 i = 0; i < f->nins; i++) {
             if (f->ins[i].line) {
                 line = f->ins[i].line;
                 file = f->ins[i].file;
+                inl = f->ins[i].inl;
                 break;
             }
         }
@@ -20274,8 +20331,10 @@ static void av_agenfn_(av_out *out, av_fn *f)
         r->file = file;
         r->line = line;
         r->pe   = 1;
+        r->inl  = inl;
         g->lastline = line;
         g->lastfile = file;
+        g->lastinl  = inl;
     }
     iz *boff = NEW(m, g->nblk + 1, iz);
     i32 *fwd = NEW(m, g->nblk + 1, i32);   // a block whose code is one b: its target
@@ -20315,6 +20374,7 @@ static void av_agenfn_(av_out *out, av_fn *f)
         else if (!av_apatch_(g, fx->at, boff[fx->blk])) av_cgerr_(g, -1, "function too large for its branches");
     }
     df->end = av_apc_(g);
+    df->row1 = out->nrows;
     out->o.syms[df->sym].value = start;
     out->o.syms[df->sym].size  = df->end - start;
     av_dbgvars_(g, start);
@@ -20524,7 +20584,9 @@ enum {
     DW_TAG_array_type = 0x01, DW_TAG_formal_parameter = 0x05, DW_TAG_member = 0x0d,
     DW_TAG_pointer_type = 0x0f, DW_TAG_compile_unit = 0x11, DW_TAG_structure_type = 0x13,
     DW_TAG_union_type = 0x17, DW_TAG_subrange_type = 0x21, DW_TAG_base_type = 0x24,
-    DW_TAG_subprogram = 0x2e, DW_TAG_variable = 0x34,
+    DW_TAG_subprogram = 0x2e, DW_TAG_variable = 0x34, DW_TAG_inlined_subroutine = 0x1d,
+    DW_AT_inline = 0x20, DW_AT_abstract_origin = 0x31, DW_AT_ranges = 0x55,
+    DW_AT_call_column = 0x57, DW_AT_call_file = 0x58, DW_AT_call_line = 0x59,
     DW_AT_location = 0x02, DW_AT_name = 0x03, DW_AT_byte_size = 0x0b,
     DW_AT_stmt_list = 0x10, DW_AT_low_pc = 0x11, DW_AT_high_pc = 0x12,
     DW_AT_language = 0x13, DW_AT_producer = 0x25, DW_AT_count = 0x37,
@@ -20541,6 +20603,7 @@ enum {
     AB_CU = 1, AB_FN, AB_FNVOID, AB_PARAM, AB_VAR, AB_BASE, AB_PTR, AB_STRUCT,
     AB_MEMBER, AB_UNION, AB_ARRAY, AB_RANGE, AB_OPAQUE, AB_PTRT, AB_DSTRUCT, AB_DUNION,
     AB_DMEMBER, AB_BMEMBER, AB_TYPEDEF, AB_RANGE0, AB_GVAR, AB_PARAML, AB_VARL,
+    AB_ABSFN, AB_INL,
 };
 
 static void av_abbrev_(av_module *m, av_buf *b, i32 code, i32 tag, b32 children, ...)
@@ -20634,7 +20697,72 @@ static void av_dwtype_(av_out *out, av_buf *b, av_type t)
     }
 }
 
-static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sloc)
+// The calls inlined into df (av_inl), as DW_TAG_inlined_subroutine DIEs
+// under its subprogram's: each with its callee (absdie: the abstract
+// subprogram's DIE, by symbol), the call's place, and the code that came
+// from it as address ranges (.debug_ranges, from the unit's base): a row's
+// code is its inline site's and each one's around that.
+static void av_dwinls_(av_out *out, av_buf *b, av_osec *is, av_dfn *df, i32 *absdie, i32 sranges)
+{
+    av_module *m = out->m;
+    i32 n = df->ninls;
+    if (!n || df->row1 <= df->row0) return;
+    struct { iz lo, hi; i32 next; } *rg = 0;
+    i32 nr = 0, cr = 0;
+    i32 *head = NEW(m, n + 1, i32), *tail = NEW(m, n + 1, i32);   // each site's ranges: a list
+    for (i32 i = df->row0; i < df->row1; i++) {
+        av_row *r = &out->rows[i];
+        iz a = r->off, e = i + 1 < df->row1 ? out->rows[i + 1].off : df->end;
+        if (e > df->end) e = df->end;
+        if (a >= e) continue;
+        // its site and each around it (parents come first: k falls)
+        for (i32 k = r->inl; k > 0 && k <= n; k = df->inls[k - 1].parent < k ? df->inls[k - 1].parent : 0) {
+            i32 t = tail[k];
+            if (t && rg[t - 1].hi == a) { rg[t - 1].hi = e; continue; }   // goes on from its last
+            GROW(m, rg, nr, cr, nr + 1);
+            rg[nr].lo = a, rg[nr].hi = e, rg[nr].next = 0;
+            nr++;
+            if (t) rg[t - 1].next = nr;
+            else head[k] = nr;
+            tail[k] = nr;
+        }
+    }
+    // the tree: each site's first child and next sibling, in order
+    i32 *kid = NEW(m, n + 1, i32), *sib = NEW(m, n + 1, i32), *last = NEW(m, n + 1, i32);
+    for (i32 k = 1; k <= n; k++) {
+        i32 p = df->inls[k - 1].parent;
+        if (p < 0 || p >= k) continue;
+        if (last[p]) sib[last[p]] = k;
+        else kid[p] = k;
+        last[p] = k;
+    }
+    av_buf *rb = &out->o.secs[sranges].b;
+    i32 *stack = NEW(m, n + 1, i32), sp = 0;
+    for (i32 k = kid[0]; k; ) {   // pre-order; a site without code is left out with what is under it
+        av_inl *x = &df->inls[k - 1];
+        b32 has = head[k] && absdie[x->sym];
+        if (has) {
+            av_putuleb_(m, b, AB_INL);
+            av_putle_(m, b, (u64)absdie[x->sym], 4);
+            av_addrel_(m, is, b->len, av_rabs32_(m), out->o.secs[sranges].sym, rb->len);
+            av_putle_(m, b, 0, 4);
+            for (i32 q = head[k]; q; q = rg[q - 1].next) {
+                av_putle_(m, rb, (u64)rg[q - 1].lo, 8);
+                av_putle_(m, rb, (u64)rg[q - 1].hi, 8);
+            }
+            av_putz_(m, rb, 16);
+            av_putuleb_(m, b, (u64)(x->file ? x->file : 1));
+            av_putuleb_(m, b, (u64)(x->line > 0 ? x->line : 0));
+            av_putuleb_(m, b, (u64)(x->col > 0 ? x->col : 0));
+        }
+        if (has && kid[k]) { stack[sp++] = k; k = kid[k]; continue; }
+        if (has) av_put1_(m, b, 0);   // no children
+        while (!sib[k] && sp) { k = stack[--sp]; av_put1_(m, b, 0); }
+        k = sib[k];
+    }
+}
+
+static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sloc, i32 sranges)
 {
     av_module *m = out->m;
     av_obj *o = &out->o;
@@ -20687,6 +20815,13 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
     av_abbrev_(m, ab, AB_GVAR, DW_TAG_variable, 0, DW_AT_name, DW_FORM_string,
                DW_AT_type, DW_FORM_ref4, DW_AT_external, DW_FORM_flag,
                DW_AT_location, DW_FORM_exprloc, 0);
+    av_abbrev_(m, ab, AB_ABSFN, DW_TAG_subprogram, 0, DW_AT_name, DW_FORM_string,
+               DW_AT_decl_file, DW_FORM_udata, DW_AT_decl_line, DW_FORM_udata,
+               DW_AT_inline, DW_FORM_data1, 0);
+    av_abbrev_(m, ab, AB_INL, DW_TAG_inlined_subroutine, 1,
+               DW_AT_abstract_origin, DW_FORM_ref4, DW_AT_ranges, DW_FORM_sec_offset,
+               DW_AT_call_file, DW_FORM_udata, DW_AT_call_line, DW_FORM_udata,
+               DW_AT_call_column, DW_FORM_udata, 0);
     av_put1_(m, ab, 0);
 
     i32 textsym = o->secs[out->stext].sym;
@@ -20808,6 +20943,23 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
         av_addrel_(m, is, b->len, av_rabs64_(m), os, 0);
         av_putle_(m, b, 0, 8);
     }
+    // the functions inlined somewhere: an abstract subprogram each (by
+    // symbol), what their inlined calls name
+    i32 *absdie = NEW(m, m->nsyms + 1, i32);
+    for (i32 i = 0; i < out->nfns; i++) {
+        av_dfn *df = &out->fns[i];
+        for (i32 k = 0; k < df->ninls; k++) {
+            av_inl *x = &df->inls[k];
+            if (x->sym < 0 || x->sym >= m->nsyms || absdie[x->sym]) continue;
+            absdie[x->sym] = (i32)b->len;
+            av_putuleb_(m, b, AB_ABSFN);
+            av_putstr_(m, b, x->name);
+            av_put1_(m, b, 0);
+            av_putuleb_(m, b, (u64)(x->declfile ? x->declfile : 1));
+            av_putuleb_(m, b, (u64)(x->declline > 0 ? x->declline : 0));
+            av_put1_(m, b, 1);   // DW_INL_inlined
+        }
+    }
     for (i32 i = 0; i < out->nfns; i++) {
         av_dfn *df = &out->fns[i];
         b32 isvoid = df->ret == AV_VOID;
@@ -20855,6 +21007,7 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
             av_putuleb_(m, b, (u64)loc.len);
             av_put_(m, b, loc.data, loc.len);
         }
+        av_dwinls_(out, b, is, df, absdie, sranges);
         av_put1_(m, b, 0);
     }
     av_put1_(m, b, 0);
@@ -21124,6 +21277,7 @@ static void av_cgall_(av_out *out, av_module *m)
             }
             av_addrel_(m, text, x->off + base, x->type, sym, add);
         }
+        i32 row = out->nrows;
         for (i32 r = 0; r < fr->nrows; r++) {
             av_row *x = PUSH(m, out->rows, out->nrows, out->crows);
             *x = fr->rows[r];
@@ -21131,6 +21285,8 @@ static void av_cgall_(av_out *out, av_module *m)
         }
         av_dfn *df = PUSH(m, out->fns, out->nfns, out->cfns);
         *df = fr->df;
+        df->row0 += row;
+        df->row1 += row;
         df->start += base;
         df->end += base;
         out->o.syms[df->sym].value = df->start;
@@ -21260,7 +21416,9 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
         av_secsym_(out, sl);
         i32 sloc = av_addsec_(m, o, ".debug_loc", SHT_PROGBITS, 0, 1);
         av_secsym_(out, sloc);
-        av_debuginfo_(out, si, sa, sl, sloc);
+        i32 sranges = av_addsec_(m, o, ".debug_ranges", SHT_PROGBITS, 0, 1);
+        av_secsym_(out, sranges);
+        av_debuginfo_(out, si, sa, sl, sloc, sranges);
     }
     // an external that only unreachable code named (code after a return,
     // under a constant condition) is weak: no import, no link error

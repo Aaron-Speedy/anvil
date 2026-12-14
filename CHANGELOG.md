@@ -13,6 +13,12 @@ Added:
   the symbol table keeps the symbol. A debug scalar named `bool` or
   `_Bool` is DW_ATE_boolean in DWARF (gdb prints true and false), as the
   LLVM IR already had it.
+- Calls inlined by the optimizer are in the DWARF: a
+  DW_TAG_inlined_subroutine for each (its callee, the call's file, line
+  and column, its code as address ranges in `.debug_ranges`), nested as
+  the calls were, so gdb's backtrace and `addr2line -i` show each inlined
+  call with the line it was made from. An instruction keeps its inlined
+  call (4 more bytes an instruction while compiling).
 - A function without source lines (no `av_loc`) has line 0 in the DWARF
   line table: gdb shows no line for it, where it showed the previous
   function's last line.
