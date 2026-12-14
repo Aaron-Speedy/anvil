@@ -847,8 +847,11 @@ av_str av_listing(av_arena *, av_module *, av_str obj);
 // Unless entry is given, a built-in _start calls main(argc, argv, envp)
 // and exits with its result (through __libc_start_main when linked
 // dynamically); main must be defined. opt may be null for the defaults.
-// For AArch64 only static executables, with a _start that also sets up
-// thread-local storage.
+// For AArch64 static executables, with a _start that also sets up
+// thread-local storage, and shared libraries (Android's lib<name>.so):
+// imported functions called through PLT stubs bound at load time
+// (DF_BIND_NOW), no TLS descriptors, IFUNCs or copy relocations; libs
+// name the DT_NEEDED libraries (libc.so.6 if none: give Android's).
 //
 // Windows (AV_X86_64_WIN): objs are COFF objects, archives (static
 // libraries and import libraries: mingw's libkernel32.a, libmsvcrt.a and
@@ -921,6 +924,16 @@ typedef struct {
     // For debugging, and for hosts that call functions by table index:
     // every defined function then has a table slot.
     int32_t       wasmkeepall;
+    // A shared library binding its own global symbols to its own
+    // definitions (ld -Bsymbolic): no other library or the executable
+    // can interpose them, and references to them need no symbol lookup
+    // at load time (R_*_RELATIVE). For a program packaged as a library
+    // (Android's lib<name>.so), whose names must not meet the process's.
+    int32_t       symbolic;
+    // The ELF segments' alignment (ld -z max-page-size): 0 is 4 KiB on
+    // x86-64 and 64 KiB on AArch64; else a power of two from 4 KiB to
+    // 64 KiB. Android wants 16 KiB on both (its 16 KiB-page devices).
+    int32_t       maxpage;
 } av_linkopts;
 av_str av_link(av_arena *, av_module *, av_linkopts const *);
 
@@ -23261,7 +23274,8 @@ struct av_image {
     u64         size, textsize, rend, rxend;
     iz          pltfde;
     b32         placed;
-    b32         a64;        // AArch64 objects (static links only)
+    b32         a64;        // AArch64 objects (static links and shared libraries)
+    b32         symbolic;   // a shared library binding to itself (-Bsymbolic)
     u64         page;       // segment alignment
     u64         tlsblk;     // AArch64, built-in _start: the TLS block in .bss
 };
@@ -23382,7 +23396,7 @@ static b32 av_preempt_(av_image *L, av_gsym *g)
 {
     if (!g) return 0;
     if (g->import) return !g->copy;
-    return L->shared && g->exp && (L->objs[g->obj].syms[g->sym].vis & 3) != 3;
+    return L->shared && !L->symbolic && g->exp && (L->objs[g->obj].syms[g->sym].vis & 3) != 3;
 }
 
 static i32 av_gotslot_(av_image *L, i32 oi, i32 si, b32 add);
@@ -23477,6 +23491,88 @@ static b32 av_istls_(av_image *L, i32 oi, i32 si)
     return 0;
 }
 
+// ----------------------------------------------------------------------
+// AArch64 shared libraries (mobile: Android's lib<name>.so)
+// ----------------------------------------------------------------------
+// From position-independent code (av_pic): calls to imported functions
+// go through 16-byte PLT stubs that jump through their GOT slots, which
+// the loader fills at load time (DF_BIND_NOW: no lazy binding, so no
+// PLT0 and no .rela.plt); addresses in data are R_AARCH64_RELATIVE, or
+// R_AARCH64_ABS64 for preemptible symbols. The linker records dynamic
+// relocations by their x86-64 numbers (av_drel) and writes AArch64's.
+// Thread-locals reached by initial exec become R_AARCH64_TLS_TPREL64
+// (Android's loader refuses those in a library it dlopens: avoid TLS).
+// Not supported: IFUNCs, TLS descriptors and local exec in a library.
+static void av_wr_(u8 *p, u64 v, i32 n);
+static iz av_pltsz_(av_image *L) { return L->a64 ? 16 : 8; }
+
+static b32 av_isabs64_(av_image *L, u32 t)
+{
+    return L->a64 ? t == R_AARCH64_ABS64 : t == R_X86_64_64;
+}
+
+static u32 av_adyntype_(u32 t)
+{
+    switch (t) {
+    case R_X86_64_64:        return R_AARCH64_ABS64;
+    case R_X86_64_COPY:      return 1024;   // R_AARCH64_COPY
+    case R_X86_64_GLOB_DAT:  return 1025;   // R_AARCH64_GLOB_DAT
+    case R_X86_64_JUMP_SLOT: return 1026;   // R_AARCH64_JUMP_SLOT
+    case R_X86_64_RELATIVE:  return 1027;   // R_AARCH64_RELATIVE
+    case R_X86_64_DTPMOD64:  return 1028;   // R_AARCH64_TLS_DTPMOD64
+    case R_X86_64_DTPOFF64:  return 1029;   // R_AARCH64_TLS_DTPREL64
+    case R_X86_64_TPOFF64:   return 1030;   // R_AARCH64_TLS_TPREL64
+    case R_X86_64_IRELATIVE: return 1032;   // R_AARCH64_IRELATIVE
+    default:                 return t;
+    }
+}
+
+// The PLT stub at p (address at) for the GOT slot at slot.
+static void av_aplt_(u8 *p, u64 at, u64 slot)
+{
+    i64 pd = (i64)((slot & ~(u64)0xfff) - (at & ~(u64)0xfff)) >> 12;
+    u32 lo = (u32)slot & 0xfff;
+    av_wr_(p, 0x90000010u | ((u32)pd & 3) << 29 | (((u32)pd >> 2) & 0x7ffffu) << 5, 4);   // adrp x16
+    av_wr_(p + 4, 0xf9400211u | (lo >> 3) << 10, 4);   // ldr x17, [x16, #lo]
+    av_wr_(p + 8, 0x91000210u | lo << 10, 4);          // add x16, x16, #lo
+    av_wr_(p + 12, 0xd61f0220u, 4);                    // br x17
+}
+
+// A relocation in an allocated section of an AArch64 shared library: a
+// call to an import gets a PLT stub; what position-dependent code does
+// (absolute addresses narrower than 64 bits, direct references to
+// symbols that may bind elsewhere, local exec TLS) is an error.
+static void av_ashared_(av_image *L, av_obj *o, av_osec *s, av_orel *r, av_osym *sym, av_gsym *g)
+{
+    u32 t = r->type;
+    if (t == R_AARCH64_CALL26 || t == R_AARCH64_JUMP26) {
+        if (g && g->import && g->plt < 0) {
+            *PUSH(L->m, L->plt, L->nplt, L->cplt) = sym->glob;
+            g->plt = L->nplt - 1;
+        }
+        return;
+    }
+    b32 abs = sym->sec == SEC_ABS || (g && g->obj >= 0 && L->objs[g->obj].syms[g->sym].sec == SEC_ABS);
+    b32 direct = t == R_AARCH64_ADR_PREL_PG_HI21 || t == R_AARCH64_ADR_PREL_PG_HI21_NC
+              || t == R_AARCH64_ADD_ABS_LO12_NC || t == R_AARCH64_ADR_PREL_LO21
+              || t == R_AARCH64_LD_PREL_LO19 || t == R_AARCH64_PREL32 || t == R_AARCH64_PREL64
+              || t == R_AARCH64_LDST8_ABS_LO12_NC || t == R_AARCH64_LDST16_ABS_LO12_NC
+              || t == R_AARCH64_LDST32_ABS_LO12_NC || t == R_AARCH64_LDST64_ABS_LO12_NC
+              || t == R_AARCH64_LDST128_ABS_LO12_NC;
+    b32 fixed = t == R_AARCH64_ABS32 || t == R_AARCH64_ABS16 || (t >= 263 && t <= 269)
+             || t == R_AARCH64_TLSLE_ADD_TPREL_HI12 || t == R_AARCH64_TLSLE_ADD_TPREL_LO12
+             || t == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC;
+    if (t == R_AARCH64_TLSDESC_ADR_PAGE21 || t == R_AARCH64_TLSDESC_LD64_LO12
+            || t == R_AARCH64_TLSDESC_ADD_LO12 || t == R_AARCH64_TLSDESC_CALL) {
+        av_lerr_(L, "%S: TLS descriptors (%S in %S) are not supported in an aarch64 shared library",
+                 o->name, sym->name, s->name);
+    } else if (!abs && (fixed || (direct && av_preempt_(L, g)))) {
+        av_lerr_(L, "%S: relocation to %S in %S cannot be used in a shared library:"
+                 " compile with -fPIC", o->name, sym->name, s->name);
+    }
+}
+// ---- end of AArch64 shared libraries -----------------------------------
+
 // Placement class of an input section (see av_linkprep_ placement); for
 // class 1 the priority of .init_array.N or .fini_array.N.
 static i32 av_secclass_(av_str n, i64 *prio)
@@ -23570,7 +23666,7 @@ static b32 av_linkprep_(av_image *L)
             // a shared library's read-only data that holds addresses is
             // relocated by the loader, so it is written
             for (i32 k = 0; k < s->nrels && L->shared && s->out == LS_RODATA; k++) {
-                if (s->rels[k].type == R_X86_64_64) s->out = LS_DATA;
+                if (av_isabs64_(L, s->rels[k].type)) s->out = LS_DATA;   // (aarch64 too)
             }
         }
         for (i32 i = 1; i < o->nsecs; i++) {
@@ -23724,6 +23820,7 @@ static b32 av_linkprep_(av_image *L)
                 if (L->a64) {
                     if ((s->flags & SHF_ALLOC) && (sym->type == STT_GNU_IFUNC || (g && g->type == STT_GNU_IFUNC)))
                         av_lerr_(L, "%S: IFUNC %S is not supported on aarch64", o->name, sym->name);
+                    else if (L->shared && (s->flags & SHF_ALLOC)) av_ashared_(L, o, s, r, sym, g);   // mobile
                     continue;
                 }
                 if ((s->flags & SHF_ALLOC) && (sym->type == STT_GNU_IFUNC
@@ -23975,7 +24072,7 @@ static b32 av_linkprep_(av_image *L)
         g->copy = 2;
         ls[LS_BSS].size += g->libsize;
     }
-    if (L->nplt) {
+    if (L->nplt && !L->a64) {   // (aarch64's stubs have none: they keep the caller's frame)
         // unwind info for the PLT: the CIE's initial rules (CFA = rsp+8)
         static const u8 cie[24] = {
             20, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, 16, 1, 0x1b,
@@ -24009,7 +24106,7 @@ static b32 av_linkprep_(av_image *L)
         }
     }
     // PLT and GOT contents are filled when relocating
-    av_putz_(m, &ls[LS_PLT].b, 8*(iz)L->nplt);
+    av_putz_(m, &ls[LS_PLT].b, av_pltsz_(L)*(iz)L->nplt);
     av_putz_(m, &ls[LS_GOT].b, 8*(iz)(L->ngot + L->nplt));   // the PLT's slots last
     ls[LS_PLT].align = ls[LS_GOT].align = 8;
     if (ls[LS_TDATA].b.len || ls[LS_TBSS].size) {
@@ -24205,7 +24302,7 @@ static b32 av_linkprep_(av_image *L)
                 for (i32 k = 0; k < s->nrels; k++) {
                     av_orel *r = &s->rels[k];
                     av_osym *sym = &o->syms[r->sym];
-                    if (r->type != R_X86_64_64) continue;
+                    if (!av_isabs64_(L, r->type)) continue;
                     av_gsym *g = sym->glob >= 0 && sym->bind != STB_LOCAL ? &L->g[sym->glob] : 0;
                     b32 pre = av_preempt_(L, g);
                     b32 abs = sym->sec == SEC_ABS || (g && g->obj >= 0
@@ -24301,7 +24398,7 @@ static b32 av_linkprep_(av_image *L)
     for (i32 gi = 0; gi < L->ng; gi++) {
         av_gsym *g = &L->g[gi];
         if (g->obj >= 0 && g->plt >= 0) {
-            g->addr = ls[LS_PLT].addr + 8*(u64)g->plt;   // an IFUNC
+            g->addr = ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)g->plt;   // an IFUNC
         } else if (g->obj >= 0 && L->objs[g->obj].syms[g->sym].sec != SEC_COMMON) {
             av_osym *s = &L->objs[g->obj].syms[g->sym];
             if (s->sec == SEC_ABS) g->addr = (u64)s->value;   // absolute: fixed later
@@ -24317,7 +24414,7 @@ static b32 av_linkprep_(av_image *L)
         } else if (g->copy) {
             continue;
         } else if (g->obj < 0 && g->plt >= 0) {
-            g->addr = ls[LS_PLT].addr + 8*(u64)g->plt;   // calls go through the PLT
+            g->addr = ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)g->plt;   // calls go through the PLT
         } else if (g->obj < 0 && !L->jit) {
             g->addr = 0;
         }
@@ -24488,16 +24585,17 @@ static b32 av_linkapply_(av_image *L, u64 base)
     // absolute symbol addresses in the JIT are already absolute
     #define AV_ABSADDR(g) ((g)->obj < 0 && L->jit && (g)->plt < 0)
     for (i32 i = 0; i < L->nplt; i++) {
-        u8 *p = ls[LS_PLT].b.data + 8*i;
-        u64 at = ls[LS_PLT].addr + 8*(u64)i;
+        u8 *p = ls[LS_PLT].b.data + av_pltsz_(L)*i;
+        u64 at = ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)i;
         u64 slot = ls[LS_GOT].addr + 8*(u64)(L->ngot + i);
+        if (L->a64) { av_aplt_(p, at, slot); continue; }   // mobile
         p[0] = 0xff;
         p[1] = 0x25;
         av_wr_(p + 2, slot - (at + 6), 4);
         p[6] = 0x66;
         p[7] = 0x90;
     }
-    if (L->nplt) {
+    if (L->nplt && !L->a64) {
         u64 at = base + ls[LS_EHFRAME].addr + (u64)L->pltfde + 8;
         av_wr_(ls[LS_EHFRAME].b.data + L->pltfde + 8, base + ls[LS_PLT].addr - at, 4);
     }
@@ -24692,7 +24790,8 @@ static b32 av_linkapply_(av_image *L, u64 base)
             {4, base + ls[LS_HASH].addr}, {5, base + ls[LS_DYNSTR].addr},
             {6, base + ls[LS_DYNSYM].addr}, {10, (u64)ls[LS_DYNSTR].b.len}, {11, 24},
             {7, base + ls[LS_RELADYN].addr}, {8, (u64)ls[LS_RELADYN].b.len}, {9, 24},
-            {21, 0}, {24, 0}, {30, L->statictls ? 0x18 : 8}, {0x6ffffffb, 1}, {14, L->sonameoff},
+            {21, 0}, {24, 0}, {30, (L->statictls ? 0x18u : 8u) | (L->symbolic ? 2u : 0u)}, {16, 0},
+            {0x6ffffffb, 1}, {14, L->sonameoff},
             {25, base + ls[LS_INITARRAY].addr}, {27, (u64)ls[LS_INITARRAY].b.len},
             {26, base + ls[LS_FINIARRAY].addr}, {28, (u64)ls[LS_FINIARRAY].b.len},
             {0x6ffffff0, base + ls[LS_VERSYM].addr}, {0x6ffffffe, base + ls[LS_VERNEED].addr},
@@ -24706,6 +24805,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
             if ((tags[i][0] == 26 || tags[i][0] == 28) && !ls[LS_FINIARRAY].b.len) continue;
             if (tags[i][0] >= 0x6ffffff0 && !L->nverneed) continue;
             if ((tags[i][0] == 21 && L->shared) || (tags[i][0] == 14 && !L->soname.len)) continue;
+            if (tags[i][0] == 16 && !L->symbolic) continue;   // DT_SYMBOLIC
             if ((tags[i][0] == 32 || tags[i][0] == 33) && !ls[LS_PREINITARRAY].b.len) continue;
             if ((tags[i][0] == 12 && !ls[LS_INIT].b.len) || (tags[i][0] == 13 && !ls[LS_FINI].b.len)) continue;
             av_wr_(e + 16*nt, tags[i][0], 8);
@@ -24724,7 +24824,7 @@ static b32 av_linkapply_(av_image *L, u64 base)
         else if (d->obj >= 0) add += base + av_symaddr2_(L, d->obj, d->sym);
         u8 *e = ls[LS_RELADYN].b.data + 24*i;
         av_wr_(e, off, 8);
-        av_wr_(e + 8, (u64)d->dyn << 32 | d->type, 8);
+        av_wr_(e + 8, (u64)d->dyn << 32 | (L->a64 ? av_adyntype_(d->type) : d->type), 8);
         av_wr_(e + 16, add, 8);
     }
     #undef AV_ABSADDR
@@ -25133,8 +25233,8 @@ static av_str av_writeexe_(av_image *L, u64 entry)
             av_put1_(m, &symtab, STT_FUNC);
             av_put1_(m, &symtab, 0);
             av_putle_(m, &symtab, (u64)ls[LS_PLT].shidx, 2);
-            av_putle_(m, &symtab, base + ls[LS_PLT].addr + 8*(u64)i, 8);
-            av_putle_(m, &symtab, 8, 8);
+            av_putle_(m, &symtab, base + ls[LS_PLT].addr + (u64)av_pltsz_(L)*(u64)i, 8);
+            av_putle_(m, &symtab, (u64)av_pltsz_(L), 8);
             nsym++;
         }
         if (pass == 0) {
@@ -26318,6 +26418,14 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         L->shared = shared;
         L->expdyn = opt->exportdynamic != 0;
         L->soname = opt->soname;
+        L->symbolic = shared && opt->symbolic;
+        if (opt->maxpage) {
+            if (opt->maxpage < 0x1000 || opt->maxpage > 0x10000 || (opt->maxpage & (opt->maxpage - 1))) {
+                av_merr_(m, "av_link: maxpage %d is not a power of two from 4096 to 65536", opt->maxpage);
+                return none;
+            }
+            L->page = (u64)opt->maxpage;
+        }
         L->libs = opt->libs;
         L->libbytes = opt->libbytes;
         L->alsobytes = opt->alsobytes;
@@ -26327,8 +26435,9 @@ static av_str av_link_(av_module *m, av_linkopts const *opt)
         L->nlibs = opt->nlibs;
         L->interp = opt->interp.len ? opt->interp : S("/lib64/ld-linux-x86-64.so.2");
         L->dynamic = opt->nlibs > 0 || shared;
-        if (L->a64 && L->dynamic) av_lerr_(L, "aarch64: only static executables can be linked");
-        if (L->a64) L->nodynamic = 1;
+        if (L->a64 && L->dynamic && !shared)
+            av_lerr_(L, "aarch64: only static executables and shared libraries can be linked");
+        if (L->a64 && !shared) L->nodynamic = 1;
         if (!L->dynamic) {
             // dynamic if anything is undefined (after what archives supply)
             av_pullarchives_(L);

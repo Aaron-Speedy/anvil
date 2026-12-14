@@ -8,8 +8,9 @@
 #   four pairings, linked by anvil and by ld.lld when it is there
 # - tests/a64.c: hand-written cases, the same module on both targets, and
 #   its code through llvm-objdump (every word an instruction or marked data)
-# - avcc -target aarch64 on language tests, and gdb on its -g code through
-#   qemu's gdb stub (with ../cparse)
+# - avcc -target aarch64 on language tests, shared libraries (avcc -shared,
+#   loaded and run by tests/a64so.c, linked against by ld.lld), and gdb on
+#   its -g code through qemu's gdb stub (with ../cparse)
 cd "$(dirname "$0")/.." || exit 1
 first=${1:-1}
 count=${2:-100}
@@ -89,6 +90,26 @@ if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/d
     printf 'int printf(const char *, ...);\nextern _Thread_local int x;\n_Thread_local int y = 3, x = 40;\nint main(void) { x++; printf("%%d\\n", x + y); return 0; }\n' > $T/td.c
     $CL -O1 -fPIC -c -o $T/td.o $T/td.c && $T/avcc -target aarch64 -o $T/td $T/td.o $T/rt.o &&
         [ "$(timeout 10 $Q $T/td)" = 44 ] || note "TLS descriptors"
+    # shared libraries (Android's lib<name>.so): tests/a64so.c loads one as a
+    # dynamic loader does and calls it; ld.lld links against it
+    $CL -O1 -c -o $T/so.o tests/a64so.c && $T/avcc -target aarch64 -o $T/a64so $T/so.o $T/rt.o || note "a64so: the loader"
+    printf 'one two 49\n5 7 30 8\n12 42\n16; needed 1; relative 4, glob_dat 4, jump_slot 2, abs64 2\n' > $T/sowant
+    printf 'int lib_main(int);\nint f(void) { return lib_main(1); }\n' > $T/sm.c && $CL -fPIC -c -o $T/sm.o $T/sm.c
+    for o in 0 1 2; do
+        $T/avcc -target aarch64 -O$o -fPIC -shared -DA64SO_LIB -Wl,-soname,libt.so -o $T/libt.so tests/a64so.c > $T/soerr 2>&1 &&
+            timeout 10 $Q $T/a64so $T/libt.so > $T/sogot 2>&1 && cmp -s $T/sowant $T/sogot ||
+            { note "aarch64 shared library -O$o"; head -5 $T/soerr $T/sogot; }
+        [ -z "$LLD" ] || $LLD -shared -o $T/sm.so $T/sm.o $T/libt.so || note "ld.lld against an aarch64 shared library -O$o"
+    done
+    # -Bsymbolic: its own globals bound to itself (RELATIVE, no lookups);
+    # -z max-page-size=16384: segments aligned for 16 KiB pages (Android's)
+    printf 'one two 49\n5 7 30 8\n12 42\n16; needed 1; relative 7, glob_dat 1, jump_slot 2, abs64 2\n' > $T/sowant
+    $T/avcc -target aarch64 -O1 -fPIC -shared -Wl,-Bsymbolic -Wl,-z,max-page-size=16384 -DA64SO_LIB -Wl,-soname,libt.so \
+        -o $T/libt.so tests/a64so.c > $T/soerr 2>&1 &&
+        timeout 10 $Q $T/a64so $T/libt.so > $T/sogot 2>&1 && cmp -s $T/sowant $T/sogot &&
+        llvm-readelf -d $T/libt.so | grep -q 'SYMBOLIC' &&
+        [ "$(llvm-readelf -l $T/libt.so | awk '$1 == "LOAD" { print $NF }' | sort -u)" = 0x4000 ] ||
+        { note "aarch64 shared library, -Bsymbolic, 16 KiB pages"; head -5 $T/soerr $T/sogot; }
     # gdb through qemu's stub: a breakpoint, the backtrace, arguments
     if command -v gdb > /dev/null && gdb -batch -ex 'set architecture aarch64' > /dev/null 2>&1; then
         printf 'int leaf(int x) { return x * 3; }\nint mid(int a, int b) {\n    return leaf(a) + b;\n}\nint main(void) { return mid(4, 5) != 17; }\n' > $T/g.c

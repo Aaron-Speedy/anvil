@@ -6,7 +6,8 @@ process, write an ELF object for the system linker, or link an executable
 with its own linker. It targets Linux and the System V ABI, so the code it
 makes calls C and is called by C, structs and varargs included. Give it
 source locations and gdb can step through the result. It also makes
-AArch64 code (AAPCS64), as objects and static executables, and Windows
+AArch64 code (AAPCS64), as objects, static executables and shared
+libraries (Android's `lib<name>.so`), and Windows
 x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
 modules, linked with wasm objects and archives.
@@ -85,7 +86,7 @@ What each target supports, in anvil and through avcc:
 |---|---|---|---|
 | objects | ELF | ELF | COFF |
 | executables | static, dynamic | static | PE32+ |
-| shared libraries | yes | no | DLLs |
+| shared libraries | yes | yes | DLLs |
 | JIT, `avcc -run` | yes | no | no |
 | inline assembly | yes | no | yes |
 | `long double` | x87 | no | x87 |
@@ -205,7 +206,11 @@ I/O, and the JIT (mmap, dlsym).
   STLR; `.eh_frame` and DWARF for it. `av_object` writes AArch64 objects,
   and the linker makes static executables of them and of clang's (TLS
   descriptors relaxed to local exec; anvil's `_start` sets up the thread
-  pointer and TLS block itself).
+  pointer and TLS block itself), and shared libraries of position-
+  independent code (PLT stubs bound at load time, `R_AARCH64_RELATIVE`,
+  `GLOB_DAT`, `JUMP_SLOT` and `ABS64`; thread-locals in the initial-exec
+  model only, `DF_STATIC_TLS`, which Android's loader refuses in a library
+  it dlopens: a library for Android has none).
 - A third target, Windows x64 (`av_target(m, AV_X86_64_WIN)`): the x86
   code generator with the Win64 calling convention as mingw-w64's gcc has
   it (four register arguments by position, shadow space, aggregates of 1,

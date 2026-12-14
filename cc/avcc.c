@@ -6673,6 +6673,8 @@ int main(int argc, char **argv)
     int rdynamic = 0;   // -rdynamic, -Wl,-E: the executable exports its globals
     int shared = 0, pic = 0;
     char *sonm = 0;
+    int symbolic = 0;   // -Wl,-Bsymbolic
+    int maxpage = 0;    // -Wl,-z,max-page-size=N
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -6750,6 +6752,12 @@ int main(int argc, char **argv)
                 if ((n == 2 && !strncmp(o, "-E", n)) || (n == 16 && !strncmp(o, "--export-dynamic", n))) rdynamic = 1;
                 if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
                 if (n == 16 && !strncmp(o, "--no-gc-sections", n)) keepall = 1;
+                if (n == 10 && !strncmp(o, "-Bsymbolic", n)) symbolic = 1;
+                if (n == 2 && !strncmp(o, "-z", n) && !strncmp(o + 3, "max-page-size=", 14)) {   // -z,max-page-size=N
+                    o += n + 1;
+                    n = strcspn(o, ",");
+                    maxpage = (int)strtol(o + 14, 0, 0);
+                }
                 if ((n == 7 && !strncmp(o, "-soname", n)) || (n == 2 && !strncmp(o, "-h", n))) {
                     o += n + (o[n] == ',');
                     n = strcspn(o, ",");
@@ -6903,8 +6911,8 @@ int main(int argc, char **argv)
         push(&ppargs, getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu");
         push(&ppargs, "-U__ARM_NEON");   // no NEON intrinsics: code takes its scalar paths
         push(&ppargs, "-U__ARM_NEON_FP");
-        if (run || shared) {
-            fprintf(stderr, "avcc: -target aarch64 makes objects and static executables (no -run or -shared)\n");
+        if (run) {
+            fprintf(stderr, "avcc: -target aarch64 makes objects, static executables and shared libraries (no -run)\n");
             return 2;
         }
     }
@@ -7079,10 +7087,20 @@ int main(int argc, char **argv)
     if (win) return winlink(&aa, last, objbytes, nob, &libs, &ldirs, out, shared, sonm);
     if (a64) {   // no C library: the objects alone, anvil's _start unless -nostdlib
         av_linkopts lo = {0};
-        lo.nodynamic = 1;
+        lo.nodynamic = !shared;
         if (nostart) lo.entry = AV_S("_start");
         lo.objs = objbytes;
         lo.nobjs = nob;
+        if (shared) {   // -shared: what is undefined is imported from the -l libraries
+            av_str *nl = xalloc(sizeof(av_str) * (size_t)(libs.n + 1));   // (libNAME.so; none: libc.so.6)
+            for (int i = 0; i < libs.n; i++) nl[i] = avs(fmt("lib%s.so", libs.v[i]));
+            lo.shared = 1;
+            lo.libs = nl;
+            lo.nlibs = libs.n;
+            if (sonm) lo.soname = avs(sonm);
+            lo.symbolic = symbolic;
+        }
+        lo.maxpage = maxpage;
         av_str x = av_link(&aa, last, &lo);
         if (!x.data) return av_printerrors(last) ? 1 : 1;
         if (!av_writefile(out ? out : "a.out", x, 1)) {
@@ -7133,6 +7151,8 @@ int main(int argc, char **argv)
     lo.asneeded = asneeded;
     lo.shared = shared;
     lo.exportdynamic = rdynamic;
+    lo.symbolic = symbolic;
+    lo.maxpage = maxpage;
     if (sonm) lo.soname = avs(sonm);
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;

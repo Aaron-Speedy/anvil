@@ -8,6 +8,21 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- AArch64 shared libraries: `av_link` with `shared` (from position-
+  independent code) makes an ELF shared object, as for x86-64: imports
+  called through 16-byte PLT stubs whose GOT slots are bound at load
+  (`DF_BIND_NOW`), `R_AARCH64_RELATIVE`, `GLOB_DAT`, `JUMP_SLOT` and
+  `ABS64`, `DT_SONAME`, `DT_NEEDED` from `libs`, 64 KiB segments: what
+  Android's loader takes (`lib<name>.so` for a NativeActivity).
+  Thread-locals by initial exec only (`DF_STATIC_TLS`); no TLS
+  descriptors, IFUNCs or copy relocations. avcc `-target aarch64
+  -shared` (`-l` names the `DT_NEEDED` libraries). Tested by
+  `tests/a64so.c`, a loader run under qemu, and ld.lld.
+- `av_linkopts.symbolic` (avcc `-Wl,-Bsymbolic`): a shared library's
+  references to its own globals bound to itself (`DT_SYMBOLIC`), on both
+  ELF targets.
+- `av_linkopts.maxpage` (avcc `-Wl,-z,max-page-size=N`): the ELF
+  segments' alignment, 4 KiB to 64 KiB; Android wants 16 KiB.
 - wasm32 `av_link` links relocatable wasm objects and ar archives of them
   (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
   does: symbols resolved across them, data, the function table, globals
