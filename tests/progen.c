@@ -17,7 +17,8 @@
 // (a COFF object; x links a PE executable). With ANVIL_TARGET=wasm32 it is
 // a relocatable object for wasm-ld (the C half for clang --target=wasm32);
 // with ANVIL_TARGET=js the same, the module's target AV_JS.
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "../anvil.h"
 #include <stdio.h>
@@ -570,8 +571,10 @@ int main(int argc, char **argv)
     if (tgt && !strcmp(tgt, "js")) av_target(M, AV_JS);   // o: a wasm32 object, for av_link's JavaScript
     if (tgt && !strcmp(tgt, "llvm")) av_target(M, AV_LLVM);   // o: LLVM IR
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
+#ifdef ANVIL_IMPLEMENTATION   // bisecting passes: the implementation's own statics
     if (getenv("ANVIL_OPTSTOP")) av_optstop_ = atoi(getenv("ANVIL_OPTSTOP"));
     if (getenv("ANVIL_OPTBITS")) av_optbits_ = atoi(getenv("ANVIL_OPTBITS"));
+#endif
     if (getenv("PROGEN_DEBUG")) av_srcfile(M, AV_S("prog.c"));   // line = statement + 1
     char mode = argv[2][0];
     Str cf = {0};

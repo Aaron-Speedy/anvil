@@ -17,6 +17,7 @@ for t in java javac javap; do
 done
 T=${TMPDIR:-/tmp}/anvil-jvm.$$
 mkdir -p $T
+. tests/lib.sh
 J="java -Xverify:all -XX:TieredStopAtLevel=1"
 # avcc's C library for the JVM, compiled once
 $AVCC -target jvm -O2 -c -o $T/libc.o cc/jvm/libc.c || { echo "jvm tests: cc/jvm/libc.c does not compile"; exit 1; }
@@ -36,7 +37,7 @@ public class Use {
     }
 }
 JAVA
-if cc -std=c99 -w -I. -o $T/api tests/jvmapi.c -lm && (cd $T && ./api) > $T/err 2>&1 && grep -q "too large for the JVM" $T/err; then
+if cc -std=c99 -w -I. -o $T/api tests/jvmapi.c $(anvil_o -O0) -lm && (cd $T && ./api) > $T/err 2>&1 && grep -q "too large for the JVM" $T/err; then
     (cd $T && for o in 0 2; do javac -cp lib$o.jar -d u$o Use.java && $J -cp lib$o.jar:u$o Use; $J -jar prog$o.jar; echo "exit $?"; done) > $T/got 2>&1
     cat > $T/want <<'OUT'
 2432902008176640000 10 20 -1 5.0 42 43 hi from C -3 -1 1836020326

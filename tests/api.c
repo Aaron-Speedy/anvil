@@ -3,8 +3,9 @@
 // parallel threads must share nothing) and runs it; it prints "api ok".
 // With the argument oom it also fails allocations at every point (run.sh:
 // under ASan and UBSan).
-//   cc -O1 -g -rdynamic -fsanitize=thread -o api tests/api.c -lm && ./api
-#define ANVIL_IMPLEMENTATION
+//   cc -O1 -g -rdynamic -fsanitize=thread -DANVIL_IMPLEMENTATION -o api tests/api.c -lm && ./api
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "../anvil.h"
 #include <pthread.h>

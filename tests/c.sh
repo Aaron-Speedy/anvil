@@ -11,9 +11,11 @@
 # gotomany are only compiled (counted apart): their output is the C
 # compiler's choice (tail calls, VLA space).
 AVCC=$(realpath "$1")
-cd "$(dirname "$0")/../cc/tests/lang" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 T=${TMPDIR:-/tmp}/anvil-c.$$
 mkdir -p $T
+. tests/lib.sh
+cd cc/tests/lang || exit 1
 CCS="gcc:-std=c99 gcc:-std=c11 clang:-std=c99 clang:-std=c11 tcc: g++:-std=c++11 g++:-std=c++20 clang++:-std=c++11 clang++:-std=c++20"
 [ "$2" = quick ] && { CCS="gcc:-std=c99 g++:-std=c++11 tcc:"; CPROGS=${CPROGS:-20}; }
 have=""
@@ -52,7 +54,7 @@ for f in *.c; do
 done
 # random programs (tests/progen.c): anvil's C against gcc's
 P=${CPROGS:-60}
-cc -std=c99 -O1 -w -o $T/progen ../../../tests/progen.c || exit 1
+cc -std=c99 -O1 -w -o $T/progen ../../../tests/progen.c $(anvil_o -O1) || exit 1
 for i in $(seq 1 $P); do
     r=""
     $T/progen $i c $T/m.c && gcc -std=c99 -w -O1 -c -o $T/m.o $T/m.c || { echo "seed $i: gen"; fail=$((fail+1)); continue; }

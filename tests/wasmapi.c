@@ -3,7 +3,8 @@
 // exports say as speak; objN.o, the same as an object for wasm-ld. With
 // ANVIL_TARGET=js (tests/js.sh) the same as JavaScript (AV_JS): libN.js,
 // progN.js, which the same host code runs.
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "anvil.h"
 #include <stdio.h>

@@ -6,9 +6,10 @@ cd "$(dirname "$0")/.." || exit 1
 command -v gdb > /dev/null || { echo "gdb tests: skipped (no gdb)"; exit 0; }
 T=${TMPDIR:-/tmp}/anvil-gdb.$$
 mkdir -p $T
-cc -std=c99 -w -o $T/mk tests/dbg.c && $T/mk $T || { echo "gdb tests: build failed"; exit 1; }
+. tests/lib.sh
+cc -std=c99 -w -o $T/mk tests/dbg.c $(anvil_o -O0) && $T/mk $T || { echo "gdb tests: build failed"; exit 1; }
 cc -o $T/dbg-cc $T/dbg.o || exit 1
-cc -std=c99 -w -DDBG_JIT -o $T/dbg-jit tests/dbg.c || exit 1
+cc -std=c99 -w -DDBG_JIT -o $T/dbg-jit tests/dbg.c $(anvil_o -O0) || exit 1
 fail=0
 check() {   # exe, description, gdb commands; expected patterns on stdin
     exe=$1; what=$2; shift 2

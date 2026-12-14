@@ -13,7 +13,8 @@ Q=$1
 shift
 T=${TMPDIR:-/tmp}/anvil-qbe.$$
 mkdir -p $T
-cc -std=c99 -O1 -w -o $T/qbe2av tests/qbe2av.c || exit 1
+. tests/lib.sh
+cc -std=c99 -O1 -w -o $T/qbe2av tests/qbe2av.c $(anvil_o -O1) || exit 1
 tests=$*
 [ -n "$tests" ] || tests=$(ls $Q/test/[!_]*.ssa)
 extract() {

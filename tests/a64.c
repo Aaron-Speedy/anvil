@@ -11,7 +11,8 @@
 //                        import libraries; an object with OUT alone)
 // ANVIL_OPT sets the optimization level, ANVIL_PIC=1 makes it position-
 // independent.
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "../anvil.h"
 #include <stdio.h>

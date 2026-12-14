@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.." || exit 1
 seed=$1
 T=${TMPDIR:-/tmp}/anvil-reduce.$$
 mkdir -p $T
-cc -std=c99 -O1 -w -o $T/progen tests/progen.c || exit 1
+. tests/lib.sh
+cc -std=c99 -O1 -w -o $T/progen tests/progen.c $(anvil_o -O1) || exit 1
 bad() {
     PROGEN_MUTE=$1 $T/progen $seed c $T/c.c && PROGEN_MUTE=$1 $T/progen $seed o $T/a.o &&
     cc -w -o $T/x $T/c.c $T/a.o && ! timeout 10 $T/x > /dev/null

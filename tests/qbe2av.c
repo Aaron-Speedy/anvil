@@ -9,7 +9,8 @@
 //   qbe2av -x out file.ssa [objs...]     executable, linked by anvil
 //   qbe2av -j file.ssa [objs...] -- args JIT, run main, exit with its status
 //   qbe2av -d file.ssa                   dump the anvil IR
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "../anvil.h"
 #include <stdio.h>

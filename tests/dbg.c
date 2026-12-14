@@ -3,7 +3,8 @@
 //   dbg DIR    writes DIR/dbg.c (the source it pretends to be compiled
 //              from) and DIR/dbg (the executable, linked by anvil); built
 //              with -DDBG_JIT it runs the code in the JIT instead
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "../anvil.h"
 #include <stdio.h>
