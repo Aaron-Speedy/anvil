@@ -25,13 +25,13 @@ static char const source[] =
     "}\n"                                           // 13
     "\n"                                            // 14
     "struct pt { double x, y; };\n"                 // 15
-    "\n"                                            // 16
+    "_Bool big(int r) { return r > 9; }\n"         // 16
     "int main(void)\n"                              // 17
     "{\n"                                           // 18
     "    struct pt p = {1.5, 2.5};\n"               // 19
     "    int r = sum(4);\n"                         // 20
     "    printf(\"%d %g\\n\", r, p.x + p.y);\n"     // 21
-    "    return r != 14;\n"                         // 22
+    "    return !big(r);\n"                         // 22
     "}\n";                                          // 23
 
 int main(int argc, char **argv)
@@ -47,7 +47,9 @@ int main(int argc, char **argv)
     fputs(source, f);
     fclose(f);
 
-    av_fn *sq = av_func(m, AV_S("square"), AV_I32);
+    // a mangled symbol, square in the debugger (av_dbgname)
+    av_fn *sq = av_func(m, AV_S("dbg.square.1"), AV_I32);
+    av_dbgname(sq, AV_S("square"));
     av_loc(sq, 1, 1);
     av_val x = av_param(sq, AV_I32);
     av_name(sq, x, AV_S("x"));
@@ -74,7 +76,7 @@ int main(int argc, char **argv)
         av_loc(sm, 10, 21);
         av_breakif(sm, av_ge(sm, i, n));
         av_loc(sm, 11, 9);
-        av_val sqi = av_call(sm, av_sym(sm, AV_S("square")), AV_I32, AV_ARGS(i));
+        av_val sqi = av_call(sm, av_sym(sm, AV_S("dbg.square.1")), AV_I32, AV_ARGS(i));
         av_set(sm, s, av_add(sm, s, sqi));
     av_next(sm);
         av_loc(sm, 10, 28);
@@ -82,6 +84,14 @@ int main(int argc, char **argv)
     av_end(sm);
     av_loc(sm, 12, 5);
     av_ret(sm, s);
+
+    av_fn *bg = av_func(m, AV_S("big"), AV_U8);   // a _Bool: true and false in the debugger
+    av_dt_return(bg, av_dt_scalar(m, AV_S("_Bool"), AV_U8));
+    av_loc(bg, 16, 1);
+    av_val br = av_param(bg, AV_I32);
+    av_name(bg, br, AV_S("r"));
+    av_loc(bg, 16, 20);
+    av_ret(bg, av_cast(bg, AV_U8, av_gt(bg, br, av_int(bg, AV_I32, 9))));
 
     av_type pt = av_struct(m, 2, (av_type[]){AV_F64, AV_F64});
     av_fn *mn = av_func(m, AV_S("main"), AV_I32);
@@ -101,7 +111,8 @@ int main(int argc, char **argv)
     av_call(mn, av_sym(mn, AV_S("printf")), AV_I32,
             AV_ARGS(av_string(mn, AV_S("%d %g\n")), r, xy));
     av_loc(mn, 22, 5);
-    av_ret(mn, av_ne(mn, r, av_int(mn, AV_I32, 14)));
+    av_val ok = av_call(mn, av_sym(mn, AV_S("big")), AV_U8, AV_ARGS(r));
+    av_ret(mn, av_eq(mn, ok, av_int(mn, AV_U8, 0)));
 
 #ifdef DBG_JIT   // run it in the JIT instead (gdb reads its debug info through the JIT interface)
     av_jit *j = av_jit_new(&a, m, 0, 0);

@@ -728,6 +728,11 @@ optimized code. Variables of inlined functions have no locations (there
 are no inlined-subroutine entries). Level 2 keeps the frame pointer when
 there is debug information.
 
+`av_dbgname(f, name)` gives a function its name in the debug
+information when its symbol is mangled (a front end's `lang.f.1a2b`):
+gdb shows it in backtraces and breaks on it. A debug scalar named
+`bool` or `_Bool` shows as true and false.
+
 Values show as their anvil type unless given a debug type. The optional
 debug type API describes C's types: `av_dt_scalar` (a named scalar),
 `av_dt_pointer`, `av_dt_array`, `av_dt_record` with `av_dt_field` (made

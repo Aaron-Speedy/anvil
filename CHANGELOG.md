@@ -8,6 +8,11 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- `av_dbgname(f, name)`: a function's name in debug information when its
+  symbol is a front end's mangled one (gdb's `break name`, backtraces);
+  the symbol table keeps the symbol. A debug scalar named `bool` or
+  `_Bool` is DW_ATE_boolean in DWARF (gdb prints true and false), as the
+  LLVM IR already had it.
 - `AV_C`, the C target: `av_object` writes the module as one C file in
   the common subset of C99 and C++11, warning-free at `-Wall -Wextra`
   under gcc, clang and tcc (C99, C11) and g++ and clang++ (C++11 to

@@ -866,6 +866,10 @@ void av_continueif(av_fn *, av_val cond);
 // no debug info. Errors name the file and line of their instruction.
 void av_srcfile(av_module *, av_str path);
 void av_loc(av_fn *, int32_t line, int32_t col);
+// The function's name in debug info, when its symbol is not the name its
+// source gives it (a front end's mangled symbol): debuggers show and break
+// on this name (the symbol table keeps the symbol). Default: the symbol.
+void av_dbgname(av_fn *, av_str name);
 // Whether outputs carry debug info (default: when av_srcfile named a
 // file). Off, the files and lines serve only the errors.
 void av_debuginfo(av_module *, int32_t on);
@@ -1586,6 +1590,7 @@ struct av_fn {
     b32        dead;       // current position is unreachable
     i32        block;      // current label, for errors
     i32        line, col, file, declline, declfile;
+    av_str     dbgname;     // av_dbgname: its name in debug info, or none
 
     av_value  *vals;   i32 nvals, cvals;
     av_ins    *ins;    i32 nins,  cins;
@@ -4937,6 +4942,12 @@ void av_continueif(av_fn *f, av_val cond)
 {
     FGUARD(f, );
     av_condjump_(f, cond, 1, "av_continueif");
+}
+
+void av_dbgname(av_fn *f, av_str name)
+{
+    if (!f) return;
+    f->dbgname = av_strdup_(f->m, name);
 }
 
 void av_loc(av_fn *f, int32_t line, int32_t col)
@@ -17758,7 +17769,7 @@ static void av_genfn_(av_out *out, av_fn *f)
     iz start = text->b.len;
     if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
-    df->name  = m->syms[f->sym].name;
+    df->name  = f->dbgname.len ? f->dbgname : m->syms[f->sym].name;
     df->start = start;
     df->line  = f->declline;
     df->file  = f->declfile;
@@ -20210,7 +20221,7 @@ static void av_agenfn_(av_out *out, av_fn *f)
     iz start = text->b.len;
     if (out->debug && m->opt) g->ioff = NEW(m, f->nins + 1, iz);
     df->sym   = out->symmap[f->sym];
-    df->name  = m->syms[f->sym].name;
+    df->name  = f->dbgname.len ? f->dbgname : m->syms[f->sym].name;
     df->start = start;
     df->line  = f->declline;
     df->file  = f->declfile;
@@ -20725,6 +20736,7 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
             av_put1_(m, b, 0);
             u8 enc = av_isfp_(dt->type) ? 4 : (dt->type == AV_U8 || dt->type == AV_U16) ? 8 : 5;
             if (dt->type == AV_PTR) enc = 8;
+            if (av_eq_(dt->name, S("_Bool")) || av_eq_(dt->name, S("bool"))) enc = 2;   // DW_ATE_boolean, as the LLVM IR says
             av_put1_(m, b, enc);
             av_put1_(m, b, m->types[dt->type].size);
         } break;
@@ -41441,7 +41453,7 @@ static void av_llgenfn_(av_llout *L, av_fn *f)
         av_llmeta_(L, st, "!DISubroutineType(types: !{%S})", av_llbs_(m, &tl));
         av_llmeta_(L, F.sp, "distinct !DISubprogram(name: %S, scope: !%d, file: !%d, line: %d, type: !%d, scopeLine: %d, "
                   "flags: DIFlagPrototyped, spFlags: DISPFlagDefinition%s%s, unit: !%d, retainedNodes: !%d)",
-                  av_llmstr_(m, sym->name), dfile, dfile, dline, st, dline, sym->flags & AV_STATIC ? " | DISPFlagLocalToUnit" : "",
+                  av_llmstr_(m, f->dbgname.len ? f->dbgname : sym->name), dfile, dfile, dline, st, dline, sym->flags & AV_STATIC ? " | DISPFlagLocalToUnit" : "",
                   m->opt ? " | DISPFlagOptimized" : "", L->cu, L->empty);
         F.loc = av_llmd_(L);
         av_llmeta_(L, F.loc, "!DILocation(line: %d, scope: !%d)", dline, F.sp);

@@ -49,7 +49,13 @@ main () at .*dbg.c:19
 {f0 = 1.5, f1 = 2.5}
 = 2.5
 21	    printf
-22	    return r != 14;
+22	    return !big(r);
+P
+check $exe "a mangled symbol's name, a _Bool" "break dbg.c:3" "run" "info symbol \$pc" "delete 1" "break big" "continue" "finish" <<'P'
+square (x=0) at .*dbg.c:3
+dbg.square
+big (r=14) at .*dbg.c:16
+Value returned is \$[0-9]* = true
 P
 check $exe "tbreak, until and frame info" "tbreak sum" "run" "up" "info frame" "down" "until 12" "print s" <<'P'
 #1 .* main () at .*dbg.c:20
