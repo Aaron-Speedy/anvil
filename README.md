@@ -9,7 +9,9 @@ source locations and gdb can step through the result. It also makes
 AArch64 code (AAPCS64), as objects and static executables, and Windows
 x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
-modules, linked with wasm objects and archives.
+modules, linked with wasm objects and archives. And it writes textual
+LLVM IR (x86-64 and AArch64 Linux, the C ABI lowered as clang lowers it,
+with debug info) for opt, llc, lli or clang to finish.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -347,6 +349,12 @@ and leaves out the frame pointer where nothing needs it. See
   the module, and (through `tests/wasmld.c`, a wasm-ld on it) the
   language tests, ABI tests, random programs and anvil itself with
   wasi-libc in place of wasm-ld.
+- LLVM IR (`tests/llvm.sh`, with opt and clang; lli, gdb and qemu when
+  there): avcc `-target llvm` on the language tests at -O0 and -O2,
+  each through `opt -passes=verify` and clang at -O0 and -O2, against
+  gcc; random programs and random ABI tests (all four pairings) against
+  gcc, and for AArch64 against clang under qemu; lli running IR; gdb
+  stepping through a `-g` program built from the IR.
 
 ## A C compiler
 
@@ -396,6 +404,14 @@ They run under node, wasmtime or a browser's WASI shim:
 
     ./avcc -target wasm32-wasi --sysroot=$WASI_SYSROOT -O2 -o prog.wasm prog.c
 
+With `-target llvm` (x86-64 Linux; `llvm-aarch64` for AArch64), or
+`-emit-llvm` as clang spells it, it writes LLVM IR: `-S` makes `prog.ll`,
+`-c` an object (bitcode with `-emit-llvm`) and a link an executable,
+through clang (`AVCC_LLVMCC`) at avcc's `-O` level:
+
+    ./avcc -target llvm -O2 -g -S prog.c      # prog.ll
+    ./avcc -target llvm -O2 -o prog prog.c    # through clang
+
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
@@ -425,6 +441,19 @@ They run under node, wasmtime or a browser's WASI shim:
   wasi-libc's libsetjmp; a struct holding only an `__int128`
   is not passed as clang passes it (an error); no JIT, `AV_F80`, inline
   assembly, vector values or threads.
+- LLVM IR (`AV_LLVM`, `AV_LLVM_AARCH64`): triples
+  `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, opaque
+  pointers, no data layout (LLVM takes the triple's); tested with LLVM 23
+  only. It is written for LLVM 15 and later (opaque pointers by default;
+  `freeze`, `callbr`, `elementtype` are older), with intrinsics by their
+  unmangled names and debug info as `llvm.dbg.declare` and
+  `llvm.dbg.value` calls, which LLVM 19 and later turn into debug
+  records; older versions than 23 are untested. A NaN result's sign and
+  payload are LLVM's (folding 0.0/0.0 it gives +nan, x86's divss -nan). Not on this target: vectors and
+  `av_x86` (vectors are aggregates there), `long double` on AArch64,
+  inline assembly on AArch64 or with vector operands, the JIT and
+  `av_link` (LLVM links). avcc: no `__builtin_setjmp`, x86 intrinsics,
+  `-run` or `-shared`.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by

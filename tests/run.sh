@@ -122,6 +122,8 @@ if [ -f ../cparse/cparse.h ]; then
     cc/tests/gdb.sh $T/avcc > $T/cgdb 2>&1; note "avcc: gdb" "$(last $T/cgdb | sed 's/avcc gdb tests: //')"
     tests/link.sh $T/avcc > $T/link 2>&1; r=$(last $T/link); case "$r" in *" 0 failed") note "linker (avcc, gcc objects)" ok;; *) note "linker" "$r"; head -20 $T/link;; esac
     cc/tests/lang.sh $T/avcc > $T/lang 2>&1; r=$(last $T/lang); case "$r" in *" 0 failed") note "avcc: language tests" "ok: ${r#language tests: }";; *) note "avcc: language tests" "$r"; grep -v '^language' $T/lang | head;; esac
+    tests/llvm.sh $T/avcc $([ $full = 1 ] || echo quick) > $T/llvm 2>&1; r=$(last $T/llvm); case "$r" in
+        *" 0 failed"*) note "LLVM target (opt, clang, lli, gdb)" "ok: ${r#*: }";; "LLVM target: skipped"*) note "LLVM target" "skipped: ${r#*skipped }";; *) note "LLVM target" "$r"; grep -v '^LLVM target' $T/llvm | head;; esac
     cc/tests/driver.sh $T/avcc > $T/drv 2>&1; r=$(last $T/drv); case "$r" in *" 0 failed") note "avcc: driver, file-scope asm" "ok: ${r#avcc driver tests: }";; *) note "avcc: driver" "$r"; head -10 $T/drv;; esac
     if tests/dis.sh $T/avcc $((P / 5)) $F > $T/dis 2>&1; then note "disassembler vs as, objdump" "ok: $(last $T/dis | sed 's/disassembler: //')"
     else note "disassembler" FAIL; head -20 $T/dis; fi
