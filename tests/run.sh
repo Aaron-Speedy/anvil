@@ -140,6 +140,10 @@ if [ -f ../cparse/cparse.h ]; then
         cc/tests/csmith.sh $T/avcc $CSMITH 1 $n > $T/csm 2>&1; r=$(last $T/csm)
         case "$r" in *" 0 failed"*) note "avcc: csmith" "ok: $r";; *) note "avcc: csmith" "$r";; esac
     fi
+    # parts: a server part and a wasm32 client part of one program (node, chromium)
+    tests/parts.sh $T/avcc > $T/parts 2>&1; r=$(last $T/parts)
+    case "$r" in *skipped*) note "parts (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "parts: server, wasm32 client" "ok: ${r#parts tests: }";;
+        *) note "parts" "$r"; head -20 $T/parts;; esac
     # WebAssembly: the API, avcc -target wasm32-wasi (and CTS, CSMITH) under node
     NCSMITH=$((full ? 100 : 20)) tests/wasm.sh $T/avcc > $T/wasm 2>&1; r=$(last $T/wasm)
     case "$r" in *skipped*) note "wasm32 (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "wasm32 (node)" "ok: ${r#wasm tests: }";;
