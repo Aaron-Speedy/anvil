@@ -158,19 +158,24 @@ itself (groups wholly past `n` do not run).
 
 What a GPU cannot do is an error at the function's line: other calls
 (printf, malloc), recursion, function pointers, global data that is not
-`__shared__`, inline assembly, `long double`, vectors, varargs, alloca.
+`__shared__` (constant tables included, for now: pass them in memory),
+inline assembly, `long double`, vectors, varargs, alloca. `args` is
+read-only (as CUDA's parameters): a kernel writes through the pointers
+it holds, not into it.
 
 ## 4. Per-target rules
 
-| | Vulkan | WebGPU | WebGL2 | CPU |
-|---|---|---|---|---|
-| kernels | yes | yes | as transform feedback | threads |
-| draws | yes | yes | yes | rasterizer |
-| shared memory, barriers | yes | yes | error | fibers |
-| atomics | all | all | adds whose result is unused, by blending | yes |
-| 64-bit integers | pairs (Int64 for division) | pairs, no division | pairs, no division | native |
-| double | yes | error | error | yes |
-| stores from draw stages | yes | error | error | yes |
+|                        | Vulkan    | WebGPU    | WebGL2        | CPU      |
+|------------------------|-----------|-----------|---------------|----------|
+| kernels                | yes       | yes       | via transform | threads  |
+|                        |           |           | feedback      |          |
+| draws                  | yes       | yes       | yes           | software |
+| shared memory, barrier | yes       | yes       | error         | fibers   |
+| atomics                | yes       | yes       | unused adds   | yes      |
+| 64-bit integers        | pairs     | pairs     | pairs         | native   |
+| 64-bit / and %         | Int64     | error     | error         | native   |
+| double                 | yes       | error     | error         | yes      |
+| draw stages storing    | yes       | error     | error         | yes      |
 
 WebGL2 has no compute: a kernel there is a vertex shader whose stores are
 captured with transform feedback, then scattered into the memory texture
@@ -195,7 +200,8 @@ cannot run on one, as `name (file:line): reason`:
 ```
 reduce (tests/gpu/kernels.c:17): shared memory is not available on WebGL2
 rk11 (rk.c:310): WebGPU has no 64-bit division
-blur (blur.c:12): a store inside a loop cannot run on WebGL2
+fill (fill.c:7): a store inside a loop cannot run on WebGL2 (it captures
+a fixed number of stores per item)
 ```
 
 The program still builds: the function runs where it can, and
@@ -226,15 +232,38 @@ breakpoint after `__gpu_barrier` sees the whole group arrive.
   through `gpu.js` on the CPU device's recorded inputs, compared with
   its outputs.
 
+Thirty seeds of random kernels pass except seeds 9 and 17. Those two
+also fail when the kernel is written by hand in GLSL and compiled by
+glslangValidator, and pass in SwiftShader, so they are bugs in Mesa
+26.3's Intel compiler (a loop whose result is the complement of an
+OR, or a sum, of the counter); `tests/run.sh` runs seeds 1 to 8.
+
 Speed on an Intel UHD Graphics 620 (Mesa anv, Vulkan 1.4), ms, best of
 5, each including submitting and waiting. "GLSL" is the same kernel or
 shader written by hand in GLSL, compiled by glslangValidator and run
 through the same host; a/G is anvil's time over the GLSL's (below 1:
 anvil faster):
 
-TABLE
+| work                                | anvil |  GLSL |  a/G |   CPU |
+|-------------------------------------|------:|------:|-----:|------:|
+| saxpy, 16M floats                   |  16.0 |  16.4 | 0.97 |   100 |
+| reduce, 16M ints                    |  24.6 |  25.1 | 0.98 |  4396 |
+| histogram, 16M                      | 122.1 | 122.6 | 1.00 |   474 |
+| blur, 2048x2048 RGBA                |   7.6 |  10.1 | 0.75 |   293 |
+| particles, 1M x 20 steps            |  79.3 |  78.7 | 1.01 |   370 |
+| spheres, 4096 x 864 verts, 1024x768 |  24.2 |  22.8 | 1.06 |  7242 |
 
-Compile time: TIMES
+The machine was shared with other heavy work: a second run gave a/G of
+0.80, 1.02, 1.03, 0.95, 0.97 and 0.77, so differences under about 10%
+are noise. The CPU device is 8 threads of plain C (no SIMD on purpose:
+it is the reference). The Intel compiler's instruction counts
+(`INTEL_DEBUG=cs,vs,fs`) say the same, anvil against GLSL: saxpy 38/38,
+reduce 134/138, histogram 91/80, blur 230/248, particles 69/68, sphere
+vertex 64/69, sphere pixel 31/32.
+
+Compile time: avcc translates each function into all three languages
+in 0.1 to 1.4 ms per language (`AVCC_TIME=1` prints each), against
+about half a second for glslangValidator to compile one GLSL file.
 
 ## 7. How it works
 

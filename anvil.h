@@ -30554,7 +30554,7 @@ static b32 av_gcfg_(av_gg *g)
             if (g->rpo[x] < 0 || !av_ginbody_(g, x, h)) continue;
             for (i32 q = 0; q < g->nsucc[x]; q++) {
                 i32 s = g->succ[g->succat[x] + q];
-                if (av_ginbody_(g, s, h) || g->term[s]) continue;
+                if (av_ginbody_(g, s, h)) continue;
                 b32 have = 0;
                 for (i32 e = g->exitat[h]; e < ne; e++) have |= g->exits[e] == s;
                 if (!have) g->exits[ne++] = s;
@@ -30570,9 +30570,10 @@ static b32 av_gcfg_(av_gg *g)
 // continue, an exit, a block that only returns).
 static b32 av_gexit_(av_gg *g, i32 L, i32 s)
 {
-    // a block that returns, reached once or from inside a loop: placed at
-    // the jump (outside loops, one reached more often is a join)
-    return g->term[s] && (L >= 0 || g->npred[s] <= 1);
+    // a block that returns, reached once and not from a loop: placed at
+    // the jump (one reached more often is a join; from a loop, an exit:
+    // GPU compilers handle a return inside a loop worst)
+    return g->term[s] && L < 0 && g->npred[s] <= 1;
 }
 static i32 av_gto_(av_gg *g, i32 L, i32 s)
 {
@@ -31152,10 +31153,15 @@ static i32 av_gbin_(av_gg *g, av_ins *in)
     case B_USHR: op = GX_SHR; break;
     default: av_gerr_(g, "this integer operation is not supported on a GPU"); return a;
     }
-    if (sh && td == AV_I64 && t == GT_U32 && op != GX_SHL && av_gty_(g, in->a) == GT_U64) {
-        // the low half of a wide value shifted right
+    if (td == AV_I64 && t == GT_U32 && (op == GX_UDIV || op == GX_SDIV || op == GX_UREM || op == GX_SREM)) {
+        // the low half of a quotient or remainder needs the operands whole
+        return av_g1_(g, GX_TRUNC, GT_U32, av_g2_(g, op, GT_U64, av_gint_(g, in->a, GT_U64, 1), av_gint_(g, in->b, GT_U64, 1)));
+    }
+    if (sh && td == AV_I64 && t == GT_U32 && op != GX_SHL &&
+        (av_gty_(g, in->a) == GT_U64 || f->vals[in->a].kind == V_INT)) {
+        // the low half of a wide value (or a constant) shifted right
         i32 c = av_g2_(g, GX_AND, GT_U32, b, av_gu_(g, 63));
-        return av_g1_(g, GX_TRUNC, GT_U32, av_g2_(g, op, GT_U64, av_gv_(g, in->a), c));
+        return av_g1_(g, GX_TRUNC, GT_U32, av_g2_(g, op, GT_U64, av_gint_(g, in->a, GT_U64, 1), c));
     }
     if (sh) {
         u32 width = td == AV_I64 ? 64 : 32;
@@ -31562,7 +31568,7 @@ static void av_gedge_(av_gg *g, av_glist *l, i32 s, i32 stop, i32 L)
         if (r != stop) av_gseq_(g, l, r, stop, L);
         return;
     }
-    if (g->term[s]) {   // a block that returns: here (once, even in a loop)
+    if (av_gexit_(g, L, s)) {   // a block that returns: here
         i32 in = g->inloop;
         b32 st = g->stored;   // nothing runs after it: its stores come last
         g->inloop = 0;
