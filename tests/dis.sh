@@ -11,7 +11,8 @@ fuzz=${3:-300}
 cd "$(dirname "$0")/.." || exit 1
 T=${TMPDIR:-/tmp}/anvil-dis.$$
 mkdir -p $T
-cc -std=c99 -O1 -g -w -o $T/dis tests/dis.c && cc -std=c99 -O1 -w -o $T/progen tests/progen.c || exit 1
+. tests/lib.sh
+cc -std=c99 -O1 -g -w -o $T/dis tests/dis.c && cc -std=c99 -O1 -w -o $T/progen tests/progen.c $(anvil_o -O1) || exit 1
 fail=0 objs=0 gobjs=0 gfail=0
 # check OBJ: round trip; instruction text against objdump (mismatches
 # counted into $T/bad, instructions into $T/all)

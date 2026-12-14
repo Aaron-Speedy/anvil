@@ -24,6 +24,7 @@ done
 export AVCC_WASI_SYSROOT=$S
 T=${TMPDIR:-/tmp}/anvil-wasm.$$
 mkdir -p $T
+. tests/lib.sh
 cat > $T/run.mjs <<'JS'
 // node run.mjs prog.wasm args...: a WASI program, its exit status ours
 import { readFileSync } from 'node:fs';
@@ -56,7 +57,7 @@ for (const o of [0, 2]) {
     console.log(names(readFileSync(`prog${o}.wasm`)), '|', names(readFileSync(`link${o}.wasm`)));
 }
 JS
-if cc -std=c99 -w -I. -o $T/api tests/wasmapi.c -lm && (cd $T && ./api) > $T/err 2>&1; then
+if cc -std=c99 -w -I. -o $T/api tests/wasmapi.c $(anvil_o -O0) -lm && (cd $T && ./api) > $T/err 2>&1; then
     for o in 0 2; do wasm-ld --no-entry --allow-undefined -o $T/link$o.wasm $T/obj$o.o 2>> $T/err; done
     (cd $T && node --no-warnings api.mjs && for o in 0 2; do node --no-warnings run.mjs prog$o.wasm; echo "exit $?"; done) > $T/got 2>&1
     cat > $T/want <<'OUT'
@@ -78,7 +79,7 @@ else note "API: $(head -c 200 $T/err)"; fi
 # it alone needs); a library on wasi-libc needing no imports; programs
 # whose main is an object's; the errors for symbols defined twice and
 # left undefined
-cc -std=c99 -O1 -w -I. -o $T/wasmld tests/wasmld.c || note "wasmld: build failed"
+cc -std=c99 -O1 -w -I. -o $T/wasmld tests/wasmld.c $(anvil_o -O1) || note "wasmld: build failed"
 cat > $T/la.c <<'C'
 extern int counter;
 int bump(void);
@@ -244,7 +245,7 @@ if cc -std=c99 -O1 -w -o $T/self tests/wasmself.c && (cd $T && ./self x86 n.o) &
 else note "anvil as wasm: the native build failed"; fi
 # abigen: random signatures, C (clang) and anvil calling each other both
 # ways at -O0 and -O2, every pairing printing the same ($NABIGEN seeds)
-cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c || note "abigen: build failed"
+cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c $(anvil_o -O1) || note "abigen: build failed"
 i=1
 while [ -x $T/abigen ] && [ $i -le ${NABIGEN:-40} ]; do
     r=""
@@ -264,7 +265,7 @@ done
 # progen: random programs, the anvil half at -O0..2 against clang's C
 # half in one program that checks itself (clang -O0: at -O2 clang gives
 # other results for some seeds on x86-64 too, gcc -O2 does not)
-cc -std=c99 -O1 -w -o $T/progen tests/progen.c || note "progen: build failed"
+cc -std=c99 -O1 -w -o $T/progen tests/progen.c $(anvil_o -O1) || note "progen: build failed"
 i=1
 while [ -x $T/progen ] && [ $i -le ${NPROGEN:-20} ]; do
     r=""

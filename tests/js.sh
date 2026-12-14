@@ -30,6 +30,7 @@ fi
 export AVCC_WASI_SYSROOT=$S
 T=${TMPDIR:-/tmp}/anvil-js.$$
 mkdir -p $T
+. tests/lib.sh
 trap 'rm -rf $T' EXIT
 cat > $T/runw.mjs <<'JS'
 // node runw.mjs prog.wasm args...: clang's program under node's WASI
@@ -45,7 +46,7 @@ run() { (cd $T && timeout 120 node $R/tests/js/run.mjs "$@"); }   # files in $T
 pass=0 fail=0
 note() { echo "$1"; fail=$((fail+1)); }
 # the API: tests/wasmapi.c's library and program as JavaScript
-if cc -std=c99 -w -I. -o $T/api tests/wasmapi.c -lm && (cd $T && ANVIL_TARGET=js ./api) > $T/err 2>&1; then
+if cc -std=c99 -w -I. -o $T/api tests/wasmapi.c $(anvil_o -O0) -lm && (cd $T && ANVIL_TARGET=js ./api) > $T/err 2>&1; then
     (cd $T && node $R/tests/js/api.mjs && for o in 0 2; do node $R/tests/js/run.mjs prog$o.js; echo "exit $?"; done) > $T/got 2>&1
     cat > $T/want <<'OUT'
 2432902008176640000n 10 20 20 30 0 -1 409114n -56 -100 4.75 20 42 43 201 404 fffffffd 26 2111 7 20 capped
@@ -135,7 +136,7 @@ done
 lang=$((pass - 4))   # less the API, -S, the source map and the error
 # abigen: random signatures, C (clang) and anvil calling each other both
 # ways at -O0 and -O2, every pairing printing the same ($NABIGEN seeds)
-cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c || note "abigen: build failed"
+cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c $(anvil_o -O1) || note "abigen: build failed"
 i=1
 while [ -x $T/abigen ] && [ $i -le ${NABIGEN:-20} ]; do
     r=""
@@ -153,7 +154,7 @@ while [ -x $T/abigen ] && [ $i -le ${NABIGEN:-20} ]; do
 done
 # progen: random programs, the anvil half at -O0..2 against clang's C
 # half in one program that checks itself ($NPROGEN seeds)
-cc -std=c99 -O1 -w -o $T/progen tests/progen.c || note "progen: build failed"
+cc -std=c99 -O1 -w -o $T/progen tests/progen.c $(anvil_o -O1) || note "progen: build failed"
 i=1
 while [ -x $T/progen ] && [ $i -le ${NPROGEN:-20} ]; do
     r=""

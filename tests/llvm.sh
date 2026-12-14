@@ -29,6 +29,7 @@ if ! command -v opt > /dev/null || ! command -v clang > /dev/null; then
 fi
 T=${TMPDIR:-/tmp}/anvil-llvm.$$
 mkdir -p $T
+. tests/lib.sh
 [ "$2" = quick ] && { LPROGS=${LPROGS:-20}; LABI=${LABI:-20}; }
 LPROGS=${LPROGS:-60} LABI=${LABI:-60}
 pass=0 fail=0 skip=0
@@ -71,7 +72,7 @@ fi
 cd $R
 
 # random programs and calling conventions against gcc (x86-64)
-cc -std=c99 -O1 -w -o $T/progen tests/progen.c && cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c || exit 1
+cc -std=c99 -O1 -w -o $T/progen tests/progen.c $(anvil_o -O1) && cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c $(anvil_o -O1) || exit 1
 prog() {   # prog SEED TARGET CC LLC RUN: progen's C half by CC, the IR by LLC
     r=""
     ANVIL_TARGET=$2 $T/progen $1 c $T/m.c && $3 -std=c99 -w -Wno-psabi -O1 -c -o $T/m.o $T/m.c || { echo " gen"; return; }

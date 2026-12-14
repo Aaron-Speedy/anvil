@@ -19,7 +19,8 @@
 // object for wasm-ld beside clang --target=wasm32-wasip1's C half (long
 // double is double in anvil there, so none is generated). ANVIL_TARGET=js:
 // the same, the module's target AV_JS (its object is a wasm32 object).
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "../anvil.h"
 #include <stdio.h>

@@ -3,7 +3,8 @@
 // memory read from Java; progN.jar, a program (Prog) as class file
 // version 49, its main printing through __jvm_write; and the error for a
 // function too large for a method. N is the optimization level, 0 or 2.
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "anvil.h"
 #include <stdio.h>

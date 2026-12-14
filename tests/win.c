@@ -13,7 +13,8 @@
 //   win o OUT.obj             the anvil half as an object
 //   win x OUT.exe C.o LIBS... linked by anvil
 #ifndef WINC
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "../anvil.h"
 #include <stdio.h>

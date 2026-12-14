@@ -1,5 +1,5 @@
 #!/bin/sh
-# Windows x64 tests: tests/win.sh [first] [count]
+# Windows x64 tests: tests/win.sh [first] [count] [avcc]
 # Needs x86_64-w64-mingw32-gcc (the C halves, import libraries) and wine
 # (run headless, in a prefix of its own: $ANVIL_WINEPREFIX, by default
 # under $TMPDIR); skipped without.
@@ -15,6 +15,7 @@
 cd "$(dirname "$0")/.." || exit 1
 first=${1:-1}
 count=${2:-100}
+AVCC=$3   # the avcc to test (tests/run.sh's), else built here
 MG=x86_64-w64-mingw32-gcc
 if ! command -v $MG > /dev/null || ! command -v wine > /dev/null; then
     echo "win tests: skipped (needs $MG and wine)"
@@ -22,13 +23,14 @@ if ! command -v $MG > /dev/null || ! command -v wine > /dev/null; then
 fi
 T=${TMPDIR:-/tmp}/anvil-win.$$
 mkdir -p $T
+. tests/lib.sh
 export WINEPREFIX=${ANVIL_WINEPREFIX:-${TMPDIR:-/tmp}/anvil-wineprefix} WINEDEBUG=-all
 export WINEDLLOVERRIDES="winedbg.exe=d;mscoree=d;mshtml=d"
 unset DISPLAY WAYLAND_DISPLAY
 W() { timeout 20 wine "$@" | tr -d '\r'; }
 LIBS="$($MG -print-file-name=libmsvcrt.a) $($MG -print-file-name=libkernel32.a) $($MG -print-libgcc-file-name)"
-cc -std=c99 -O1 -w -o $T/progen tests/progen.c && cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c &&
-cc -std=c99 -O1 -w -rdynamic -o $T/hand tests/a64.c -lm && cc -std=c99 -O1 -w -o $T/wtest tests/win.c || exit 1
+cc -std=c99 -O1 -w -o $T/progen tests/progen.c $(anvil_o -O1) && cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c $(anvil_o -O1) &&
+cc -std=c99 -O1 -w -rdynamic -o $T/hand tests/a64.c $(anvil_o -O1) -lm && cc -std=c99 -O1 -w -o $T/wtest tests/win.c $(anvil_o -O1) || exit 1
 fail=0
 note() { fail=$((fail+1)); echo "$1"; }
 W cmd /c exit > /dev/null 2>&1   # (a new prefix is made here, once)
@@ -77,14 +79,14 @@ done
 # (UCRT's printf takes it as a double) or assuming an 8-byte long
 CP=${CPARSE_H:-../cparse/cparse.h}   # (tests/run.sh's)
 case "$CP" in /*) ;; *) CP=$PWD/$CP;; esac
-if [ -f "$CP" ] && cc -std=c99 -O1 -w "-DAVCC_CPARSE=\"$CP\"" -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
+if [ -n "$AVCC" ] || { [ -f "$CP" ] && cc -std=c99 -O1 -w "-DAVCC_CPARSE=\"$CP\"" -o $T/avcc cc/avcc.c -lm 2>/dev/null && AVCC=$T/avcc; }; then
     for f in cc/tests/lang/*.c; do
         n=$(basename $f .c)
         case $n in asm|atomics|switch|unwind|complex|int128|msasm|asmsse|avx|sse|vaargpack|sockets) continue;; esac   # SIMD: x86-64 Linux only; vaargpack, sockets: glibc
         if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
         else $MG -static -std=gnu2x -w -o $T/g.exe $f && W $T/g.exe > $T/want 2>&1 || { note "avcc $n: mingw gcc failed"; continue; }; fi
         for o in 0 2; do
-            $T/avcc -target x86_64-windows-gnu -O$o -o $T/l.exe $f > $T/lerr 2>&1 && W $T/l.exe > $T/got 2>&1 &&
+            $AVCC -target x86_64-windows-gnu -O$o -o $T/l.exe $f > $T/lerr 2>&1 && W $T/l.exe > $T/got 2>&1 &&
                 cmp -s $T/want $T/got || { note "avcc -target x86_64-windows-gnu -O$o $n: differs"; head -3 $T/lerr; }
         done
     done

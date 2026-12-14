@@ -4,7 +4,7 @@
 AVCC=$(realpath "$1")
 A=$(cd "$(dirname "$0")/.." && pwd)
 T=${TMPDIR:-/tmp}/anvil-link.$$
-mkdir -p $T && cd $T || exit 1
+mkdir -p $T && cd $A && . tests/lib.sh && cd $T || exit 1
 pass=0 fail=0
 ck() { n=$1; shift; if "$@" > $T/out 2>&1; then pass=$((pass+1)); else echo "$n: FAIL"; head -5 $T/out; fail=$((fail+1)); fi; }
 same() { [ "$($1)" = "$($2)" ]; }   # two programs print the same
@@ -152,7 +152,6 @@ cd ..
 # Through the API: read-only data holding addresses in a shared library;
 # thread-locals in a static executable with the built-in start are an error
 cat > api.c <<'X'
-#define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "anvil.h"
 #include <dlfcn.h>
@@ -184,7 +183,7 @@ int main(void)
     puts(!so.data && e && strstr(e->msg.data, "start code") ? "tls error" : "no tls error");
 }
 X
-ck "API: shared read-only data; static TLS" sh -c "gcc -w -I$A -o api api.c && [ \"\$(./api)\" = 'hi
+ck "API: shared read-only data; static TLS" sh -c "gcc -w -I$A -o api api.c $(anvil_o -O0) && [ \"\$(./api)\" = 'hi
 tls error' ]"
 
 # Static executables against glibc: IFUNCs (strlen), static TLS (errno,

@@ -5,7 +5,8 @@
 // --no-gc-sections (wasmkeepall), and -m, ignored. -api adds functions built with the API to the module: twice(x)
 // = add(x, x), from an object; fnaddr() = bump's address, taken without
 // a call or a declaration; viaptr(x) = the call through it.
-#define ANVIL_IMPLEMENTATION
+// (anvil.h's implementation is linked in: anvil_o in tests/lib.sh; to build
+// this file alone, add -DANVIL_IMPLEMENTATION)
 #define ANVIL_HOSTED
 #include "anvil.h"
 #include <stdio.h>

@@ -7,7 +7,8 @@ first=${1:-1}
 count=${2:-200}
 T=${TMPDIR:-/tmp}/anvil-abi.$$
 mkdir -p $T
-cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c || exit 1
+. tests/lib.sh
+cc -std=c99 -O1 -w -o $T/abigen tests/abigen.c $(anvil_o -O1) || exit 1
 fail=0
 i=$first
 while [ $i -lt $((first + count)) ]; do
