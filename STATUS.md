@@ -67,6 +67,10 @@ quoted once, retried); suites live in ~/anvil-m there.
 - targets = main + ctarget + jvm: enum AV_C, AV_JVM (appended); the C
   and JVM sections side by side before the hosted layer; avcc takes
   -target c, c-windows and jvm.
+- With main's JavaScript target: enum {..., AV_JS, AV_C, AV_JVM}; the
+  JVM's helpers that shared names with the JavaScript target's
+  (av_jaddr_, av_jcall_, av_jload_, ...) are av_jvm*_ now. avcc: the
+  last -target wins.
 - JVM files: RandomAccessFile behind __jvm_open/close/seek/remove/
   rename and read/write on descriptors from 3; cc/jvm/libc.c's fopen,
   freopen, fseek, ftell, remove, rename, open, lseek, close, access.
