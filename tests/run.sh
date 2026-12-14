@@ -30,14 +30,18 @@ last() { tail -1 "$1"; }
 
 # job FUNCTION [ARGS]: run it in the background, at most $JOBS at once, in
 # a directory of its own ($D, also its TMPDIR); the output of the jobs is
-# shown in the order they started
-n=0 shown=0
+# shown in the order they started. Each job is a process group of its own
+# (set -m), stopped whole by an interrupt; stdin is /dev/null.
+set -m
+n=0 shown=0 pids=
+trap 'for p in $pids; do kill -TERM -$p 2> /dev/null; done; rm -rf $T; exit 130' INT TERM
 show() { while [ -f $T/done/$((shown + 1)) ]; do shown=$((shown + 1)); cat $T/$shown.out; done; }
 job() {
     while [ "$(ls $T/done | wc -l)" -le $((n - JOBS)) ]; do show; sleep 1; done
     n=$((n + 1))
     mkdir $T/$n
-    (D=$T/$n; export TMPDIR=$D; t0=$(date +%s.%N); "$@" > $T/$n.out 2>&1; : > $T/done/$n) &
+    (D=$T/$n; export TMPDIR=$D; t0=$(date +%s.%N); "$@" < /dev/null > $T/$n.out 2>&1; : > $T/done/$n) &
+    pids="$pids $!"
     show
 }
 # built NAME: wait for a build job (it ends by making $T/built.NAME)
