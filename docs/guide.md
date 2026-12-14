@@ -1,7 +1,8 @@
 # anvil guide
 
-This guide walks through anvil's API by topic. `anvil.h` is the reference:
-every function, type and constant has its comment there. The code here is
+This guide walks through anvil's API by topic; `docs/tutorial.md` is a
+shorter first hour. `anvil.h` is the reference: every function, type and
+constant has its comment there. The code here is
 taken from programs that were compiled and run.
 
 Contents:
@@ -58,7 +59,8 @@ function mean nothing in another; using one there is an error. Handle 0,
 ### Values
 
 - Constants: `av_int`, `av_float`, `av_float80`, `av_vconst`. They have
-  the type given.
+  the type given; `av_i32`, `av_i64`, `av_f32`, `av_f64` and `av_null`
+  (a null `AV_PTR`) are short for the common ones.
 - Addresses: `av_sym` (a symbol of the module or an external one),
   `av_string` (a 0-terminated copy in read-only data), `av_local` (a
   stack object). They are `AV_PTR`.
@@ -77,7 +79,7 @@ block, with `av_set`. Scalar parameters are variables too. There are no
 phis to write: the optimizer builds SSA form itself.
 
     av_val r = av_var(f, AV_I64);
-    av_set(f, r, av_int(f, AV_I64, 1));
+    av_set(f, r, av_i64(f, 1));
 
 `av_undef(f, v)` says that the variable's value is dead from here on, as
 a C local is each time its declaration is reached. Loops then need not
@@ -109,10 +111,10 @@ or return and before the next label is dropped.
     av_val   x2  = av_param(g, AV_I32);
     av_label neg = av_newlabel(g), done = av_newlabel(g);
     av_val   r   = av_var(g, AV_I32);
-    av_set(g, r, av_int(g, AV_I32, 0));
-    av_br(g, av_lt(g, x2, av_int(g, AV_I32, 0)), neg, done);
+    av_set(g, r, av_i32(g, 0));
+    av_br(g, av_lt(g, x2, av_i32(g, 0)), neg, done);
     av_place(g, neg);
-    av_set(g, r, av_int(g, AV_I32, -1));
+    av_set(g, r, av_i32(g, -1));
     av_jmp(g, done);
     av_place(g, done);
     av_ret(g, r);
@@ -134,14 +136,14 @@ innermost loop's step (from `av_next`) or, without one, its top.
     av_val n = av_param(f, AV_I64);
     av_val s = av_var(f, AV_I64);
     av_val i = av_var(f, AV_I64);
-    av_set(f, s, av_int(f, AV_I64, 0));
-    av_set(f, i, av_int(f, AV_I64, 0));
+    av_set(f, s, av_i64(f, 0));
+    av_set(f, i, av_i64(f, 0));
     av_loop(f);
         av_breakif(f, av_ge(f, i, n));
         av_val x = av_load(f, AV_I64, av_index(f, p, AV_I64, i));
         av_set(f, s, av_add(f, s, x));
     av_next(f);
-        av_set(f, i, av_add(f, i, av_int(f, AV_I64, 1)));
+        av_set(f, i, av_add(f, i, av_i64(f, 1)));
     av_end(f);
     av_ret(f, s);
 
@@ -152,13 +154,13 @@ matches no case leaves the switch.
     av_fn *h  = av_func(m, AV_S("days"), AV_I32);
     av_val mo = av_param(h, AV_I32);
     av_val d  = av_var(h, AV_I32);
-    av_set(h, d, av_int(h, AV_I32, 31));
+    av_set(h, d, av_i32(h, 31));
     av_switch(h, mo);
         av_case(h, 4); av_case(h, 6); av_case(h, 9); av_case(h, 11);
-            av_set(h, d, av_int(h, AV_I32, 30));
+            av_set(h, d, av_i32(h, 30));
             av_break(h);
         av_case(h, 2);
-            av_set(h, d, av_int(h, AV_I32, 28));
+            av_set(h, d, av_i32(h, 28));
     av_end(h);
     av_ret(h, d);
 
@@ -228,7 +230,8 @@ vectors only. On the other targets every vector is an aggregate.
 ## 4. Calls and varargs
 
 `av_call(f, callee, ret, n, args)` calls any address: `av_sym(f, name)`
-for a named function, or a pointer value for an indirect call. The
+for a named function, or a pointer value for an indirect call;
+`av_callsym(f, name, ret, n, args)` is short for the first. The
 argument types are the types of the values passed. `AV_ARGS(a, b, ...)`
 expands to the count and an array.
 
@@ -237,8 +240,8 @@ expands to the count and an array.
     av_val gp = av_addrof(g, av_param(g, pt));
     av_val x = av_load(g, AV_F64, av_field(g, gp, pt, 0));
     av_val y = av_load(g, AV_F64, av_field(g, gp, pt, 1));
-    av_call(g, av_sym(g, AV_S("printf")), AV_I32,
-            AV_ARGS(av_string(g, AV_S("%g %g\n")), x, y));
+    av_callsym(g, AV_S("printf"), AV_I32,
+               AV_ARGS(av_string(g, AV_S("%g %g\n")), x, y));
     av_ret(g, AV_NONE);
 
 anvil does not know a callee's parameters, so for a variadic callee pass
@@ -257,11 +260,11 @@ promoted type. `va_end` needs no call, and `va_copy` is `av_copy` of
     av_val ap = av_local(h, AV_VALIST);
     av_vastart(h, ap);
     av_val s = av_var(h, AV_I32);
-    av_set(h, s, av_int(h, AV_I32, 0));
+    av_set(h, s, av_i32(h, 0));
     av_loop(h);
-        av_breakif(h, av_le(h, n, av_int(h, AV_I32, 0)));
+        av_breakif(h, av_le(h, n, av_i32(h, 0)));
         av_set(h, s, av_add(h, s, av_vaarg(h, AV_I32, ap)));
-        av_set(h, n, av_sub(h, n, av_int(h, AV_I32, 1)));
+        av_set(h, n, av_sub(h, n, av_i32(h, 1)));
     av_end(h);
     av_ret(h, s);
 
@@ -297,7 +300,7 @@ relocation). `av_dalign` sets the alignment (8 by default).
     av_dint(c, AV_I32, 41);
     av_fn *nx = av_func(m, AV_S("next"), AV_I32);
     av_val cp = av_sym(nx, AV_S("counter"));
-    av_val v = av_add(nx, av_load(nx, AV_I32, cp), av_int(nx, AV_I32, 1));
+    av_val v = av_add(nx, av_load(nx, AV_I32, cp), av_i32(nx, 1));
     av_store(nx, cp, v);
     av_ret(nx, v);
 
@@ -318,7 +321,7 @@ address is the current thread's copy.
     av_dint(ht, AV_I64, 0);
     av_fn *hit = av_func(m, AV_S("hit"), AV_I64);
     av_val hp = av_sym(hit, AV_S("hits"));   // this thread's hits
-    av_val hv = av_add(hit, av_load(hit, AV_I64, hp), av_int(hit, AV_I64, 1));
+    av_val hv = av_add(hit, av_load(hit, AV_I64, hp), av_i64(hit, 1));
     av_store(hit, hp, hv);
     av_ret(hit, hv);
 
@@ -332,7 +335,7 @@ destructors are entries in `.init_array` and `.fini_array`:
     av_dint(rd, AV_I32, 0);
     av_fn *init = av_func(m, AV_S("init"), AV_VOID);
     av_symflags(m, AV_S("init"), AV_STATIC);
-    av_store(init, av_sym(init, AV_S("ready")), av_int(init, AV_I32, 1));
+    av_store(init, av_sym(init, AV_S("ready")), av_i32(init, 1));
     av_ret(init, AV_NONE);
     av_data *ct = av_global(m, AV_S("init_entry"), AV_STATIC);
     av_symsection(m, AV_S("init_entry"), AV_S(".init_array"));
@@ -390,7 +393,7 @@ flag right after is one `jo` or `jc`:
     av_val prod = av_mulo(cm, ca, cb, &ovf);
     av_if(cm, ovf);
         av_cold(cm);
-        av_ret(cm, av_int(cm, AV_I32, -1));
+        av_ret(cm, av_i32(cm, -1));
     av_end(cm);
     av_ret(cm, prod);
 
@@ -405,7 +408,7 @@ and aggregates on the others.
     av_optlevel(m, 2);
     av_fn *f = av_func(m, AV_S("add3"), AV_I64);
     av_val x = av_param(f, AV_I64);
-    av_ret(f, av_add(f, x, av_int(f, AV_I64, 3)));
+    av_ret(f, av_add(f, x, av_i64(f, 3)));
     av_str obj = av_object(&a, m);
 
 The IR, the optimizer and the register allocator are shared; each target
@@ -547,7 +550,8 @@ x86-64 Linux.
     .byte 0xc3                                     # ret
 
 `av_dump` prints the module's functions and data in a readable form, for
-debugging; it runs even when the module has errors.
+debugging; it runs even when the module has errors. `av_printdump(m)`
+writes it to stderr.
 
 ## 9. The linkers
 
@@ -566,7 +570,7 @@ through `__libc_start_main` when the executable is dynamic.
 
     av_module *m3 = av_new(&a);
     av_fn *mainf = av_func(m3, AV_S("main"), AV_I32);
-    av_ret(mainf, av_int(mainf, AV_I32, 42));
+    av_ret(mainf, av_i32(mainf, 42));
     av_linkopts lo = {0};
     lo.nodynamic = 1;   // undefined symbols are errors
     av_str exe = av_link(&a, m3, &lo);
@@ -625,8 +629,8 @@ code and data. Names the image does not define go to the resolver,
     av_hostthreads(m4, 0);
     av_fn *h = av_func(m4, AV_S("quad"), AV_I64);
     av_val y = av_param(h, AV_I64);
-    av_val t = av_call(h, av_sym(h, AV_S("twice")), AV_I64, AV_ARGS(y));
-    av_ret(h, av_call(h, av_sym(h, AV_S("twice")), AV_I64, AV_ARGS(t)));
+    av_val t = av_callsym(h, AV_S("twice"), AV_I64, AV_ARGS(y));
+    av_ret(h, av_callsym(h, AV_S("twice"), AV_I64, AV_ARGS(t)));
     av_jit *j = av_jit_new(&a, m4, resolve, 0);
 
 The JIT runs no constructors by itself. `av_jit_ctors(j, 0)` runs
@@ -700,7 +704,7 @@ The program supplies the arena, a fixed block or one with `grow` and
     av_arena fixed = {big, big + sizeof big};   // no grow: one block
     av_module *m2 = av_new(&fixed);
     av_fn *g = av_func(m2, AV_S("answer"), AV_I32);
-    av_ret(g, av_int(g, AV_I32, 42));
+    av_ret(g, av_i32(g, 42));
     av_mark mk = av_save(&fixed);
     av_str obj = av_object(&fixed, m2);
     // ... write obj somewhere ...
@@ -742,7 +746,7 @@ object detached from the module), so building can go on and report more.
 
     av_fn *f = av_func(m, AV_S("bad"), AV_I32);
     av_val x = av_param(f, AV_I32);
-    av_ret(f, av_add(f, x, av_float(f, AV_F64, 1)));   // i32 + f64
+    av_ret(f, av_add(f, x, av_f64(f, 1)));   // i32 + f64
     for (av_error *e = av_errors(m); e; e = e->next) {
         printf("%.*s\n", (int)e->msg.len, e->msg.data);
     }
