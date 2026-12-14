@@ -17777,7 +17777,7 @@ static void av_genfn_(av_out *out, av_fn *f)
     df->retdt = f->retdt;
     df->global = !(m->syms[f->sym].flags & AV_STATIC);
     av_asm *a = &g->a;
-    if (out->debug && f->declline) {
+    if (out->debug) {   // line 0 without one: not the previous function's last line
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
         r->off  = start;
         r->file = f->declfile;
@@ -20228,7 +20228,7 @@ static void av_agenfn_(av_out *out, av_fn *f)
     df->ret   = f->ret;
     df->retdt = f->retdt;
     df->global = !(m->syms[f->sym].flags & AV_STATIC);
-    if (out->debug && f->declline) {
+    if (out->debug) {   // line 0 without one: not the previous function's last line
         av_row *r = PUSH(m, out->rows, out->nrows, out->crows);
         r->off  = start;
         r->file = f->declfile;
