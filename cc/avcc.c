@@ -6808,6 +6808,38 @@ static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Str
     return 0;
 }
 
+// -target t: the flags of one target (avcc takes the last -target given)
+static int settarget(char const *t)
+{
+    win = wasm = cgen = jvm = llvm = a64 = 0;
+    if (!strcmp(t, "c") || !strcmp(t, "C") || !strncmp(t, "c-", 2)) {   // c-windows: for Windows' headers
+        a64 = 0;
+        cgen = 1;
+        win = t[1] && (strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32"));
+        if (t[1] && !win) {
+            fprintf(stderr, "avcc: unsupported target %s (c, or c-windows)\n", t);
+            return 2;
+        }
+    } else if (!strcmp(t, "llvm") || !strcmp(t, "llvm-x86_64") || !strcmp(t, "llvm-aarch64")) {
+        llvm = 1;
+        a64 = !strcmp(t, "llvm-aarch64");
+    } else if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
+    else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) {
+        a64 = 0;
+        win = strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32");
+    } else if (!strncmp(t, "jvm", 3) || !strncmp(t, "java", 4)) {
+        a64 = 0;
+        wasm = jvm = 1;
+    } else if (!strncmp(t, "wasm32", 6) && (!t[6] || strstr(t, "wasi"))) {
+        a64 = 0;
+        wasm = 1;
+    } else {
+        fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64, wasm32-wasi, jvm, c, c-windows, llvm or llvm-aarch64)\n", t);
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     timing = getenv("AVCC_TIME") != 0;
@@ -6816,6 +6848,8 @@ int main(int argc, char **argv)
     push(&ppargs, "-D__AVCC_MINOR__=" AVCC_MINOR);
     char *out = 0;
     int emitllvm = 0;   // -emit-llvm: -c writes bitcode
+    char const *target = 0;   // -target's (the last one), applied after the options
+    int dumpmachine = 0, march64 = 0;   // -march=armv8: AArch64 (with -target llvm: llvm-aarch64)
     int compileonly = 0, asmout = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
     int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
     int rdynamic = 0;   // -rdynamic, -Wl,-E: the executable exports its globals
@@ -6838,41 +6872,12 @@ int main(int argc, char **argv)
             continue;
         }
         // queries that configure scripts and build systems make
-        if (!strcmp(a, "-dumpmachine")) {
-            puts(a64 ? "aarch64-unknown-linux-gnu" : win ? "x86_64-w64-mingw32" : jvm ? "jvm-unknown-none" : wasm ? "wasm32-unknown-wasip1" : "x86_64-pc-linux-gnu");
-            return 0;
-        }
-        if ((!strcmp(a, "-target") && i + 1 < argc) || !strncmp(a, "--target=", 9)) {
-            char *t = a[1] == '-' ? a + 9 : argv[++i];
-            win = wasm = cgen = jvm = 0;
-            if (!strcmp(t, "c") || !strcmp(t, "C") || !strncmp(t, "c-", 2)) {   // c-windows: for Windows' headers
-                a64 = 0;
-                cgen = 1;
-                win = t[1] && (strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32"));
-                if (t[1] && !win) {
-                    fprintf(stderr, "avcc: unsupported target %s (c, or c-windows)\n", t);
-                    return 2;
-                }
-            } else if (!strcmp(t, "llvm") || !strcmp(t, "llvm-x86_64") || !strcmp(t, "llvm-aarch64")) {
-                llvm = 1;
-                a64 = !strcmp(t, "llvm-aarch64");
-            } else if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
-            else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) {
-                a64 = 0;
-                win = strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32");
-            } else if (!strncmp(t, "jvm", 3) || !strncmp(t, "java", 4)) {
-                a64 = 0;
-                wasm = jvm = 1;
-            } else if (!strncmp(t, "wasm32", 6) && (!t[6] || strstr(t, "wasi"))) {
-                a64 = 0;
-                wasm = 1;
-            } else {
-                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64, wasm32-wasi, jvm, c, c-windows, llvm or llvm-aarch64)\n", t);
-                return 2;
-            }
+        if (!strcmp(a, "-dumpmachine")) { dumpmachine = 1; continue; }
+        if ((!strcmp(a, "-target") && i + 1 < argc) || !strncmp(a, "--target=", 9)) {   // the last one wins
+            target = a[1] == '-' ? a + 9 : argv[++i];
             continue;
         }
-        if (!strncmp(a, "-march=armv8", 12) || !strncmp(a, "-march=armv9", 12)) { a64 = 1; continue; }
+        if (!strncmp(a, "-march=armv8", 12) || !strncmp(a, "-march=armv9", 12)) { march64 = 1; continue; }
         if (!strncmp(a, "--sysroot=", 10)) { wasiroot = a + 10; continue; }
         if (!strcmp(a, "--sysroot") && i + 1 < argc) { wasiroot = argv[++i]; continue; }
         if (!strcmp(a, "-dumpversion") || !strcmp(a, "-dumpfullversion")) { puts("14"); return 0; }
@@ -6884,7 +6889,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-run")) run = 1;
         else if (!strcmp(a, "-dump-ir")) dumpir = 1;
         else if (!strcmp(a, "-fno-c-lines")) cnolines = 1;
-        else if (!strcmp(a, "-emit-llvm")) llvm = emitllvm = 1;
+        else if (!strcmp(a, "-emit-llvm")) emitllvm = 1;
         else if (!strcmp(a, "-part") && i + 1 < argc) {
             partname = argv[++i];
             if (strcmp(partname, "server") && strcmp(partname, "client")) {
@@ -6997,6 +7002,13 @@ int main(int argc, char **argv)
             if (a[2] == 'f') push(&ppargs, a);   // __STDC_HOSTED__ 0
         }
         // other flags (-W, -f, -m, -pipe, -M...) are ignored
+    }
+    if (target && settarget(target)) return 2;
+    if (march64 && !win && !wasm && !cgen) a64 = 1;
+    if (emitllvm) llvm = 1;
+    if (dumpmachine) {
+        puts(a64 ? "aarch64-unknown-linux-gnu" : win ? "x86_64-w64-mingw32" : jvm ? "jvm-unknown-none" : wasm ? "wasm32-unknown-wasip1" : "x86_64-pc-linux-gnu");
+        return 0;
     }
     // assembly sources go to the system assembler (through cc)
     for (int i = 0; i < asms.n; i++) {

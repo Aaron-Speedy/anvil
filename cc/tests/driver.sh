@@ -12,6 +12,7 @@
 # - __has_builtin is true for every builtin avcc's builtin() tests for
 # - atomic memory orders (x86-64 mov or xchg; AArch64 str/stlr/ldr/ldar),
 #   -rdynamic, undeclared names in sizeof/_Alignof (max_align_t in C99)
+# - the last -target wins (-target llvm -target c, and the reverse)
 AVCC=$(realpath "$1")
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
 T=${TMPDIR:-/tmp}/avcc-driver.$$
@@ -158,6 +159,10 @@ printf '#include <stddef.h>\nint a = _Alignof(max_align_t);\n' > ma.c
 if $AVCC -std=c99 -c -o x.o ma.c > err 2>&1; then bad "max_align_t accepted in C99"
 else grep -q 'error: undeclared identifier max_align_t' err && pass=$((pass+1)) || bad "max_align_t: $(head -1 err)"; fi
 $AVCC -std=c11 -c -o x.o ma.c > err 2>&1 && pass=$((pass+1)) || bad "max_align_t in C11: $(head -1 err)"
+# the last -target wins, in either order (C and LLVM IR)
+printf 'int main(void) { return 0; }\n' > tg.c
+$AVCC -target llvm -target c -c -o tg.out tg.c > err 2>&1 && head -1 tg.out | grep -q 'C from anvil' && pass=$((pass+1)) || bad "-target llvm -target c: $(head -1 err)"
+$AVCC -target c -target llvm -S -o tg.out tg.c > err 2>&1 && grep -q '^target triple = "x86_64' tg.out && pass=$((pass+1)) || bad "-target c -target llvm: $(head -1 err)"
 
 cd / && rm -rf $T
 echo "avcc driver tests: $pass passed, $fail failed"
