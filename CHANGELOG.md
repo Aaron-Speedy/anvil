@@ -8,6 +8,17 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- LLVM IR target: `av_target(m, AV_LLVM)` (x86-64 Linux) and
+  `AV_LLVM_AARCH64` (AArch64 Linux); `av_object` writes textual IR (a
+  `.ll`) that passes `opt -passes=verify`, with the C ABI lowered as
+  clang lowers it (structs by value, varargs, `va_arg` inline), wrapping
+  arithmetic (no `nsw`, `nuw` or `inbounds`), volatile and atomic
+  accesses as written, inline assembly as LLVM inline assembly (x86-64),
+  and debug info (lines, functions, variables, types) from the source
+  locations. `ANVIL_HAS_LLVM`. avcc `-target llvm`, `-target
+  llvm-aarch64` and `-emit-llvm`: `-S` writes IR, `-c` and links go
+  through clang (`AVCC_LLVMCC`). Tests: `tests/llvm.sh`.
+
 - Programs in parts (`docs/parts.md`): `av_part`, `av_partfn`,
   `av_partbytes`, `av_partmanifest`. A part is a module with its own
   target; functions placed on other parts are left out, shared ones go
