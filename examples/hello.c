@@ -22,17 +22,16 @@ int main(void)
     av_val who = av_var(f, AV_PTR);
     av_name(f, who, AV_S("who"));
     av_set(f, who, av_string(f, AV_S("nobody")));
-    av_if(f, av_gt(f, argc, av_int(f, AV_I32, 1)));
+    av_if(f, av_gt(f, argc, av_i32(f, 1)));
         av_loc(f, 3, 9);
-        av_val p = av_index(f, argv, AV_PTR, av_int(f, AV_I32, 1));
+        av_val p = av_index(f, argv, AV_PTR, av_i32(f, 1));
         av_set(f, who, av_load(f, AV_PTR, p));
     av_end(f);
 
     av_loc(f, 4, 5);
-    av_val printf_ = av_sym(f, AV_S("printf"));
-    av_call(f, printf_, AV_I32, AV_ARGS(av_string(f, AV_S("hello, %s\n")), who));
+    av_callsym(f, AV_S("printf"), AV_I32, AV_ARGS(av_string(f, AV_S("hello, %s\n")), who));
     av_loc(f, 5, 5);
-    av_ret(f, av_int(f, AV_I32, 0));
+    av_ret(f, av_i32(f, 0));
 
     av_str exe = av_link(&a, m, 0);
     if (!exe.data) {

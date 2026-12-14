@@ -10,7 +10,9 @@ AArch64 code (AAPCS64), as objects, static executables and shared
 libraries (Android's `lib<name>.so`), and Windows
 x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
-modules, linked with wasm objects and archives.
+modules, linked with wasm objects and archives. And it writes textual
+LLVM IR (x86-64 and AArch64 Linux, the C ABI lowered as clang lowers it,
+with debug info) for opt, llc, lli or clang to finish.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -34,6 +36,21 @@ and the malloc-backed arena. The examples build with any C99 compiler:
     cc -o hello hello.c && ./hello   writes a.out, dynamically linked
     ./a.out world                    hello, world
     cc -o point point.c && ./point   writes point.o, for gcc to link
+    cc -o calc calc.c && ./calc 'x*x + y' 3 1          an expression JIT: 10
+    cc -o bf bf.c && ./bf '++++++++[>++++++++<-]>+.'  a brainfuck JIT: A
+    cc -o mini mini.c && ./mini fib.mini && ./a.out    a small language
+
+anvil.h is large (about 30,000 lines). In a program of several files, or
+one built often, put the implementation in a file of its own and compile
+it once:
+
+    // anvil.c
+    #define ANVIL_IMPLEMENTATION
+    #define ANVIL_HOSTED
+    #include "anvil.h"
+
+    cc -O2 -c anvil.c               once: a minute or two (-O0: seconds)
+    cc -o prog prog.c anvil.o -lm   prog.c: ANVIL_HOSTED, then anvil.h
 
 The hosted layer uses `mmap`, `dlsym` and pthreads; with glibc 2.34 or
 later they are in libc, older systems need `-ldl -lpthread`.
@@ -68,6 +85,8 @@ flags it does not know:
 - `-target T` or `--target=T`: `x86_64-linux-gnu` (the default),
   `aarch64-linux-gnu` (also `-march=armv8-a`), `x86_64-windows-gnu`
   (also `x86_64-w64-mingw32`);
+- `-part server` or `-part client` (with `-manifest file`): build that
+  part of a program in parts (`docs/parts.md`);
 - `--version`, `-dumpmachine`, `-dumpversion`, `-dump-ir` (`av_dump`).
 
 Environment:
@@ -101,32 +120,50 @@ What each target supports, in anvil and through avcc:
 #define ANVIL_IMPLEMENTATION
 #define ANVIL_HOSTED
 #include "anvil.h"
+#include <stdio.h>
 
 int main(void)
 {
     av_arena   a = av_newarena(1 << 20);
     av_module *m = av_new(&a);
 
+    // long fact(long n)
     av_fn *f = av_func(m, AV_S("fact"), AV_I64);
     av_val n = av_param(f, AV_I64);
     av_val r = av_var(f, AV_I64);
-    av_set(f, r, av_int(f, AV_I64, 1));
+    av_set(f, r, av_i64(f, 1));
     av_loop(f);
-        av_breakif(f, av_le(f, n, av_int(f, AV_I64, 1)));
+        av_breakif(f, av_le(f, n, av_i64(f, 1)));
         av_set(f, r, av_mul(f, r, n));
-        av_set(f, n, av_sub(f, n, av_int(f, AV_I64, 1)));
+        av_set(f, n, av_sub(f, n, av_i64(f, 1)));
     av_end(f);
     av_ret(f, r);
 
     av_jit *j = av_jit_new(&a, m, 0, 0);
+    if (!j) return av_printerrors(m);
     long (*fact)(long) = (long (*)(long))av_jit_fn(j, AV_S("fact"));
-    return fact(5) != 120;
+    printf("10! = %ld\n", fact(10));
 }
 ```
 
 The same module could instead go to `av_object` (an ELF `.o`) or to
 `av_link` (an executable, static, or dynamic against libc when it calls
-into libc). `examples/` has one of each.
+into libc). `examples/` has one of each, and three small compilers: an
+expression JIT (`calc.c`), a brainfuck JIT (`bf.c`) and a language with
+functions and loops made into executables (`mini.c`).
+`docs/tutorial.md` is a first hour with the API.
+
+`av_printdump(m)` shows what was built, one instruction a line:
+
+    function i64 $fact(i64 %1)
+    @0:
+      #0  %2 =i64 copy 1
+    @1:
+      #2  %5 =i32 le i64 %1, 1
+      #3  br %5, @2, @4
+    @4:
+      #5  %6 =i64 mul %2, %1
+    ...
 
 Mistakes in API use don't crash. Each call is checked, and a bad one
 leaves an error naming the function, block, instruction and source line,
@@ -225,6 +262,16 @@ I/O, and the JIT (mmap, dlsym).
   (dlltool's and the short format) or from DLL files, base relocations,
   TLS, constructors, and a built-in entry over the C runtime's
   `__getmainargs`.
+- Programs in parts (`docs/parts.md`): one program whose functions run in
+  different places, a native server and a wasm32 browser client say, each
+  part a module with its own target. Calls across parts go only through
+  boundary functions, whose stubs and receivers anvil writes: arguments
+  encoded in a small versioned byte format (scalars, structs and arrays by
+  value, bytes with lengths; never pointers), carried by the host's
+  transport; anything else that crosses is an error naming the function
+  and line. avcc builds both parts of one C file (`-part server`,
+  `-part client`; `__client__`, `__server__`, `__boundary__`), and
+  `parts/parts.js` runs a wasm part in the browser.
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.
@@ -307,6 +354,12 @@ and leaves out the frame pointer where nothing needs it. See
   the module, and (through `tests/wasmld.c`, a wasm-ld on it) the
   language tests, ABI tests, random programs and anvil itself with
   wasi-libc in place of wasm-ld.
+- LLVM IR (`tests/llvm.sh`, with opt and clang; lli, gdb and qemu when
+  there): avcc `-target llvm` on the language tests at -O0 and -O2,
+  each through `opt -passes=verify` and clang at -O0 and -O2, against
+  gcc; random programs and random ABI tests (all four pairings) against
+  gcc, and for AArch64 against clang under qemu; lli running IR; gdb
+  stepping through a `-g` program built from the IR.
 
 ## A C compiler
 
@@ -356,6 +409,14 @@ They run under node, wasmtime or a browser's WASI shim:
 
     ./avcc -target wasm32-wasi --sysroot=$WASI_SYSROOT -O2 -o prog.wasm prog.c
 
+With `-target llvm` (x86-64 Linux; `llvm-aarch64` for AArch64), or
+`-emit-llvm` as clang spells it, it writes LLVM IR: `-S` makes `prog.ll`,
+`-c` an object (bitcode with `-emit-llvm`) and a link an executable,
+through clang (`AVCC_LLVMCC`) at avcc's `-O` level:
+
+    ./avcc -target llvm -O2 -g -S prog.c      # prog.ll
+    ./avcc -target llvm -O2 -o prog prog.c    # through clang
+
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
     cc/corpus/bench.sh avcc2 zlib ...      instructions and cycles (CPU counters)
@@ -385,6 +446,19 @@ They run under node, wasmtime or a browser's WASI shim:
   wasi-libc's libsetjmp; a struct holding only an `__int128`
   is not passed as clang passes it (an error); no JIT, `AV_F80`, inline
   assembly, vector values or threads.
+- LLVM IR (`AV_LLVM`, `AV_LLVM_AARCH64`): triples
+  `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, opaque
+  pointers, no data layout (LLVM takes the triple's); tested with LLVM 23
+  only. It is written for LLVM 15 and later (opaque pointers by default;
+  `freeze`, `callbr`, `elementtype` are older), with intrinsics by their
+  unmangled names and debug info as `llvm.dbg.declare` and
+  `llvm.dbg.value` calls, which LLVM 19 and later turn into debug
+  records; older versions than 23 are untested. A NaN result's sign and
+  payload are LLVM's (folding 0.0/0.0 it gives +nan, x86's divss -nan). Not on this target: vectors and
+  `av_x86` (vectors are aggregates there), `long double` on AArch64,
+  inline assembly on AArch64 or with vector operands, the JIT and
+  `av_link` (LLVM links). avcc: no `__builtin_setjmp`, x86 intrinsics,
+  `-run` or `-shared`.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by

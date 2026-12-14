@@ -23,6 +23,32 @@ Added:
   ELF targets.
 - `av_linkopts.maxpage` (avcc `-Wl,-z,max-page-size=N`): the ELF
   segments' alignment, 4 KiB to 64 KiB; Android wants 16 KiB.
+- LLVM IR target: `av_target(m, AV_LLVM)` (x86-64 Linux) and
+  `AV_LLVM_AARCH64` (AArch64 Linux); `av_object` writes textual IR (a
+  `.ll`) that passes `opt -passes=verify`, with the C ABI lowered as
+  clang lowers it (structs by value, varargs, `va_arg` inline), wrapping
+  arithmetic (no `nsw`, `nuw` or `inbounds`), volatile and atomic
+  accesses as written, inline assembly as LLVM inline assembly (x86-64),
+  and debug info (lines, functions, variables, types) from the source
+  locations. `ANVIL_HAS_LLVM`. avcc `-target llvm`, `-target
+  llvm-aarch64` and `-emit-llvm`: `-S` writes IR, `-c` and links go
+  through clang (`AVCC_LLVMCC`). Tests: `tests/llvm.sh`.
+
+- Programs in parts (`docs/parts.md`): `av_part`, `av_partfn`,
+  `av_partbytes`, `av_partmanifest`. A part is a module with its own
+  target; functions placed on other parts are left out, shared ones go
+  where they are used, and calls across parts go only through boundary
+  functions, for which anvil writes the stubs (to the host's
+  `av_part_post` and `av_part_call`) and the receiver (`av_part_recv`),
+  in a versioned byte encoding. avcc `-part server|client` and
+  `-manifest`; `parts/parts.h` and `parts/parts.js`; `examples/parts`.
+- Shorthands, each one line over the calls it stands for: `av_i32`,
+  `av_i64`, `av_f32`, `av_f64` and `av_null` for constants,
+  `av_callsym(f, name, ...)` for `av_call(f, av_sym(f, name), ...)`,
+  `av_cstr` for an `av_str` of a C string, and (hosted) `av_printdump`,
+  which writes `av_dump` to stderr. `docs/tutorial.md`, a first hour with
+  the API; `examples/` has an expression JIT, a brainfuck JIT and a small
+  language compiled to executables.
 - wasm32 `av_link` links relocatable wasm objects and ar archives of them
   (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
   does: symbols resolved across them, data, the function table, globals
@@ -49,6 +75,9 @@ Added:
 
 Fixed:
 
+- A construct left open (`av_loop` without `av_end`) crashed the
+  optimizer at output; it is the error it was meant to be, and the
+  message leaves out "at line 0" when there was no `av_loc`.
 - avcc: a struct from a non-struct (an undeclared function's int) is an
   "incompatible types" error, not an anvil crash.
 - avcc on wasm32: `__builtin_` names other than `__builtin_wasm_` lost

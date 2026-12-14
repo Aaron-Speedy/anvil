@@ -561,10 +561,11 @@ int main(int argc, char **argv)
     av_arena a = av_newarena(1 << 22);
     M = av_new(&a);
     char const *tgt = getenv("ANVIL_TARGET");
-    int a64 = tgt && !strcmp(tgt, "aarch64");
-    if (a64) av_target(M, AV_AARCH64);
+    int a64 = tgt && (!strcmp(tgt, "aarch64") || !strcmp(tgt, "llvm-aarch64"));
+    if (a64) av_target(M, tgt[0] == 'l' ? AV_LLVM_AARCH64 : AV_AARCH64);
     if (tgt && !strcmp(tgt, "win64")) av_target(M, AV_X86_64_WIN);
     if (tgt && !strcmp(tgt, "wasm32")) av_target(M, AV_WASM32);
+    if (tgt && !strcmp(tgt, "llvm")) av_target(M, AV_LLVM);   // o: LLVM IR
     if (getenv("ANVIL_OPT")) av_optlevel(M, atoi(getenv("ANVIL_OPT")));
     if (getenv("ANVIL_OPTSTOP")) av_optstop_ = atoi(getenv("ANVIL_OPTSTOP"));
     if (getenv("ANVIL_OPTBITS")) av_optbits_ = atoi(getenv("ANVIL_OPTBITS"));

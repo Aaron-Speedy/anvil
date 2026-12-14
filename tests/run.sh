@@ -46,6 +46,13 @@ cc -std=c99 -o $T/fact examples/fact.c && [ "$($T/fact)" = "10! = 3628800" ] && 
 (cd $T && cc -std=c99 -o hello $OLDPWD/examples/hello.c && ./hello && [ "$(./a.out you)" = "hello, you" ]) && note "example: executable" ok || note "example: executable" FAIL
 (cd $T && cc -std=c99 -o point $OLDPWD/examples/point.c && ./point && printf '#include <stdio.h>\nstruct p { double x, y; };\nstruct p scale(struct p, double);\nint main(void) { struct p q = scale((struct p){1, 2}, 3); printf("%%g %%g\\n", q.x, q.y); }\n' > m.c && cc -o m m.c point.o && [ "$(./m)" = "3 6" ]) && note "example: object" ok || note "example: object" FAIL
 
+cc -std=c99 -o $T/calc examples/calc.c -lm && [ "$($T/calc '(x + 1) * (y - 2) / 4' 3 10)" = 8 ] && [ "$($T/calc 'sqrt(x*x + y*y)' 3 4)" = 5 ] &&
+    ! $T/calc '2 +' 1 1 2>/dev/null && note "example: expression JIT" ok || note "example: expression JIT" FAIL
+cc -std=c99 -o $T/bf examples/bf.c && [ "$($T/bf '++++++++[>++++++++<-]>+.+.+.')" = ABC ] && [ "$(echo x | $T/bf ',+.')" = y ] &&
+    ! $T/bf '[[' 2>/dev/null && note "example: brainfuck JIT" ok || note "example: brainfuck JIT" FAIL
+(cd $T && cc -std=c99 -o mini $OLDPWD/examples/mini.c && ./mini $OLDPWD/examples/fib.mini && [ "$(./a.out | tr '\n' ' ')" = "0 1 1 2 3 5 8 13 21 34 " ]) &&
+    note "example: a language, executables" ok || note "example: a language, executables" FAIL
+
 S=100; P=100; A=5; F=300
 [ $full = 1 ] && { S=1000; P=1000; A=40; F=5000; }
 tests/abi.sh 1 $S > $T/abi 2>&1; r=$(last $T/abi); case "$r" in *" 0 failed") note "ABI vs gcc ($S seeds)" ok;; *) note "ABI vs gcc" "$r";; esac
@@ -115,6 +122,8 @@ if [ -f ../cparse/cparse.h ]; then
     cc/tests/gdb.sh $T/avcc > $T/cgdb 2>&1; note "avcc: gdb" "$(last $T/cgdb | sed 's/avcc gdb tests: //')"
     tests/link.sh $T/avcc > $T/link 2>&1; r=$(last $T/link); case "$r" in *" 0 failed") note "linker (avcc, gcc objects)" ok;; *) note "linker" "$r"; head -20 $T/link;; esac
     cc/tests/lang.sh $T/avcc > $T/lang 2>&1; r=$(last $T/lang); case "$r" in *" 0 failed") note "avcc: language tests" "ok: ${r#language tests: }";; *) note "avcc: language tests" "$r"; grep -v '^language' $T/lang | head;; esac
+    tests/llvm.sh $T/avcc $([ $full = 1 ] || echo quick) > $T/llvm 2>&1; r=$(last $T/llvm); case "$r" in
+        *" 0 failed"*) note "LLVM target (opt, clang, lli, gdb)" "ok: ${r#*: }";; "LLVM target: skipped"*) note "LLVM target" "skipped: ${r#*skipped }";; *) note "LLVM target" "$r"; grep -v '^LLVM target' $T/llvm | head;; esac
     cc/tests/driver.sh $T/avcc > $T/drv 2>&1; r=$(last $T/drv); case "$r" in *" 0 failed") note "avcc: driver, file-scope asm" "ok: ${r#avcc driver tests: }";; *) note "avcc: driver" "$r"; head -10 $T/drv;; esac
     if tests/dis.sh $T/avcc $((P / 5)) $F > $T/dis 2>&1; then note "disassembler vs as, objdump" "ok: $(last $T/dis | sed 's/disassembler: //')"
     else note "disassembler" FAIL; head -20 $T/dis; fi
@@ -131,6 +140,10 @@ if [ -f ../cparse/cparse.h ]; then
         cc/tests/csmith.sh $T/avcc $CSMITH 1 $n > $T/csm 2>&1; r=$(last $T/csm)
         case "$r" in *" 0 failed"*) note "avcc: csmith" "ok: $r";; *) note "avcc: csmith" "$r";; esac
     fi
+    # parts: a server part and a wasm32 client part of one program (node, chromium)
+    tests/parts.sh $T/avcc > $T/parts 2>&1; r=$(last $T/parts)
+    case "$r" in *skipped*) note "parts (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "parts: server, wasm32 client" "ok: ${r#parts tests: }";;
+        *) note "parts" "$r"; head -20 $T/parts;; esac
     # WebAssembly: the API, avcc -target wasm32-wasi (and CTS, CSMITH) under node
     NCSMITH=$((full ? 100 : 20)) tests/wasm.sh $T/avcc > $T/wasm 2>&1; r=$(last $T/wasm)
     case "$r" in *skipped*) note "wasm32 (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "wasm32 (node)" "ok: ${r#wasm tests: }";;

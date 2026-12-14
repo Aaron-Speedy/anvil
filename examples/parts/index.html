@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>parts: a tally</title>
+<p><button id=add>+5</button> total: <span id=total>0</span>
+<p><input id=name value=ada> <button id=sign>sign</button> <span id=who></span>
+<p id=note></p>
+<script type=module>
+// The browser's side of examples/parts/app.c: client.wasm and parts.js.
+// Messages go to the server by POST /m (a call's reply is the response),
+// and come from it on an EventSource (/events), which every browser has.
+import { Part, hasJSPI } from './parts.js';
+const jspi = hasJSPI && !location.search.includes('nojspi');
+const manifest = await (await fetch('parts.json')).json();
+let out = Promise.resolve();   // messages leave in order
+const send = bytes => (out = out.then(() => fetch('/m', { method: 'POST', body: bytes })));
+const P = new Part(manifest, {
+  post(bytes) { send(bytes); },
+  async call(bytes) { return new Uint8Array(await (await send(bytes)).arrayBuffer()); },
+}, jspi);
+const text = (p, n) => new TextDecoder().decode(new Uint8Array(P.mem.buffer, p, n));
+const cstr = p => { const m = new Uint8Array(P.mem.buffer); let e = p; while (m[e]) e++; return text(p, e - p); };
+const env = { ...P.imports(), page_set(id, p, n) { document.getElementById(cstr(id)).textContent = text(p, n); } };
+const { instance } = await WebAssembly.instantiateStreaming(fetch('client.wasm'), { env });
+P.attach(instance);
+let inq = Promise.resolve();   // one message in the module at a time, in order
+const run = f => (inq = inq.then(f).catch(e => { document.getElementById('note').textContent = e.message; }));
+document.getElementById('add').onclick = () => run(() => P.call('clicked', 5));
+document.getElementById('sign').onclick = () => run(() => P.call('signin', document.getElementById('name').value));
+new EventSource('/events').onmessage = e => run(() => P.deliver(Uint8Array.from(atob(e.data), c => c.charCodeAt(0))));
+window.ready = jspi ? 'jspi' : 'posts';
+</script>
