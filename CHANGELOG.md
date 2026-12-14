@@ -8,6 +8,21 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- AArch64 shared libraries: `av_link` with `shared` (from position-
+  independent code) makes an ELF shared object, as for x86-64: imports
+  called through 16-byte PLT stubs whose GOT slots are bound at load
+  (`DF_BIND_NOW`), `R_AARCH64_RELATIVE`, `GLOB_DAT`, `JUMP_SLOT` and
+  `ABS64`, `DT_SONAME`, `DT_NEEDED` from `libs`, 64 KiB segments: what
+  Android's loader takes (`lib<name>.so` for a NativeActivity).
+  Thread-locals by initial exec only (`DF_STATIC_TLS`); no TLS
+  descriptors, IFUNCs or copy relocations. avcc `-target aarch64
+  -shared` (`-l` names the `DT_NEEDED` libraries). Tested by
+  `tests/a64so.c`, a loader run under qemu, and ld.lld.
+- `av_linkopts.symbolic` (avcc `-Wl,-Bsymbolic`): a shared library's
+  references to its own globals bound to itself (`DT_SYMBOLIC`), on both
+  ELF targets.
+- `av_linkopts.maxpage` (avcc `-Wl,-z,max-page-size=N`): the ELF
+  segments' alignment, 4 KiB to 64 KiB; Android wants 16 KiB.
 - LLVM IR target: `av_target(m, AV_LLVM)` (x86-64 Linux) and
   `AV_LLVM_AARCH64` (AArch64 Linux); `av_object` writes textual IR (a
   `.ll`) that passes `opt -passes=verify`, with the C ABI lowered as
@@ -27,6 +42,13 @@ Added:
   `av_part_post` and `av_part_call`) and the receiver (`av_part_recv`),
   in a versioned byte encoding. avcc `-part server|client` and
   `-manifest`; `parts/parts.h` and `parts/parts.js`; `examples/parts`.
+  In the browser a call waits by JSPI, or in a Worker by `Atomics.wait`
+  on a cross-origin isolated page (`WorkerChannel`, `PartWorker`), so
+  calls work in every browser; the server calls the browser back over
+  the same relay. Tested headless in Chromium, Firefox and WebKitGTK.
+- `av_debuginfo(m, 0)`: files and lines for errors only, no debug
+  information in the outputs (avcc `-part` names the file in its errors
+  without `-g`).
 - Shorthands, each one line over the calls it stands for: `av_i32`,
   `av_i64`, `av_f32`, `av_f64` and `av_null` for constants,
   `av_callsym(f, name, ...)` for `av_call(f, av_sym(f, name), ...)`,

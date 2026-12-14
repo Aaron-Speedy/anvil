@@ -78,6 +78,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <dirent.h>
 
 // ---------------------------------------------------------------- utility
 
@@ -885,7 +886,7 @@ static void loc(cp_node *n)
     if (!(gdebug || gpuloc || partname) || !n) return;
     cp_loc l = cp_locof(U, n);
     if (!l.line) return;
-    if (gdebug) av_srcfile(M, (av_str){l.file.data, l.file.len});
+    av_srcfile(M, (av_str){l.file.data, l.file.len});
     av_loc(F, l.line, l.col);
 }
 
@@ -6560,6 +6561,62 @@ static void push(Strs *s, char *x)
     s->v[s->n++] = x;
 }
 
+// -manifest: the boundary functions of every file compiled, one a line as
+// av_partmanifest writes them; a function two files declare differently
+// is an error (their ids would not match)
+static char *mhead;
+static Strs mfns, mfrom;
+
+static int mergemanifest(av_str j, char const *file)
+{
+    char *t = fmt("%.*s", (int)j.len, j.data), *nl = strchr(t, '\n');
+    if (!nl) return 1;   // no functions
+    *nl = 0;
+    if (!mhead) mhead = t;
+    for (char *l = nl + 1; *l;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        size_t n = strlen(l);
+        if (n >= 2 && !strcmp(l + n - 2, "]}")) l[n -= 2] = 0;   // the last
+        else if (n && l[n - 1] == ',') l[--n] = 0;
+        char *name = strstr(l, "\"name\": "), *nend = name ? strstr(name + 9, "\", ") : 0;
+        int seen = 0;
+        for (int k = 0; name && nend && k < mfns.n && !seen; k++) {
+            char *o = strstr(mfns.v[k], "\"name\": ");
+            if (strncmp(o, name, (size_t)(nend - name + 2))) continue;
+            seen = 1;
+            if (strcmp(mfns.v[k], l)) {
+                fprintf(stderr, "avcc: boundary function %.*s differs between %s and %s:\n  %s\n  %s\n",
+                        (int)(nend - name - 9), name + 9, mfrom.v[k], file, mfns.v[k], l);
+                return 0;
+            }
+        }
+        if (!seen) {
+            push(&mfns, l);
+            push(&mfrom, (char *)file);
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    return 1;
+}
+
+static int writemanifest(void)
+{
+    if (!mhead) {   // objects carry no manifest
+        fprintf(stderr, "avcc: -manifest %s: no source compiled here (it lists the boundary functions of the sources)\n", manifest);
+        return 0;
+    }
+    char *j = mhead;
+    for (int k = 0; k < mfns.n; k++) j = fmt("%s%s\n%s", j, k ? "," : "", mfns.v[k]);
+    j = fmt("%s]}\n", j);
+    if (!av_writefile(manifest, (av_str){j, (ptrdiff_t)strlen(j)}, 0)) {
+        fprintf(stderr, "avcc: cannot write %s\n", manifest);
+        return 0;
+    }
+    return 1;
+}
+
 static int endswith(char const *s, char const *x)
 {
     size_t n = strlen(s), k = strlen(x);
@@ -6699,6 +6756,28 @@ static char *findlib(Strs *ldirs, char const *dir, char const *name)
     return 0;
 }
 
+// compiler-rt's wasm32 builtins in clang's resource directory,
+// /usr/lib/clang/VERSION/lib/wasm32-unknown-wasip1 (Arch's wasi-compiler-rt,
+// Debian's libclang-rt-dev-wasm32), the newest version first; 0 if none.
+static char *clangrt(void)
+{
+    char *best = 0;
+    long bestv = -1;
+    DIR *d = opendir("/usr/lib/clang");
+    if (!d) return 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char *p = fmt("/usr/lib/clang/%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", e->d_name);
+        FILE *f = fopen(p, "rb");
+        if (!f) continue;
+        fclose(f);
+        long v = strtol(e->d_name, 0, 10);
+        if (v > bestv) bestv = v, best = p;
+    }
+    closedir(d);
+    return best;
+}
+
 static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *objs, int ncomp,
                     Strs *libs, Strs *ldirs, char *out, int nostart, int shared)
 {
@@ -6706,9 +6785,11 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
     char const *lib = fmt("%s/lib/wasm32-wasip1", wasiroot);
     char *rt = fmt("%s/libclang_rt.builtins.a", lib);
     FILE *rf = fopen(rt, "rb");
-    if (!rf) {   // clang's own, where installed
-        rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT") ? getenv("AVCC_WASMRT") : "/usr/lib/clang");
-        rf = fopen(rt, "rb");
+    if (!rf) {   // clang's own: AVCC_WASMRT, else clang's resource directory
+        if (getenv("AVCC_WASMRT")) {
+            rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT"));
+            rf = fopen(rt, "rb");
+        } else if ((rt = clangrt())) rf = fopen(rt, "rb");
     }
     if (rf) fclose(rf);
     else rt = 0;
@@ -6842,6 +6923,8 @@ int main(int argc, char **argv)
     int rdynamic = 0;   // -rdynamic, -Wl,-E: the executable exports its globals
     int shared = 0, pic = 0;
     char *sonm = 0;
+    int symbolic = 0;   // -Wl,-Bsymbolic
+    int maxpage = 0;    // -Wl,-z,max-page-size=N
     char lang = 0;   // from -x: 'c', 's', or 0 (by extension)
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -6931,6 +7014,12 @@ int main(int argc, char **argv)
                 if ((n == 2 && !strncmp(o, "-E", n)) || (n == 16 && !strncmp(o, "--export-dynamic", n))) rdynamic = 1;
                 if (n == 14 && !strncmp(o, "--no-as-needed", n)) asneeded = 0;
                 if (n == 16 && !strncmp(o, "--no-gc-sections", n)) keepall = 1;
+                if (n == 10 && !strncmp(o, "-Bsymbolic", n)) symbolic = 1;
+                if (n == 2 && !strncmp(o, "-z", n) && !strncmp(o + 3, "max-page-size=", 14)) {   // -z,max-page-size=N
+                    o += n + 1;
+                    n = strcspn(o, ",");
+                    maxpage = (int)strtol(o + 14, 0, 0);
+                }
                 if ((n == 7 && !strncmp(o, "-soname", n)) || (n == 2 && !strncmp(o, "-h", n))) {
                     o += n + (o[n] == ',');
                     n = strcspn(o, ",");
@@ -7092,8 +7181,8 @@ int main(int argc, char **argv)
         push(&ppargs, getenv("AVCC_A64CC") ? getenv("AVCC_A64CC") : "clang --target=aarch64-linux-gnu");
         push(&ppargs, "-U__ARM_NEON");   // no NEON intrinsics: code takes its scalar paths
         push(&ppargs, "-U__ARM_NEON_FP");
-        if (run || shared) {
-            fprintf(stderr, "avcc: -target aarch64 makes objects and static executables (no -run or -shared)\n");
+        if (run) {
+            fprintf(stderr, "avcc: -target aarch64 makes objects, static executables and shared libraries (no -run)\n");
             return 2;
         }
     }
@@ -7168,19 +7257,17 @@ int main(int argc, char **argv)
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
         if (partname) av_part(M, avs(partname), strcmp(partname, "server") ? 0 : AV_PART_HOME);
+        if (partname && !gdebug) av_debuginfo(M, 0);   // (loc: the files are for the errors)
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
         mapclear(&dtmap);
         t0 = now();
         if (!compileunit() || av_printerrors(M)) return 1;
-        if (manifest) {   // (the last file's: a header shared by them declares every boundary function)
+        if (manifest) {   // written when every file is compiled
             av_str j = av_partmanifest(&aa, M);
             if (!j.data) return av_printerrors(M) ? 1 : 1;
-            if (!av_writefile(manifest, j, 0)) {
-                fprintf(stderr, "avcc: cannot write %s\n", manifest);
-                return 1;
-            }
+            if (!mergemanifest(j, srcs.v[i])) return 1;
         }
         if (timing) fprintf(stderr, "avcc: build IR %.0f ms\n", now() - t0);
         t0 = now();
@@ -7298,6 +7385,7 @@ int main(int argc, char **argv)
         mapclear(&dtmap);
         free(cabase);   // nothing anvil keeps points into cparse's arena
     }
+    if (manifest && !writemanifest()) return 1;
     if (compileonly || preprocess) return 0;
     if (llvm) {   // the IR, objects and libraries through LLVM
         char *cmd = fmt("%s -O%d%s -o '%s'", llvmcc(), optlevel, gdebug ? " -g" : "", out ? out : "a.out");
@@ -7338,10 +7426,20 @@ int main(int argc, char **argv)
     if (win) return winlink(&aa, last, objbytes, nob, &libs, &ldirs, out, shared, sonm);
     if (a64) {   // no C library: the objects alone, anvil's _start unless -nostdlib
         av_linkopts lo = {0};
-        lo.nodynamic = 1;
+        lo.nodynamic = !shared;
         if (nostart) lo.entry = AV_S("_start");
         lo.objs = objbytes;
         lo.nobjs = nob;
+        if (shared) {   // -shared: what is undefined is imported from the -l libraries
+            av_str *nl = xalloc(sizeof(av_str) * (size_t)(libs.n + 1));   // (libNAME.so; none: libc.so.6)
+            for (int i = 0; i < libs.n; i++) nl[i] = avs(fmt("lib%s.so", libs.v[i]));
+            lo.shared = 1;
+            lo.libs = nl;
+            lo.nlibs = libs.n;
+            if (sonm) lo.soname = avs(sonm);
+            lo.symbolic = symbolic;
+        }
+        lo.maxpage = maxpage;
         av_str x = av_link(&aa, last, &lo);
         if (!x.data) return av_printerrors(last) ? 1 : 1;
         if (!av_writefile(out ? out : "a.out", x, 1)) {
@@ -7392,6 +7490,8 @@ int main(int argc, char **argv)
     lo.asneeded = asneeded;
     lo.shared = shared;
     lo.exportdynamic = rdynamic;
+    lo.symbolic = symbolic;
+    lo.maxpage = maxpage;
     if (sonm) lo.soname = avs(sonm);
     if (nostart) lo.entry = AV_S("_start");   // the program's own start files
     lo.objs = objbytes;
