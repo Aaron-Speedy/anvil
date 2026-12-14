@@ -41,11 +41,11 @@
 //     av_fn     *f = av_func(m, AV_S("fact"), AV_I64);
 //     av_val     n = av_param(f, AV_I64);
 //     av_val     r = av_var(f, AV_I64);
-//     av_set(f, r, av_int(f, AV_I64, 1));
+//     av_set(f, r, av_i64(f, 1));
 //     av_loop(f);
-//         av_breakif(f, av_le(f, n, av_int(f, AV_I64, 1)));
+//         av_breakif(f, av_le(f, n, av_i64(f, 1)));
 //         av_set(f, r, av_mul(f, r, n));
-//         av_set(f, n, av_sub(f, n, av_int(f, AV_I64, 1)));
+//         av_set(f, n, av_sub(f, n, av_i64(f, 1)));
 //     av_end(f);
 //     av_ret(f, r);
 //
@@ -813,6 +813,29 @@ void     av_dt_return(av_fn *, av_dtype);
 void     av_dt_global(av_module *, av_str sym, av_dtype);   // a global variable
 
 // ----------------------------------------------------------------------
+// Shorthands (1.1)
+// ----------------------------------------------------------------------
+
+// Each is one line over the calls above, with nothing hidden: the type is
+// in the name, and errors are those of the call it stands for.
+av_val av_i32(av_fn *, int64_t);    // av_int(f, AV_I32, v)
+av_val av_i64(av_fn *, int64_t);    // av_int(f, AV_I64, v)
+av_val av_f32(av_fn *, double);     // av_float(f, AV_F32, v)
+av_val av_f64(av_fn *, double);     // av_float(f, AV_F64, v)
+av_val av_null(av_fn *);            // av_int(f, AV_PTR, 0)
+// A call of the function named name: av_call(f, av_sym(f, name), ...).
+//     av_callsym(f, AV_S("puts"), AV_I32, AV_ARGS(av_string(f, AV_S("hi"))));
+av_val av_callsym(av_fn *, av_str name, av_type ret, int32_t n, av_val const *args);
+// An av_str of a 0-terminated string, not copied (AV_S is for literals);
+// a null string for a null pointer.
+av_str av_cstr(char const *);
+#ifdef ANVIL_HOSTED
+// Write av_dump of the module to stderr, as av_printerrors writes the
+// errors, for a look at what was built (it runs with errors too).
+void   av_printdump(av_module *);
+#endif
+
+// ----------------------------------------------------------------------
 // Output
 // ----------------------------------------------------------------------
 
@@ -1028,7 +1051,8 @@ av_arena av_newarena(ptrdiff_t blocksize);
 // Write data to a file, executable (mode 0755) if exec. Returns 0 on
 // failure.
 int32_t av_writefile(char const *path, av_str data, int32_t exec);
-// Read a whole file into the arena; a null string on failure.
+// Read a whole file into the arena, with a 0 byte after it (not counted in
+// len), so it can be parsed as a C string; a null string on failure.
 av_str  av_readfile(av_arena *, char const *path);
 
 // Compile and load the module with mmap (x86-64 Linux only), with extra
@@ -5000,6 +5024,39 @@ av_str av_dump(av_arena *a, av_module *m)
     m->arena = save;
     return r;
 }
+
+// ----------------------------------------------------------------------
+// Shorthands: only the public calls they stand for
+// ----------------------------------------------------------------------
+
+av_val av_i32(av_fn *f, int64_t v) { return av_int(f, AV_I32, v); }
+av_val av_i64(av_fn *f, int64_t v) { return av_int(f, AV_I64, v); }
+av_val av_f32(av_fn *f, double v)  { return av_float(f, AV_F32, v); }
+av_val av_f64(av_fn *f, double v)  { return av_float(f, AV_F64, v); }
+av_val av_null(av_fn *f)           { return av_int(f, AV_PTR, 0); }
+
+av_val av_callsym(av_fn *f, av_str name, av_type ret, int32_t n, av_val const *args)
+{
+    return av_call(f, av_sym(f, name), ret, n, args);
+}
+
+av_str av_cstr(char const *s)
+{
+    av_str r = {(char *)s, 0};
+    if (s) while (s[r.len]) r.len++;
+    return r;
+}
+
+#ifdef ANVIL_HOSTED
+#include <stdio.h>
+void av_printdump(av_module *m)
+{
+    av_arena a = av_newarena(1 << 16);
+    av_str d = av_dump(&a, m);
+    if (d.data) fwrite(d.data, 1, (size_t)d.len, stderr);
+    av_freechain(&a);
+}
+#endif
 
 // ----------------------------------------------------------------------
 // Object files (in memory)
@@ -20871,10 +20928,12 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
             static char const *names[] = {"av_if", "av_else", "av_loop", "av_switch"};
             av_ctl *k = &f->ctl[f->nctl - 1];
             av_str fname = m->syms[f->sym].name;
-            av_merr_(m, "%S: %s opened at line %d is never closed with av_end",
-                     fname, names[k->kind], k->line);
+            if (k->line) av_merr_(m, "%S: %s opened at line %d is never closed with av_end",
+                                  fname, names[k->kind], k->line);
+            else av_merr_(m, "%S: %s is never closed with av_end", fname, names[k->kind]);
         }
     }
+    if (m->errors) return 0;   // an open construct leaves blocks the optimizer cannot take
     // lowering and optimization (they may add symbols): changes to the
     // module itself, in its home arena; running out there leaves it unusable
     av_arena *outa = m->arena;
