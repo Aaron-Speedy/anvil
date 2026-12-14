@@ -444,7 +444,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; i++) rnd(2);
     char const *tgt = getenv("ANVIL_TARGET");
     w32 = tgt && !strcmp(tgt, "wasm32");
-    a64 = (tgt && !strcmp(tgt, "aarch64")) || w32;
+    a64 = (tgt && (!strcmp(tgt, "aarch64") || !strcmp(tgt, "llvm-aarch64"))) || w32;
     gensig();
     char mode = argv[2][0];
     if (mode == 'c') {
@@ -458,6 +458,8 @@ int main(int argc, char **argv)
     if (w32) av_target(m, AV_WASM32);
     else if (a64) av_target(m, AV_AARCH64);
     if (tgt && !strcmp(tgt, "win64")) av_target(m, AV_X86_64_WIN);
+    if (tgt && !strcmp(tgt, "llvm")) av_target(m, AV_LLVM);   // o: LLVM IR
+    if (tgt && !strcmp(tgt, "llvm-aarch64")) av_target(m, AV_LLVM_AARCH64);
     if (getenv("ANVIL_OPT")) av_optlevel(m, atoi(getenv("ANVIL_OPT")));
     buildav(m);
     if (av_printerrors(m)) return 3;

@@ -8,6 +8,32 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- AArch64 shared libraries: `av_link` with `shared` (from position-
+  independent code) makes an ELF shared object, as for x86-64: imports
+  called through 16-byte PLT stubs whose GOT slots are bound at load
+  (`DF_BIND_NOW`), `R_AARCH64_RELATIVE`, `GLOB_DAT`, `JUMP_SLOT` and
+  `ABS64`, `DT_SONAME`, `DT_NEEDED` from `libs`, 64 KiB segments: what
+  Android's loader takes (`lib<name>.so` for a NativeActivity).
+  Thread-locals by initial exec only (`DF_STATIC_TLS`); no TLS
+  descriptors, IFUNCs or copy relocations. avcc `-target aarch64
+  -shared` (`-l` names the `DT_NEEDED` libraries). Tested by
+  `tests/a64so.c`, a loader run under qemu, and ld.lld.
+- `av_linkopts.symbolic` (avcc `-Wl,-Bsymbolic`): a shared library's
+  references to its own globals bound to itself (`DT_SYMBOLIC`), on both
+  ELF targets.
+- `av_linkopts.maxpage` (avcc `-Wl,-z,max-page-size=N`): the ELF
+  segments' alignment, 4 KiB to 64 KiB; Android wants 16 KiB.
+- LLVM IR target: `av_target(m, AV_LLVM)` (x86-64 Linux) and
+  `AV_LLVM_AARCH64` (AArch64 Linux); `av_object` writes textual IR (a
+  `.ll`) that passes `opt -passes=verify`, with the C ABI lowered as
+  clang lowers it (structs by value, varargs, `va_arg` inline), wrapping
+  arithmetic (no `nsw`, `nuw` or `inbounds`), volatile and atomic
+  accesses as written, inline assembly as LLVM inline assembly (x86-64),
+  and debug info (lines, functions, variables, types) from the source
+  locations. `ANVIL_HAS_LLVM`. avcc `-target llvm`, `-target
+  llvm-aarch64` and `-emit-llvm`: `-S` writes IR, `-c` and links go
+  through clang (`AVCC_LLVMCC`). Tests: `tests/llvm.sh`.
+
 - Programs in parts (`docs/parts.md`): `av_part`, `av_partfn`,
   `av_partbytes`, `av_partmanifest`. A part is a module with its own
   target; functions placed on other parts are left out, shared ones go
