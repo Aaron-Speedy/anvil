@@ -18,7 +18,10 @@ CPD="-DAVCC_CPARSE=\"$CP\""
 mkdir -p $T
 export TMPDIR=$T
 fail=0
-note() { printf '%-34s %s\n' "$1" "$2"; case "$2" in ok*|skipped*) ;; *) fail=1;; esac; }
+# each line ends with the seconds since the one before: [12.3 s]
+t0=$(date +%s.%N)
+note() { t1=$(date +%s.%N); printf '%-34s %s [%s s]\n' "$1" "$2" "$(awk "BEGIN { printf \"%.1f\", $t1 - $t0 }")"; t0=$t1
+         case "$2" in ok*|skipped*) ;; *) fail=1;; esac; }
 last() { tail -1 "$1"; }
 
 # the library (core and hosted) and avcc, pedantic C99, with both compilers
