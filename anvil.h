@@ -778,9 +778,12 @@ void av_continueif(av_fn *, av_val cond);
 // locations that follow (any number of files per module); av_loc sets
 // the line and column of the following instructions. The first av_loc in
 // a function is its declaration line. A module with no av_srcfile gets
-// no debug info.
+// no debug info. Errors name the file and line of their instruction.
 void av_srcfile(av_module *, av_str path);
 void av_loc(av_fn *, int32_t line, int32_t col);
+// Whether outputs carry debug info (default: when av_srcfile named a
+// file). Off, the files and lines serve only the errors.
+void av_debuginfo(av_module *, int32_t on);
 
 // The current block (from the last label, or structured construct, to the
 // next) rarely runs (an error path, say): optimized code lays it out after
@@ -1470,6 +1473,7 @@ struct av_module {
     struct av_wexp *wexps; i32 nwexps, cwexps;   // av_wasmexport
     struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
     struct av_parts *parts;  // av_part, av_partfn (Parts, below); null if none
+    b32         nodebug;     // av_debuginfo(m, 0)
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -2259,6 +2263,12 @@ void av_srcfile(av_module *m, av_str path)
     }
     *PUSH(m, m->files, m->nfiles, m->cfiles) = av_strdup_(m, path);
     m->curfile = m->nfiles;
+}
+
+void av_debuginfo(av_module *m, int32_t on)
+{
+    GUARD(m, );
+    m->nodebug = !on;
 }
 
 // ----------------------------------------------------------------------
@@ -20922,7 +20932,7 @@ static b32 av_compile_(av_out *out, av_module *m, b32 jit)
 {
     out->m = m;
     out->jit = jit;
-    out->debug = m->nfiles > 0;   // the JIT's goes to gdb (the hosted layer)
+    out->debug = m->nfiles > 0 && !m->nodebug;   // the JIT's goes to gdb (the hosted layer)
     for (av_fn *f = m->fns; f; f = f->next) {
         if (f->nctl) {
             static char const *names[] = {"av_if", "av_else", "av_loop", "av_switch"};

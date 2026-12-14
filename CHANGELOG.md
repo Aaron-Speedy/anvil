@@ -16,6 +16,13 @@ Added:
   `av_part_post` and `av_part_call`) and the receiver (`av_part_recv`),
   in a versioned byte encoding. avcc `-part server|client` and
   `-manifest`; `parts/parts.h` and `parts/parts.js`; `examples/parts`.
+  In the browser a call waits by JSPI, or in a Worker by `Atomics.wait`
+  on a cross-origin isolated page (`WorkerChannel`, `PartWorker`), so
+  calls work in every browser; the server calls the browser back over
+  the same relay. Tested headless in Chromium, Firefox and WebKitGTK.
+- `av_debuginfo(m, 0)`: files and lines for errors only, no debug
+  information in the outputs (avcc `-part` names the file in its errors
+  without `-g`).
 - Shorthands, each one line over the calls it stands for: `av_i32`,
   `av_i64`, `av_f32`, `av_f64` and `av_null` for constants,
   `av_callsym(f, name, ...)` for `av_call(f, av_sym(f, name), ...)`,

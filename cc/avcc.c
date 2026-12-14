@@ -865,10 +865,10 @@ static void deadend(void) { av_place(F, av_newlabel(F)); }
 
 static void loc(cp_node *n)
 {
-    if (!(gdebug || partname) || !n) return;   // -part: lines for anvil's errors (no debug info)
+    if (!(gdebug || partname) || !n) return;   // -part: files and lines for anvil's errors
     cp_loc l = cp_locof(U, n);
     if (!l.line) return;
-    if (gdebug) av_srcfile(M, (av_str){l.file.data, l.file.len});
+    av_srcfile(M, (av_str){l.file.data, l.file.len});
     av_loc(F, l.line, l.col);
 }
 
@@ -6439,6 +6439,62 @@ static void push(Strs *s, char *x)
     s->v[s->n++] = x;
 }
 
+// -manifest: the boundary functions of every file compiled, one a line as
+// av_partmanifest writes them; a function two files declare differently
+// is an error (their ids would not match)
+static char *mhead;
+static Strs mfns, mfrom;
+
+static int mergemanifest(av_str j, char const *file)
+{
+    char *t = fmt("%.*s", (int)j.len, j.data), *nl = strchr(t, '\n');
+    if (!nl) return 1;   // no functions
+    *nl = 0;
+    if (!mhead) mhead = t;
+    for (char *l = nl + 1; *l;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        size_t n = strlen(l);
+        if (n >= 2 && !strcmp(l + n - 2, "]}")) l[n -= 2] = 0;   // the last
+        else if (n && l[n - 1] == ',') l[--n] = 0;
+        char *name = strstr(l, "\"name\": "), *nend = name ? strstr(name + 9, "\", ") : 0;
+        int seen = 0;
+        for (int k = 0; name && nend && k < mfns.n && !seen; k++) {
+            char *o = strstr(mfns.v[k], "\"name\": ");
+            if (strncmp(o, name, (size_t)(nend - name + 2))) continue;
+            seen = 1;
+            if (strcmp(mfns.v[k], l)) {
+                fprintf(stderr, "avcc: boundary function %.*s differs between %s and %s:\n  %s\n  %s\n",
+                        (int)(nend - name - 9), name + 9, mfrom.v[k], file, mfns.v[k], l);
+                return 0;
+            }
+        }
+        if (!seen) {
+            push(&mfns, l);
+            push(&mfrom, (char *)file);
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    return 1;
+}
+
+static int writemanifest(void)
+{
+    if (!mhead) {   // objects carry no manifest
+        fprintf(stderr, "avcc: -manifest %s: no source compiled here (it lists the boundary functions of the sources)\n", manifest);
+        return 0;
+    }
+    char *j = mhead;
+    for (int k = 0; k < mfns.n; k++) j = fmt("%s%s\n%s", j, k ? "," : "", mfns.v[k]);
+    j = fmt("%s]}\n", j);
+    if (!av_writefile(manifest, (av_str){j, (ptrdiff_t)strlen(j)}, 0)) {
+        fprintf(stderr, "avcc: cannot write %s\n", manifest);
+        return 0;
+    }
+    return 1;
+}
+
 static int endswith(char const *s, char const *x)
 {
     size_t n = strlen(s), k = strlen(x);
@@ -7025,19 +7081,17 @@ int main(int argc, char **argv)
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
         if (partname) av_part(M, avs(partname), strcmp(partname, "server") ? 0 : AV_PART_HOME);
+        if (partname && !gdebug) av_debuginfo(M, 0);   // (loc: the files are for the errors)
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
         mapclear(&dtmap);
         t0 = now();
         if (!compileunit() || av_printerrors(M)) return 1;
-        if (manifest) {   // (the last file's: a header shared by them declares every boundary function)
+        if (manifest) {   // written when every file is compiled
             av_str j = av_partmanifest(&aa, M);
             if (!j.data) return av_printerrors(M) ? 1 : 1;
-            if (!av_writefile(manifest, j, 0)) {
-                fprintf(stderr, "avcc: cannot write %s\n", manifest);
-                return 1;
-            }
+            if (!mergemanifest(j, srcs.v[i])) return 1;
         }
         if (timing) fprintf(stderr, "avcc: build IR %.0f ms\n", now() - t0);
         t0 = now();
@@ -7107,6 +7161,7 @@ int main(int argc, char **argv)
         mapclear(&dtmap);
         free(cabase);   // nothing anvil keeps points into cparse's arena
     }
+    if (manifest && !writemanifest()) return 1;
     if (compileonly || preprocess) return 0;
     if (relocatable) {   // ld -r of the objects
         if (srcs.n) {

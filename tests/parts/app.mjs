@@ -54,7 +54,7 @@ P.call('clicked', 50);                       // the client clamps to 10
 ok(page.total === '15', `total after +10: ${page.total}`);
 P.call('signin', 'ada');                     // posts sign; the server posts signed_by back
 P.call('clicked', -3);                       // a call: what arrived first runs first
-ok(page.who === 'ada @15', `who: ${page.who}`);
+ok(page.who === 'ada @15 (2 clicks)', `who: ${page.who}`);   // add called clicks back
 ok(page.total === '12', `total after -3: ${page.total}`);
 server.kill();
 console.log(fails ? 'app: FAILED' : 'app ok');
