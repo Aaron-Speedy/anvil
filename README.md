@@ -11,7 +11,10 @@ x64 code (the Win64 ABI), as COFF objects, PE executables and DLLs, and
 WebAssembly (wasm32, clang's C ABI), as objects for wasm-ld and whole
 modules, linked with wasm objects and archives, the Java virtual
 machine, as class files and jars that `java -jar` runs, and C: source
-that C and C++ compilers build, with `#line` for their debuggers.
+that C and C++ compilers build, with `#line` for their debuggers. And
+it writes textual LLVM IR (x86-64 and AArch64 Linux, the C ABI lowered
+as clang lowers it, with debug info) for opt, llc, lli or clang to
+finish.
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -84,6 +87,8 @@ flags it does not know:
 - `-target T` or `--target=T`: `x86_64-linux-gnu` (the default),
   `aarch64-linux-gnu` (also `-march=armv8-a`), `x86_64-windows-gnu`
   (also `x86_64-w64-mingw32`);
+- `-part server` or `-part client` (with `-manifest file`): build that
+  part of a program in parts (`docs/parts.md`);
 - `--version`, `-dumpmachine`, `-dumpversion`, `-dump-ir` (`av_dump`).
 
 Environment:
@@ -255,6 +260,16 @@ I/O, and the JIT (mmap, dlsym).
   (dlltool's and the short format) or from DLL files, base relocations,
   TLS, constructors, and a built-in entry over the C runtime's
   `__getmainargs`.
+- Programs in parts (`docs/parts.md`): one program whose functions run in
+  different places, a native server and a wasm32 browser client say, each
+  part a module with its own target. Calls across parts go only through
+  boundary functions, whose stubs and receivers anvil writes: arguments
+  encoded in a small versioned byte format (scalars, structs and arrays by
+  value, bytes with lengths; never pointers), carried by the host's
+  transport; anything else that crosses is an error naming the function
+  and line. avcc builds both parts of one C file (`-part server`,
+  `-part client`; `__client__`, `__server__`, `__boundary__`), and
+  `parts/parts.js` runs a wasm part in the browser.
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.
@@ -351,6 +366,12 @@ and leaves out the frame pointer where nothing needs it. See
   C++20) with no warning at `-Wall -Wextra`, each program's output the
   same as gcc's; gdb on `-g`'s C stopping on the source's lines with its
   variables' names.
+- LLVM IR (`tests/llvm.sh`, with opt and clang; lli, gdb and qemu when
+  there): avcc `-target llvm` on the language tests at -O0 and -O2,
+  each through `opt -passes=verify` and clang at -O0 and -O2, against
+  gcc; random programs and random ABI tests (all four pairings) against
+  gcc, and for AArch64 against clang under qemu; lli running IR; gdb
+  stepping through a `-g` program built from the IR.
 
 ## A C compiler
 
@@ -430,6 +451,14 @@ variable names, so the debugger of the compiled program shows `prog.c`;
     ./avcc -target c -O2 -c -o prog_c.c prog.c && g++ -std=c++11 -O2 -o prog prog_c.c
     ./avcc -g -target c -o prog prog.c && gdb ./prog
     ./avcc -target c-windows -O2 -c -o prog_w.c prog.c && x86_64-w64-mingw32-gcc -o prog.exe prog_w.c
+
+With `-target llvm` (x86-64 Linux; `llvm-aarch64` for AArch64), or
+`-emit-llvm` as clang spells it, it writes LLVM IR: `-S` makes `prog.ll`,
+`-c` an object (bitcode with `-emit-llvm`) and a link an executable,
+through clang (`AVCC_LLVMCC`) at avcc's `-O` level:
+
+    ./avcc -target llvm -O2 -g -S prog.c      # prog.ll
+    ./avcc -target llvm -O2 -o prog prog.c    # through clang
 
     cc/tests/lang.sh ./avcc        one test per language feature, against gcc
     cc/corpus/run.sh zlib lua ...          real projects; see cc/CORPUS.md
@@ -541,9 +570,10 @@ version 50 (Java 6) with stack map frames by default
 
 ## Limits
 
-- Six targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
+- Seven targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
   x86-64 Windows (Win64), WebAssembly (wasm32, clang's C ABI), the JVM
-  (wasm32's C ABI) and C (x86-64 System V's layout). On
+  (wasm32's C ABI), C (x86-64 System V's layout) and LLVM IR (x86-64 and
+  AArch64 Linux). On
   AArch64: no
   JIT (it runs on the host, x86-64), static executables only (no dynamic
   linking or shared libraries), no inline assembly, no `long double`
@@ -576,6 +606,19 @@ version 50 (Java 6) with stack map frames by default
   static chains or `__builtin_setjmp`. MSVC is untested (no MSVC here):
   its dialect is checked by clang-cl with `__clang__` undefined, and the
   Windows build runs under wine through mingw-w64.
+- LLVM IR (`AV_LLVM`, `AV_LLVM_AARCH64`): triples
+  `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, opaque
+  pointers, no data layout (LLVM takes the triple's); tested with LLVM 23
+  only. It is written for LLVM 15 and later (opaque pointers by default;
+  `freeze`, `callbr`, `elementtype` are older), with intrinsics by their
+  unmangled names and debug info as `llvm.dbg.declare` and
+  `llvm.dbg.value` calls, which LLVM 19 and later turn into debug
+  records; older versions than 23 are untested. A NaN result's sign and
+  payload are LLVM's (folding 0.0/0.0 it gives +nan, x86's divss -nan). Not on this target: vectors and
+  `av_x86` (vectors are aggregates there), `long double` on AArch64,
+  inline assembly on AArch64 or with vector operands, the JIT and
+  `av_link` (LLVM links). avcc: no `__builtin_setjmp`, x86 intrinsics,
+  `-run` or `-shared`.
 - No AVX-512 (vectors of 64 bytes are aggregates in memory) and no MMX
   (`__m64` builtins). A 32-byte vector on the stack is aligned to 16. On
   AArch64 and Windows vectors stay aggregates (GNU vector code lane by

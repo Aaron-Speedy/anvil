@@ -41,6 +41,25 @@ Added:
   functions), x87's `long double` (where it has one). avcc
   `-target c-windows` (experimental): the C against mingw-w64's headers
   (LLP64), for Windows' C compilers.
+- LLVM IR target: `av_target(m, AV_LLVM)` (x86-64 Linux) and
+  `AV_LLVM_AARCH64` (AArch64 Linux); `av_object` writes textual IR (a
+  `.ll`) that passes `opt -passes=verify`, with the C ABI lowered as
+  clang lowers it (structs by value, varargs, `va_arg` inline), wrapping
+  arithmetic (no `nsw`, `nuw` or `inbounds`), volatile and atomic
+  accesses as written, inline assembly as LLVM inline assembly (x86-64),
+  and debug info (lines, functions, variables, types) from the source
+  locations. `ANVIL_HAS_LLVM`. avcc `-target llvm`, `-target
+  llvm-aarch64` and `-emit-llvm`: `-S` writes IR, `-c` and links go
+  through clang (`AVCC_LLVMCC`). Tests: `tests/llvm.sh`.
+
+- Programs in parts (`docs/parts.md`): `av_part`, `av_partfn`,
+  `av_partbytes`, `av_partmanifest`. A part is a module with its own
+  target; functions placed on other parts are left out, shared ones go
+  where they are used, and calls across parts go only through boundary
+  functions, for which anvil writes the stubs (to the host's
+  `av_part_post` and `av_part_call`) and the receiver (`av_part_recv`),
+  in a versioned byte encoding. avcc `-part server|client` and
+  `-manifest`; `parts/parts.h` and `parts/parts.js`; `examples/parts`.
 - Shorthands, each one line over the calls it stands for: `av_i32`,
   `av_i64`, `av_f32`, `av_f64` and `av_null` for constants,
   `av_callsym(f, name, ...)` for `av_call(f, av_sym(f, name), ...)`,

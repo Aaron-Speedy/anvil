@@ -60,6 +60,16 @@
 // their names (-fno-c-lines: the C's own lines, to debug the C itself).
 // Not on this target: inline assembly, vectors and x86 intrinsics, nested
 // functions, __builtin_setjmp, -run, -S.
+// -target llvm (x86-64 Linux; -target llvm-aarch64 for AArch64 Linux),
+// or -emit-llvm with any of those targets, as clang spells it: LLVM IR
+// through anvil's LLVM target (AV_LLVM, AV_LLVM_AARCH64). -S writes
+// NAME.ll (file-scope asm as module asm); -c writes an object, or with
+// -emit-llvm bitcode (NAME.bc), and linking builds the executable, all
+// through $AVCC_LLVMCC (default clang; for AArch64 clang
+// --target=aarch64-linux-gnu) at avcc's -O level (-c -emit-llvm: bitcode
+// by it from the IR). -g gives the IR debug
+// info (lines, functions, variables). Not on this target: vectors and x86
+// intrinsics (vectors are aggregates), __builtin_setjmp, -run, -shared.
 #define _POSIX_C_SOURCE 200809L   // clock_gettime (AVCC_TIME)
 #define CPARSE_IMPLEMENTATION
 #define CPARSE_HOSTED
@@ -97,6 +107,9 @@ static int quietty;     // sty: no error for a type it lacks, but 2
 static int cgen;        // -target c: C source (anvil's AV_C), for x86-64 Linux's headers and layout
 static int cnolines;    // -fno-c-lines: no #line directives in it (-g: the C names the source)
 static int jvm;         // -target jvm: the JVM (wasm is set too: the same ILP32 C ABI)
+static int llvm;        // -target llvm, -emit-llvm: LLVM IR (anvil's AV_LLVM, AV_LLVM_AARCH64)
+static char *partname;  // -part server|client: build that part of the program (docs/parts.md)
+static char *manifest;  // -manifest file: its boundary functions, as JSON
 static char const *wasiroot;   // its sysroot: --sysroot, AVCC_WASI_SYSROOT, /usr/share/wasi-sysroot
 static int nobuiltin;   // -fno-builtin, -ffreestanding: memcpy and the like are only calls
 static av_fn *F;
@@ -421,6 +434,12 @@ static av_type rect(cp_type *t, cp_node *where)
     if (isbig(t)) {
         av_type a = av_array(M, AV_I64, (t->len + 63) / 64);
         r = av_struct(M, 1, &a);
+        mapput(&typemap, t, (void *)(intptr_t)(r + 1));
+        return r;
+    }
+    if (t->kind == CP_T_STRUCT && t->name.len == 8 && !memcmp(t->name.data, "av_bytes", 8)
+        && t->size == 2 * av_sizeof(M, AV_PTR)) {   // parts/parts.h's: bytes that cross parts
+        r = av_partbytes(M);
         mapput(&typemap, t, (void *)(intptr_t)(r + 1));
         return r;
     }
@@ -874,10 +893,10 @@ static void deadend(void) { av_place(F, av_newlabel(F)); }
 
 static void loc(cp_node *n)
 {
-    if (!gdebug || !n) return;
+    if (!(gdebug || partname) || !n) return;   // -part: lines for anvil's errors (no debug info)
     cp_loc l = cp_locof(U, n);
     if (!l.line) return;
-    av_srcfile(M, (av_str){l.file.data, l.file.len});
+    if (gdebug) av_srcfile(M, (av_str){l.file.data, l.file.len});
     av_loc(F, l.line, l.col);
 }
 
@@ -1596,7 +1615,7 @@ static av_val vlane(av_val x, cp_type *xt, int i, cp_type *et)
 static int regvec(cp_type *t)
 {
     t = ST(t);
-    if (a64 || win || wasm || cgen || !isvec(t) || (t->size != 16 && t->size != 32)) return 0;   // AArch64, Windows, wasm: aggregates
+    if (a64 || win || wasm || cgen || llvm || !isvec(t) || (t->size != 16 && t->size != 32)) return 0;   // AArch64, Windows, wasm, C, LLVM: aggregates
     cp_type *b = ST(t->base);
     if (isflt(b)) return !iscplx(b) && (b->size == 4 || b->size == 8);
     return isint(b) && !isbool(b) && b->size <= 8;
@@ -3251,8 +3270,8 @@ static av_val builtin(cp_node *e, int *done)
     // longjmp restores rbp and rsp and jumps back into the asm, which then
     // gives 1.
     if (namedis(c, "__builtin_setjmp") && a0 && !a1) {
-        if (a64 || wasm || cgen) {
-            error(e, "__builtin_setjmp is not supported for %s", a64 ? "aarch64" : wasm ? "wasm32" : "the C target");
+        if (a64 || wasm || cgen || llvm) {
+            error(e, "__builtin_setjmp is not supported for %s", llvm ? "the LLVM target" : a64 ? "aarch64" : wasm ? "wasm32" : "the C target");
             return I32(0);
         }
         av_val r = av_var(F, AV_I32);
@@ -3263,8 +3282,8 @@ static av_val builtin(cp_node *e, int *done)
         return r;
     }
     if (namedis(c, "__builtin_longjmp") && a0 && a1 && !a1->next) {
-        if (a64 || wasm || cgen) {
-            error(e, "__builtin_longjmp is not supported for %s", a64 ? "aarch64" : wasm ? "wasm32" : "the C target");
+        if (a64 || wasm || cgen || llvm) {
+            error(e, "__builtin_longjmp is not supported for %s", llvm ? "the LLVM target" : a64 ? "aarch64" : wasm ? "wasm32" : "the C target");
             return I32(0);
         }
         av_asmop in = {AV_S("r"), rval(a0)};
@@ -3515,7 +3534,7 @@ static av_val builtin(cp_node *e, int *done)
         av_inlineasm(F, AV_S("cpuid"), 4, out, 2, in, AV_S(""));
         return av_and(F, av_ushr(F, r[fs[k].reg], I32(fs[k].bit)), I32(1));
     }
-    if (startswith(name, "__builtin_ia32_") && !a64 && !wasm && !cgen
+    if (startswith(name, "__builtin_ia32_") && !a64 && !wasm && !cgen && !llvm
             && (!win || x86known((cp_str){name.data + 15, name.len - 15}, 1))) {   // Windows: no vectors
         av_val r2 = x86builtin(e, name, done);
         if (*done) return r2;
@@ -4955,6 +4974,7 @@ static void asmstmt(cp_node *s)
             outlv[i] = lval(o->a);
             av_type t = sty(o->a->ty, o);
             if (isvec(o->a->ty)) {   // a vector (by address): through a variable of its type
+                if (llvm) { error(o, "vector operands of inline assembly are not supported for the LLVM target"); return; }
                 t = regvec(o->a->ty) ? rect(o->a->ty, o) : AV_I64;
                 tmpv[i] = av_var(F, t);
                 if (plus) av_set(F, tmpv[i], av_load(F, t, outlv[i].p));
@@ -4972,6 +4992,7 @@ static void asmstmt(cp_node *s)
         } else {
             if (o->a->isconst == 1) aops[i].val = av_int(F, vty(o->a->ty, o), o->a->cval);
             else if (isvec(o->a->ty)) {   // its value, from its address
+                if (llvm) { error(o, "vector operands of inline assembly are not supported for the LLVM target"); return; }
                 aops[i].val = av_load(F, regvec(o->a->ty) ? rect(o->a->ty, o) : AV_I64, rval(o->a));
             } else {
                 aops[i].val = rval(o->a);
@@ -5444,11 +5465,11 @@ static int32_t hasbuiltin(void *ctx, cp_str n, int32_t guess)
         "types_compatible_p", "unreachable", "va_arg", "va_copy", "va_end", "va_start", "shufflevector", 0,
     };
     if (startswith(n, "__atomic_") || startswith(n, "__sync_") || startswith(n, "__c11_atomic_")) return guess;
-    if (startswith(n, "__builtin_ia32_")) return !a64 && !wasm && !cgen && x86known((cp_str){n.data + 15, n.len - 15}, win);
+    if (startswith(n, "__builtin_ia32_")) return !a64 && !wasm && !cgen && !llvm && x86known((cp_str){n.data + 15, n.len - 15}, win);
     if (!startswith(n, "__builtin_") || n.len == 10) return 0;
     cp_str b = {n.data + 10, n.len - 10};
     if (cp_equals(b, cp_cstr("cpu_init")) || cp_equals(b, cp_cstr("cpu_supports"))) return !a64 && !wasm && !cgen;   // cpuid
-    if ((a64 || wasm || cgen) && (cp_equals(b, cp_cstr("setjmp")) || cp_equals(b, cp_cstr("longjmp")))) return 0;   // x86-64 asm
+    if ((a64 || wasm || cgen || llvm) && (cp_equals(b, cp_cstr("setjmp")) || cp_equals(b, cp_cstr("longjmp")))) return 0;   // x86-64 asm
     if (cp_equals(b, cp_cstr("wasm_memory_size")) || cp_equals(b, cp_cstr("wasm_memory_grow"))) return wasm;
     for (int i = 0; yes[i]; i++) if (cp_equals(b, cp_cstr((char *)yes[i]))) return 1;
     for (int i = 0; libcbuiltins[i]; i++) if (cp_equals(b, cp_cstr((char *)libcbuiltins[i]))) return 1;
@@ -6255,10 +6276,28 @@ static int32_t vapackwalk(void *ctx, cp_node *n, cp_node *parent)
 static int inlineonly(cp_sym *s);
 static int gnuinline(cp_node *d);
 
+// Parts (-part): __attribute__((client)) or ((server)) places a function
+// on that part; ((boundary)) lets the other part call it (parts/parts.h
+// spells them __client__, __server__, __boundary__). Without -part they
+// mean nothing: one native program, boundary calls plain calls.
+static char const *placement(cp_sym *s)
+{
+    if (!s || s->kind != CP_SYM_FUNC) return 0;
+    int c = symattr(s, "client") != 0, v = symattr(s, "server") != 0;
+    return c && v ? 0 : c ? "client" : v ? "server" : 0;   // (both: an error, from compileunit)
+}
+
+// placed on the part not being built: only declared here
+static int elsewhere(cp_sym *s)
+{
+    char const *pl = partname ? placement(s) : 0;
+    return pl && strcmp(pl, partname);
+}
+
 static void need(cp_sym *s)
 {
     if (!s || s->kind != CP_SYM_FUNC || !s->def || s->def->kind != CP_D_FUNC) return;
-    if (mapget(&needed, s)) return;
+    if (mapget(&needed, s) || elsewhere(s)) return;
     // an inline-only definition (GNU extern inline) passing on its variadic
     // arguments (glibc's error.h and fortified printf): calls go to the
     // external function, as gcc may also do
@@ -6382,6 +6421,19 @@ static int compileunit(void)
         }
         if (!(s->flags & CP_YF_DEFINED) && symattr(s, "weak")) av_symflags(M, avs(linkname(s)), AV_WEAK);
         if ((wasm || cgen) && s->kind == CP_SYM_FUNC && !mapget(&needed, s)) externfn(s);
+        else if (partname && elsewhere(s)) externfn(s);   // a boundary function's stub needs its type
+        char const *pl = placement(s);
+        if (partname && s->kind == CP_SYM_FUNC && symattr(s, "client") && symattr(s, "server")) {
+            error(s->decl, "'%.*s' is marked both client and server", (int)s->name.len, s->name.data);
+        }
+        if (partname && pl) {
+            if (symattr(s, "boundary") && s->linkage == CP_LINK_INTERNAL) {
+                error(s->decl, "boundary function '%.*s' is static: it is called from another part", (int)s->name.len, s->name.data);
+            }
+            av_partfn(M, avs(linkname(s)), avs(pl), symattr(s, "boundary") ? AV_PART_BOUNDARY : 0);
+        } else if (partname && symattr(s, "boundary")) {
+            error(s->decl, "boundary function '%.*s' has no part: mark it client or server", (int)s->name.len, s->name.data);
+        }
     }
     if (wasm) {   // what avcc calls itself
         av_type ps[3] = {AV_PTR, AV_I32, AV_I32};
@@ -6481,6 +6533,14 @@ static char const *targetcc(void)
     if (wasm) return getenv("AVCC_WASMCC") ? getenv("AVCC_WASMCC") : "clang --target=wasm32-wasip1";
     if (win) return getenv("AVCC_WINCC") ? getenv("AVCC_WINCC") : "x86_64-w64-mingw32-gcc";
     return "cc";
+}
+
+// the LLVM target's compiler driver (IR to objects and executables)
+static char const *llvmcc(void)
+{
+    if (getenv("AVCC_LLVMCC")) return getenv("AVCC_LLVMCC");
+    // (-Wno-override-module: clang's own triple, x86_64-pc-linux-gnu say, may differ in its vendor)
+    return a64 ? "clang --target=aarch64-linux-gnu -Wno-override-module" : "clang -Wno-override-module";
 }
 
 static char const *targetld(void)
@@ -6751,10 +6811,11 @@ static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Str
 int main(int argc, char **argv)
 {
     timing = getenv("AVCC_TIME") != 0;
-    Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0}, cfiles = {0};
+    Strs srcs = {0}, objs = {0}, ppargs = {0}, libs = {0}, runargs = {0}, asms = {0}, ldirs = {0}, cfiles = {0}, llfiles = {0};
     push(&ppargs, "-D__AVCC__=" AVCC_MAJOR);   // first: -U can take them back
     push(&ppargs, "-D__AVCC_MINOR__=" AVCC_MINOR);
     char *out = 0;
+    int emitllvm = 0;   // -emit-llvm: -c writes bitcode
     int compileonly = 0, asmout = 0, preprocess = 0, run = 0, isstatic = 0, runfile = 0, dumpir = 0, nostart = 0;
     int asneeded = 1;   // libraries nothing uses are left out (libm is always given)
     int rdynamic = 0;   // -rdynamic, -Wl,-E: the executable exports its globals
@@ -6792,6 +6853,9 @@ int main(int argc, char **argv)
                     fprintf(stderr, "avcc: unsupported target %s (c, or c-windows)\n", t);
                     return 2;
                 }
+            } else if (!strcmp(t, "llvm") || !strcmp(t, "llvm-x86_64") || !strcmp(t, "llvm-aarch64")) {
+                llvm = 1;
+                a64 = !strcmp(t, "llvm-aarch64");
             } else if (!strncmp(t, "aarch64", 7) || !strncmp(t, "arm64", 5)) a64 = 1;
             else if (!strncmp(t, "x86_64", 6) || !strncmp(t, "amd64", 5)) {
                 a64 = 0;
@@ -6803,7 +6867,7 @@ int main(int argc, char **argv)
                 a64 = 0;
                 wasm = 1;
             } else {
-                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64, wasm32-wasi, jvm or c)\n", t);
+                fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64, wasm32-wasi, jvm, c, c-windows, llvm or llvm-aarch64)\n", t);
                 return 2;
             }
             continue;
@@ -6820,6 +6884,15 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-run")) run = 1;
         else if (!strcmp(a, "-dump-ir")) dumpir = 1;
         else if (!strcmp(a, "-fno-c-lines")) cnolines = 1;
+        else if (!strcmp(a, "-emit-llvm")) llvm = emitllvm = 1;
+        else if (!strcmp(a, "-part") && i + 1 < argc) {
+            partname = argv[++i];
+            if (strcmp(partname, "server") && strcmp(partname, "client")) {
+                fprintf(stderr, "avcc: -part %s: the parts are server and client\n", partname);
+                return 1;
+            }
+        }
+        else if (!strcmp(a, "-manifest") && i + 1 < argc) manifest = argv[++i];
         else if (!strcmp(a, "-g") || !strncmp(a, "-g", 2)) gdebug = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-static")) isstatic = 1;
@@ -6949,6 +7022,14 @@ int main(int argc, char **argv)
     cp_arena cfga = cp_newarena((ptrdiff_t)1 << 26);
     // no MMX macros (the __m64 builtins are not compiled); for Windows no
     // SSE ones either (vectors are aggregates there: no intrinsics)
+    if (llvm && (win || wasm || cgen)) {
+        fprintf(stderr, "avcc: LLVM IR is for x86-64 or AArch64 Linux (-target llvm, llvm-aarch64)\n");
+        return 2;
+    }
+    if (llvm && (run || shared)) {
+        fprintf(stderr, "avcc: -target llvm writes LLVM IR (-S), objects (-c) and executables through $AVCC_LLVMCC; no -run or -shared\n");
+        return 2;
+    }
     if (jvm) {
         // the JVM: glibc's headers and gcc's predefined macros for 32-bit
         // x86 (ILP32, SSE math), without x86's own macros; long double is
@@ -7105,7 +7186,8 @@ int main(int argc, char **argv)
         if (getenv("AVCC_OPTFIRST")) av_optfirst_ = atoi(getenv("AVCC_OPTFIRST"));
         if (getenv("AVCC_OPTLAST")) av_optlast_ = atoi(getenv("AVCC_OPTLAST"));
         M = av_new(&aa);
-        if (a64) av_target(M, AV_AARCH64);
+        if (a64) av_target(M, llvm ? AV_LLVM_AARCH64 : AV_AARCH64);
+        if (llvm && !a64) av_target(M, AV_LLVM);
         if (win) av_target(M, AV_X86_64_WIN);
         if (wasm) av_target(M, jvm ? AV_JVM : AV_WASM32);
         if (cgen) av_target(M, AV_C);
@@ -7114,18 +7196,75 @@ int main(int argc, char **argv)
         if (!a64 && !wasm && !cgen) av_cpu(M, cpufeat);
         av_hostthreads(M, getenv("AVCC_THREADS") ? atoi(getenv("AVCC_THREADS")) : 0);
         av_pic(M, pic || shared);
+        if (partname) av_part(M, avs(partname), strcmp(partname, "server") ? 0 : AV_PART_HOME);
         mapclear(&typemap);
         mapclear(&fieldmap);
         mapclear(&memsmap);
         mapclear(&dtmap);
         t0 = now();
         if (!compileunit() || av_printerrors(M)) return 1;
+        if (manifest) {   // (the last file's: a header shared by them declares every boundary function)
+            av_str j = av_partmanifest(&aa, M);
+            if (!j.data) return av_printerrors(M) ? 1 : 1;
+            if (!av_writefile(manifest, j, 0)) {
+                fprintf(stderr, "avcc: cannot write %s\n", manifest);
+                return 1;
+            }
+        }
         if (timing) fprintf(stderr, "avcc: build IR %.0f ms\n", now() - t0);
         t0 = now();
         if (dumpir) {   // the IR as the code generator gets it
             av_object(&aa, M);
             av_str d = av_dump(&aa, M);
             fwrite(d.data, 1, (size_t)d.len, stdout);
+            continue;
+        }
+        if (llvm) {   // LLVM IR (file-scope asm as module asm): written, or compiled
+            av_str o = av_object(&aa, M);
+            if (timing) fprintf(stderr, "avcc: compile %.0f ms\n", now() - t0);
+            if (!o.data) return av_printerrors(M) ? 1 : 1;
+            char *name = fmt("%s.%d.ll", out ? out : "a.out", i);
+            char *obj = compileonly && out && srcs.n == 1 ? out : objname(srcs.v[i]);
+            if (asmout) {
+                name = out && srcs.n == 1 ? out : objname(srcs.v[i]);
+                if (!(out && srcs.n == 1) && endswith(name, ".o")) name = fmt("%.*s.ll", (int)strlen(name) - 2, name);
+            } else if (compileonly && emitllvm && !(out && srcs.n == 1) && endswith(obj, ".o")) {
+                obj = fmt("%.*s.bc", (int)strlen(obj) - 2, obj);
+            }
+            FILE *f = strcmp(name, "-") ? fopen(name, "w") : stdout;
+            size_t n;
+            char *text = toplevelasmtext(&n);
+            int ok = f && fwrite(o.data, 1, (size_t)o.len, f) == (size_t)o.len;
+            for (size_t k = 0; k < n && ok;) {   // one module asm line per line
+                size_t e = k;
+                while (e < n && text[e] != '\n') e++;
+                ok &= fputs("module asm \"", f) >= 0;
+                for (size_t c = k; c < e && ok; c++) {
+                    unsigned char ch = (unsigned char)text[c];
+                    ok &= (ch >= 32 && ch < 127 && ch != '"' && ch != '\\' ? fputc(ch, f) : fprintf(f, "\\%02X", ch)) >= 0;
+                }
+                ok &= fputs("\"\n", f) >= 0;
+                k = e + 1;
+            }
+            free(text);
+            if (!ok || (f != stdout && fclose(f))) {
+                fprintf(stderr, "avcc: cannot write %s\n", name);
+                return 1;
+            }
+            if (asmout) continue;
+            if (compileonly) {   // an object (bitcode with -emit-llvm) through LLVM
+                int r = system(fmt("%s -O%d%s%s -c%s -o '%s' '%s'", llvmcc(), optlevel, gdebug ? " -g" : "", pic ? " -fPIC" : "",
+                                   emitllvm ? " -emit-llvm" : "", obj, name));
+                if (!getenv("AVCC_KEEPLL")) remove(name);
+                if (r) return 1;
+            } else {
+                push(&llfiles, name);
+            }
+            mapclear(&typemap);
+            mapclear(&fieldmap);
+            mapclear(&memsmap);
+            mapclear(&dtmap);
+            free(cabase);
             continue;
         }
         if (asmout) {   // -S: the listing, then the file-scope asm
@@ -7224,6 +7363,18 @@ int main(int argc, char **argv)
         cmd = fmt("%s -lm", cmd);
         int r = system(cmd);
         if (!getenv("AVCC_KEEPC")) for (int k = 0; k < cfiles.n; k++) remove(cfiles.v[k]);
+        return r != 0;
+    }
+    if (llvm) {   // the IR, objects and libraries through LLVM
+        char *cmd = fmt("%s -O%d%s -o '%s'", llvmcc(), optlevel, gdebug ? " -g" : "", out ? out : "a.out");
+        if (isstatic) cmd = fmt("%s -static", cmd);
+        for (int k = 0; k < llfiles.n; k++) cmd = fmt("%s '%s'", cmd, llfiles.v[k]);
+        for (int k = 0; k < objs.n; k++) cmd = fmt("%s '%s'", cmd, objs.v[k]);
+        for (int k = 0; k < ldirs.n; k++) cmd = fmt("%s '-L%s'", cmd, ldirs.v[k]);
+        for (int k = 0; k < libs.n; k++) cmd = fmt("%s '-l%s'", cmd, libs.v[k]);
+        cmd = fmt("%s -lm", cmd);
+        int r = system(cmd);
+        if (!getenv("AVCC_KEEPLL")) for (int k = 0; k < llfiles.n; k++) remove(llfiles.v[k]);
         return r != 0;
     }
     if (relocatable) {   // ld -r of the objects

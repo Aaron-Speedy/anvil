@@ -123,6 +123,8 @@ if [ -f ../cparse/cparse.h ]; then
     tests/link.sh $T/avcc > $T/link 2>&1; r=$(last $T/link); case "$r" in *" 0 failed") note "linker (avcc, gcc objects)" ok;; *) note "linker" "$r"; head -20 $T/link;; esac
     cc/tests/lang.sh $T/avcc > $T/lang 2>&1; r=$(last $T/lang); case "$r" in *" 0 failed") note "avcc: language tests" "ok: ${r#language tests: }";; *) note "avcc: language tests" "$r"; grep -v '^language' $T/lang | head;; esac
     tests/c.sh $T/avcc $([ $full = 1 ] || echo quick) > $T/ctgt 2>&1; r=$(last $T/ctgt); case "$r" in *" 0 failed"*) note "C target (C and C++ compilers)" "ok: ${r#*: }";; *) note "C target" "$r"; grep -v '^C target' $T/ctgt | head;; esac
+    tests/llvm.sh $T/avcc $([ $full = 1 ] || echo quick) > $T/llvm 2>&1; r=$(last $T/llvm); case "$r" in
+        *" 0 failed"*) note "LLVM target (opt, clang, lli, gdb)" "ok: ${r#*: }";; "LLVM target: skipped"*) note "LLVM target" "skipped: ${r#*skipped }";; *) note "LLVM target" "$r"; grep -v '^LLVM target' $T/llvm | head;; esac
     cc/tests/driver.sh $T/avcc > $T/drv 2>&1; r=$(last $T/drv); case "$r" in *" 0 failed") note "avcc: driver, file-scope asm" "ok: ${r#avcc driver tests: }";; *) note "avcc: driver" "$r"; head -10 $T/drv;; esac
     if tests/dis.sh $T/avcc $((P / 5)) $F > $T/dis 2>&1; then note "disassembler vs as, objdump" "ok: $(last $T/dis | sed 's/disassembler: //')"
     else note "disassembler" FAIL; head -20 $T/dis; fi
@@ -139,6 +141,10 @@ if [ -f ../cparse/cparse.h ]; then
         cc/tests/csmith.sh $T/avcc $CSMITH 1 $n > $T/csm 2>&1; r=$(last $T/csm)
         case "$r" in *" 0 failed"*) note "avcc: csmith" "ok: $r";; *) note "avcc: csmith" "$r";; esac
     fi
+    # parts: a server part and a wasm32 client part of one program (node, chromium)
+    tests/parts.sh $T/avcc > $T/parts 2>&1; r=$(last $T/parts)
+    case "$r" in *skipped*) note "parts (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "parts: server, wasm32 client" "ok: ${r#parts tests: }";;
+        *) note "parts" "$r"; head -20 $T/parts;; esac
     # WebAssembly: the API, avcc -target wasm32-wasi (and CTS, CSMITH) under node
     NCSMITH=$((full ? 100 : 20)) tests/wasm.sh $T/avcc > $T/wasm 2>&1; r=$(last $T/wasm)
     case "$r" in *skipped*) note "wasm32 (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "wasm32 (node)" "ok: ${r#wasm tests: }";;
