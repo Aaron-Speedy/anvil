@@ -82,6 +82,8 @@ flags it does not know:
 - `-target T` or `--target=T`: `x86_64-linux-gnu` (the default),
   `aarch64-linux-gnu` (also `-march=armv8-a`), `x86_64-windows-gnu`
   (also `x86_64-w64-mingw32`);
+- `-part server` or `-part client` (with `-manifest file`): build that
+  part of a program in parts (`docs/parts.md`);
 - `--version`, `-dumpmachine`, `-dumpversion`, `-dump-ir` (`av_dump`).
 
 Environment:
@@ -253,6 +255,16 @@ I/O, and the JIT (mmap, dlsym).
   (dlltool's and the short format) or from DLL files, base relocations,
   TLS, constructors, and a built-in entry over the C runtime's
   `__getmainargs`.
+- Programs in parts (`docs/parts.md`): one program whose functions run in
+  different places, a native server and a wasm32 browser client say, each
+  part a module with its own target. Calls across parts go only through
+  boundary functions, whose stubs and receivers anvil writes: arguments
+  encoded in a small versioned byte format (scalars, structs and arrays by
+  value, bytes with lengths; never pointers), carried by the host's
+  transport; anything else that crosses is an error naming the function
+  and line. avcc builds both parts of one C file (`-part server`,
+  `-part client`; `__client__`, `__server__`, `__boundary__`), and
+  `parts/parts.js` runs a wasm part in the browser.
 - DWARF line tables, functions, variables and types (a small optional API
   names fields and types pointers), location lists for variables kept in
   registers by optimized code, and `.eh_frame` for unwinding.

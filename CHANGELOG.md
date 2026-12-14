@@ -8,6 +8,14 @@ and values keep their meaning and minor versions only add.
 
 Added:
 
+- Programs in parts (`docs/parts.md`): `av_part`, `av_partfn`,
+  `av_partbytes`, `av_partmanifest`. A part is a module with its own
+  target; functions placed on other parts are left out, shared ones go
+  where they are used, and calls across parts go only through boundary
+  functions, for which anvil writes the stubs (to the host's
+  `av_part_post` and `av_part_call`) and the receiver (`av_part_recv`),
+  in a versioned byte encoding. avcc `-part server|client` and
+  `-manifest`; `parts/parts.h` and `parts/parts.js`; `examples/parts`.
 - Shorthands, each one line over the calls it stands for: `av_i32`,
   `av_i64`, `av_f32`, `av_f64` and `av_null` for constants,
   `av_callsym(f, name, ...)` for `av_call(f, av_sym(f, name), ...)`,

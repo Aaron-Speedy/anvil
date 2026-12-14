@@ -1037,6 +1037,84 @@ ptrdiff_t av_image_textsize(av_image *);
 int32_t   av_image_place(av_image *, void *mem);   // 0 on error
 void     *av_image_sym(av_image *, void *mem, av_str name);
 
+// ----------------------------------------------------------------------
+// Parts: one program that runs in several places (docs/parts.md)
+// ----------------------------------------------------------------------
+
+// A program whose functions run in different places, a native server and
+// a browser client (wasm32) say, is built once per part: each part is a
+// module with its own target, given the whole program and the same
+// placements, and output as any module. (Types and layouts are the
+// target's when built, as a C front end folds sizeof: so a part is a
+// module, as CUDA is compiled once for the host and once for the device.)
+//
+// av_part says which part this module is. A function placed on a part
+// (av_partfn) is compiled into that part only. A function or data placed
+// nowhere is shared: in the AV_PART_HOME part (the one with main) it is
+// that part's own; in another part it is compiled where that part's own
+// functions reach it, and left out elsewhere.
+//
+// Code may use a function placed on another part only if it is a
+// boundary function (AV_PART_BOUNDARY). Its parameters must be able to
+// cross: I8 to I64, F32, F64, structs and arrays of those (by value), and
+// av_partbytes, bytes with a length (a parameter only); its result void
+// or one of those but bytes. Pointers never cross. A function with a
+// result is a call: the caller waits for the reply. A void one is a post:
+// the caller goes on at once. Breaking a rule is an error at output that
+// names the function and line.
+//
+// At output a part gets, for each boundary function placed elsewhere that
+// its code uses, a stub of that name: it encodes the arguments and hands
+// the message to the host's transport, as pieces {data, len} (both
+// PTR-sized, as struct iovec), through two functions the host defines
+// (on wasm32, imports from "env"):
+//
+//     void    av_part_post(av_bytes const *pieces, int32_t n);
+//     int32_t av_part_call(av_bytes const *pieces, int32_t n,
+//                          void *reply, int32_t cap);
+//
+// av_part_call sends the message, waits, writes the reply at reply (cap
+// bytes of room) and returns its length. A part with boundary functions
+// placed on it gets the receiving side (weak, so several objects may each
+// have it; on wasm32 exported):
+//
+//     int32_t av_part_recv(void const *msg, int32_t len,
+//                          void *reply, int32_t cap);
+//
+// It decodes the message, calls the function, and encodes its result at
+// reply: it returns the reply's length (0 for a post), or -1 for a
+// message it does not take (unknown function, bad length or version,
+// cap too small). On wasm32 the module also exports av_part_inbox (void
+// *(void)): AV_PART_INBOX bytes where the host may put a message and its
+// reply. A transport delivers or does not return (it exits, or throws in
+// JavaScript); a reply of the wrong length traps.
+//
+// The encoding (AV_PART_ENCODING), little-endian, nothing aligned: a
+// message is u8 version (1), u8 kind (1 post, 2 call), u16 0, u32 the
+// function's id, then the arguments in order: each integer and float in
+// its size, structs and arrays field by field with no padding, bytes as a
+// u32 length and the bytes. A reply is the result, so encoded. The id is
+// the 32-bit FNV-1a hash of the function's signature, e.g.
+// "add(i32,{f64,f64},[u8*4],bytes)->i64", so two parts built from
+// different declarations do not understand each other's messages.
+enum { AV_PART_HOME = 1 };       // av_part's flags
+enum { AV_PART_BOUNDARY = 1 };   // av_partfn's flags
+#define AV_PART_ENCODING 1
+#define AV_PART_INBOX    65536
+void    av_part(av_module *, av_str part, int32_t flags);
+void    av_partfn(av_module *, av_str fn, av_str part, int32_t flags);
+// The bytes type: a struct of two PTR-sized fields, data and length (C's
+// struct { char const *data; size_t len; }), the same type each call.
+av_type av_partbytes(av_module *);
+// The program's boundary functions as this module declares them, as
+// JSON, one function a line, for hosts (JavaScript, say) that call them:
+//   {"encoding": 1, "part": "client", "inbox": 65536, "functions": [
+//    {"name": "add", "part": "server", "kind": "call", "id": 1234,
+//     "sig": "add(i32)->i64"}]}
+// A null string, with an error, when a boundary function's signature
+// cannot cross or is not known (neither defined nor av_extern'd).
+av_str  av_partmanifest(av_arena *, av_module *);
+
 #ifdef ANVIL_HOSTED
 // A growable arena backed by malloc, with blocks of at least blocksize.
 // Free it with av_freechain.
@@ -1463,6 +1541,7 @@ struct av_module {
     struct av_wimp *wimps; i32 nwimps, cwimps;   // av_wasmimport
     struct av_wexp *wexps; i32 nwexps, cwexps;   // av_wasmexport
     struct av_wsig *wsigs; i32 nwsigs, cwsigs;   // av_extern
+    struct av_parts *parts;  // av_part, av_partfn (Parts, below); null if none
 };
 
 enum { DT_SCALAR = 1, DT_PTR, DT_ARRAY, DT_RECORD, DT_TYPEDEF };
@@ -21493,10 +21572,13 @@ static av_str av_writecoff_(av_module *m, av_obj *o)
 static av_str av_wasmobj_(av_module *m);
 static av_str av_wasmlink_(av_module *m, av_linkopts const *opt);
 
+static b32 av_partsresolve_(av_module *m);   // Parts
+
 static av_str av_object_(av_module *m)
 {
     av_out out = {0};
     av_str r = {0, 0};
+    if (!av_partsresolve_(m)) return r;
     if (m->target == AV_WASM32) return av_wasmobj_(m);
     if (av_compile_(&out, m, 0)) r = av_win_(m) ? av_writecoff_(m, &out.o) : av_writeobj_(m, &out.o);
     return r;
@@ -26433,6 +26515,7 @@ static av_str av_wlink_(av_module *m, av_linkopts const *opt)
 
 static av_str av_link_(av_module *m, av_linkopts const *opt)
 {
+    if (!av_partsresolve_(m)) return (av_str){0, 0};
     if (m->target == AV_WASM32) return av_wasmlink_(m, opt);
     if (av_win_(m)) return av_wlink_(m, opt);
     av_str none = {0, 0};
@@ -26547,6 +26630,7 @@ av_str av_link(av_arena *a, av_module *m, av_linkopts const *opt)
 static av_image *av_image_new_(av_module *m, av_str const *objs, i32 nobjs,
                                av_resolver resolve, void *ctx)
 {
+    if (!av_partsresolve_(m)) return 0;
     if (m->target == AV_WASM32) {
         av_merr_(m, "wasm32: no JIT or in-memory image (use av_object or av_link)");
         return 0;
@@ -33614,6 +33698,729 @@ static av_str av_gglsl_(av_gg *g, i32 body)
     av_tpstmts_(T, body);
     av_tps_(T, "\n}\n");
     return av_bufstr_(g->m, &T->b);
+}
+
+// ----------------------------------------------------------------------
+// Parts (av_part): one program, several places it runs
+// ----------------------------------------------------------------------
+//
+// A module that is a part keeps every function's placement. At its first
+// output (av_partsresolve_) the functions and data that do not belong to
+// it are dropped: those placed on other parts, and in a part other than
+// the home, shared ones its own code does not reach. Every reference left
+// to a function of another part must be to a boundary function; each such
+// function gets a stub that encodes its arguments for the host's
+// transport. Each boundary function placed here gets a handler that
+// decodes a message and calls it, registered in the "av_parts" section
+// ({u32 id, the handler's address}, PTR-aligned), which av_part_recv
+// walks from __start_av_parts to __stop_av_parts: so objects compiled
+// apart each bring their own.
+
+struct av_partfn_ { i32 sym, part; b32 boundary; };
+struct av_psig_ { i32 sym; av_type ret; i32 n; av_type *params; };
+struct av_parts {
+    av_str   self;
+    b32      home, done;
+    av_str  *names; i32 nnames, cnames;   // part names, [0] this one
+    struct av_partfn_ *fns; i32 nfns, cfns;
+    struct av_psig_   *sigs; i32 nsigs, csigs;   // kept from functions dropped
+    av_type  bytes;
+};
+
+static struct av_parts *av_partsof_(av_module *m)
+{
+    if (!m->parts) m->parts = NEW(m, 1, struct av_parts);
+    return m->parts;
+}
+
+static i32 av_partname_(av_module *m, av_str name)
+{
+    struct av_parts *P = av_partsof_(m);
+    if (!P->nnames) *PUSH(m, P->names, P->nnames, P->cnames) = (av_str){0, 0};
+    if (av_eq_(P->names[0], name)) return 0;
+    for (i32 i = 1; i < P->nnames; i++) if (av_eq_(P->names[i], name)) return i;
+    *PUSH(m, P->names, P->nnames, P->cnames) = av_strdup_(m, name);
+    return P->nnames - 1;
+}
+
+void av_part(av_module *m, av_str part, int32_t flags)
+{
+    GUARD(m, );
+    if (!av_goodname_(part) || (flags & ~AV_PART_HOME)) {
+        av_merr_(m, "av_part: bad part name or flags %d", flags);
+        return;
+    }
+    struct av_parts *P = av_partsof_(m);
+    if (P->done) {
+        av_merr_(m, "av_part: the module was output already");
+        return;
+    }
+    av_partname_(m, part);
+    av_str s = av_strdup_(m, part);
+    for (i32 i = 1; i < P->nnames; i++) {   // a name used by av_partfn before: now this one
+        if (!av_eq_(P->names[i], s)) continue;
+        for (i32 k = 0; k < P->nfns; k++) {
+            if (P->fns[k].part == i) P->fns[k].part = 0;
+            else if (P->fns[k].part == 0 && P->self.len) P->fns[k].part = i;
+        }
+        P->names[i] = P->self.len ? P->self : (av_str){(char *)"", 0};
+    }
+    P->self = P->names[0] = s;
+    P->home = (flags & AV_PART_HOME) != 0;
+}
+
+void av_partfn(av_module *m, av_str fn, av_str part, int32_t flags)
+{
+    GUARD(m, );
+    if (!av_goodname_(fn) || !av_goodname_(part) || (flags & ~AV_PART_BOUNDARY)) {
+        av_merr_(m, "av_partfn: bad name, part or flags %d", flags);
+        return;
+    }
+    struct av_parts *P = av_partsof_(m);
+    if (P->done) {
+        av_merr_(m, "av_partfn: %S: the module was output already", fn);
+        return;
+    }
+    i32 s = av_intern_(m, fn);
+    struct av_partfn_ *e = 0;
+    for (i32 i = 0; i < P->nfns && !e; i++) if (P->fns[i].sym == s) e = &P->fns[i];
+    if (!e) e = PUSH(m, P->fns, P->nfns, P->cfns);
+    e->sym = s;
+    e->part = av_partname_(m, part);
+    e->boundary = (flags & AV_PART_BOUNDARY) != 0;
+}
+
+av_type av_partbytes(av_module *m)
+{
+    GUARD(m, AV_I8);
+    struct av_parts *P = av_partsof_(m);
+    if (!P->bytes) {
+        av_type f[2] = {AV_PTR, AV_PTR};
+        P->bytes = av_mkagg_(m, TK_STRUCT, 2, f);
+    }
+    return P->bytes;
+}
+
+// The wire form of type t, as signature text into b: its size in bytes,
+// -1 for bytes (only where top is set: a parameter), or -2 with *why set
+// when it cannot cross.
+static i64 av_pwire_(av_module *m, av_buf *b, av_type t, b32 top, char const **why)
+{
+    struct av_parts *P = m->parts;
+    static char const *const nm[] = {"", "i8", "u8", "i16", "u16", "i32", "i64", "", "f32", "f64"};
+    static i32 const sz[] = {0, 1, 1, 2, 2, 4, 8, 0, 4, 8};
+    if (P && P->bytes && t == P->bytes) {
+        if (!top) { *why = "is bytes inside an aggregate or as a result (bytes are parameters only)"; return -2; }
+        av_putstr_(m, b, S("bytes"));
+        return -1;
+    }
+    if (t == AV_PTR) { *why = "is a pointer, which cannot cross parts (send what it points to: av_bytes)"; return -2; }
+    if (t >= AV_I8 && t <= AV_F64) { av_putstr_(m, b, av_cstr_(nm[t])); return sz[t]; }
+    if (t < AV_USERT || t >= m->ntypes) { *why = "has a type that cannot cross parts (I128, F80, va_list, a vector)"; return -2; }
+    av_tinfo *ti = &m->types[t];
+    if (ti->kind == TK_STRUCT) {
+        i64 n = 0;
+        av_put1_(m, b, '{');
+        for (i32 i = 0; i < ti->nfields; i++) {
+            if (i) av_put1_(m, b, ',');
+            i64 k = av_pwire_(m, b, ti->ftype[i], 0, why);
+            if (k < 0) return -2;
+            n += k;
+        }
+        av_put1_(m, b, '}');
+        return n;
+    }
+    if (ti->kind == TK_ARRAY) {
+        av_put1_(m, b, '[');
+        i64 k = av_pwire_(m, b, ti->elem, 0, why);
+        if (k < 0) return -2;
+        av_fmt_(m, b, "*%D]", ti->count);
+        if (ti->count && k > ((i64)1 << 30) / ti->count) { *why = "is over 1 GiB"; return -2; }
+        return k * ti->count;
+    }
+    *why = ti->kind == TK_UNION ? "is a union, which cannot cross parts (no one layout to encode)"
+                                : "is an opaque aggregate, which cannot cross parts";
+    return -2;
+}
+
+typedef struct {
+    av_str  sig;     // "name(params)->ret"
+    u32     id;
+    i64     fixed;   // bytes of the message without the bytes' contents (header included)
+    i64     rsize;   // the reply's bytes (0 for a post)
+    i32     nbytes;  // parameters that are bytes
+    av_type ret;
+    i32     n;
+    av_type *params;
+} av_pwinfo;
+
+// The signature of boundary function sym: from its definition here, from
+// one kept when it was dropped, or from av_extern. 0 if none.
+static b32 av_psigof_(av_module *m, i32 s, av_type *ret, i32 *n, av_type **params)
+{
+    struct av_parts *P = m->parts;
+    av_fn *f = m->syms[s].kind == SK_FUNC ? m->syms[s].fn : 0;
+    if (f) {
+        *ret = f->ret;
+        *n = f->nparams;
+        *params = NEW(m, f->nparams + 1, av_type);
+        for (i32 i = 0; i < f->nparams; i++) (*params)[i] = f->vals[f->params[i]].type;
+        return 1;
+    }
+    for (i32 i = 0; i < P->nsigs; i++) {
+        if (P->sigs[i].sym != s) continue;
+        *ret = P->sigs[i].ret; *n = P->sigs[i].n; *params = P->sigs[i].params;
+        return 1;
+    }
+    for (i32 i = 0; i < m->nwsigs; i++) {
+        if (m->wsigs[i].sym != s || m->wsigs[i].variadic) continue;
+        *ret = m->wsigs[i].ret; *n = m->wsigs[i].nparams; *params = m->wsigs[i].params;
+        return 1;
+    }
+    return 0;
+}
+
+// The wire information of boundary function s; 0 with *why (and *arg, the
+// parameter, or -1 for the result, -2 for no signature) if it cannot cross.
+static b32 av_pinfo_(av_module *m, i32 s, av_pwinfo *I, char const **why, i32 *arg)
+{
+    av_zero_(I, (iz)sizeof *I);
+    if (!av_psigof_(m, s, &I->ret, &I->n, &I->params)) {
+        *why = "has no signature in this part (define it, or declare it with av_extern)";
+        *arg = -2;
+        return 0;
+    }
+    av_buf b = {0};
+    av_putstr_(m, &b, m->syms[s].name);
+    av_put1_(m, &b, '(');
+    I->fixed = 8;
+    for (i32 i = 0; i < I->n; i++) {
+        if (i) av_put1_(m, &b, ',');
+        i64 k = av_pwire_(m, &b, I->params[i], 1, why);
+        if (k == -2) { *arg = i; return 0; }
+        if (k == -1) { I->nbytes++; k = 4; }
+        I->fixed += k;
+    }
+    av_put1_(m, &b, ')');
+    if (I->ret != AV_VOID) {
+        av_putstr_(m, &b, S("->"));
+        I->rsize = av_pwire_(m, &b, I->ret, 0, why);
+        if (I->rsize < 0) { *arg = -1; return 0; }
+    }
+    if (I->fixed > ((i64)1 << 30) || I->rsize > ((i64)1 << 30)) { *why = "has a message over 1 GiB"; *arg = -1; return 0; }
+    I->sig = av_bufstr_(m, &b);
+    u32 h = 2166136261u;
+    for (iz i = 0; i < I->sig.len; i++) { h ^= (u8)I->sig.data[i]; h *= 16777619u; }
+    I->id = h;
+    return 1;
+}
+
+static void av_pwhy_(av_module *m, av_buf *b, av_str fn, char const *why, i32 arg)
+{
+    if (arg >= 0) av_fmt_(m, b, "%S: parameter %d %s", fn, arg + 1, why);
+    else if (arg == -1) av_fmt_(m, b, "%S: the result %s", fn, why);
+    else av_fmt_(m, b, "%S %s", fn, why);
+}
+
+// The address off bytes past base.
+static av_val av_pat_(av_fn *f, av_val base, i64 off)
+{
+    return off ? av_index(f, base, AV_U8, av_int(f, AV_I32, off)) : base;
+}
+
+// Copy a value of type t between its native layout at nat and its wire
+// form at wire: dec, from the wire.
+static void av_pcopy_(av_fn *f, av_type t, av_val nat, av_val wire, b32 dec)
+{
+    av_module *m = f->m;
+    if (!av_isagg_(t)) {
+        if (dec) av_store(f, nat, av_load(f, t, wire));
+        else av_store(f, wire, av_load(f, t, nat));
+        return;
+    }
+    av_tinfo *ti = &m->types[t];
+    char const *why = 0;
+    av_buf scratch = {0};
+    if (ti->kind == TK_STRUCT) {
+        i64 w = 0;
+        for (i32 i = 0; i < ti->nfields; i++) {
+            av_type ft = m->types[t].ftype[i];
+            av_pcopy_(f, ft, av_field(f, nat, t, i), av_pat_(f, wire, w), dec);
+            scratch.len = 0;
+            w += av_pwire_(m, &scratch, ft, 0, &why);
+        }
+        return;
+    }
+    av_type e = ti->elem;
+    i64 n = ti->count;
+    i64 ew = av_pwire_(m, &scratch, e, 0, &why);
+    if (n <= 8) {
+        for (i32 i = 0; i < (i32)n; i++) av_pcopy_(f, e, av_field(f, nat, t, i), av_pat_(f, wire, ew * i), dec);
+        return;
+    }
+    av_val i = av_var(f, AV_I32);
+    av_set(f, i, av_int(f, AV_I32, 0));
+    av_loop(f);
+        av_breakif(f, av_ge(f, i, av_int(f, AV_I32, n)));
+        av_pcopy_(f, e, av_index(f, nat, e, i), av_index(f, wire, AV_U8, av_mul(f, i, av_int(f, AV_I32, ew))), dec);
+        av_set(f, i, av_add(f, i, av_int(f, AV_I32, 1)));
+    av_end(f);
+}
+
+static void av_pstore_(av_fn *f, av_val addr, av_type t, i64 v)
+{
+    av_store(f, addr, av_int(f, t, v));
+}
+
+// The stub that calls boundary function s on another part.
+static void av_pstub_(av_module *m, i32 s, av_pwinfo *I)
+{
+    av_fn *f = av_func(m, m->syms[s].name, I->ret);
+    if (!(m->syms[s].flags & AV_STATIC)) av_symflags(m, m->syms[s].name, m->syms[s].flags | AV_WEAK);
+    av_val *pv = NEW(m, I->n + 1, av_val);
+    for (i32 i = 0; i < I->n; i++) pv[i] = av_param(f, I->params[i]);
+    av_type bt = av_partbytes(m);
+    av_val buf = av_local(f, av_array(m, AV_U8, I->fixed));
+    i32 npieces = 2 * I->nbytes + 1;
+    av_type pt = av_array(m, bt, npieces);
+    av_val pieces = av_local(f, pt);
+    av_pstore_(f, buf, AV_U8, AV_PART_ENCODING);
+    av_pstore_(f, av_pat_(f, buf, 1), AV_U8, I->ret == AV_VOID ? 1 : 2);
+    av_pstore_(f, av_pat_(f, buf, 2), AV_U16, 0);
+    av_pstore_(f, av_pat_(f, buf, 4), AV_I32, (i32)I->id);
+    i64 off = 8, from = 0;
+    i32 k = 0;
+    char const *why = 0;
+    av_buf scratch = {0};
+    for (i32 i = 0; i < I->n; i++) {
+        av_type t = I->params[i];
+        if (t == bt) {
+            av_val a = av_addrof(f, pv[i]);
+            av_val data = av_load(f, AV_PTR, av_field(f, a, bt, 0));
+            av_val len = av_load(f, AV_PTR, av_field(f, a, bt, 1));
+            if (m->types[AV_PTR].size > 4) {   // no more than a u32 says
+                av_if(f, av_ugt(f, len, av_int(f, AV_PTR, 0xffffffff)));
+                    av_unreachable(f);
+                av_end(f);
+            }
+            av_store(f, av_pat_(f, buf, off), av_cast(f, AV_I32, len));
+            off += 4;
+            av_val p = av_field(f, pieces, pt, k++);
+            av_store(f, av_field(f, p, bt, 0), av_pat_(f, buf, from));
+            av_store(f, av_field(f, p, bt, 1), av_int(f, AV_PTR, off - from));
+            p = av_field(f, pieces, pt, k++);
+            av_store(f, av_field(f, p, bt, 0), data);
+            av_store(f, av_field(f, p, bt, 1), len);
+            from = off;
+            continue;
+        }
+        if (av_isagg_(t)) av_pcopy_(f, t, av_addrof(f, pv[i]), av_pat_(f, buf, off), 0);
+        else av_store(f, av_pat_(f, buf, off), pv[i]);
+        scratch.len = 0;
+        off += av_pwire_(m, &scratch, t, 0, &why);
+    }
+    av_val p = av_field(f, pieces, pt, k++);
+    av_store(f, av_field(f, p, bt, 0), av_pat_(f, buf, from));
+    av_store(f, av_field(f, p, bt, 1), av_int(f, AV_PTR, off - from));
+    if (I->ret == AV_VOID) {
+        av_call(f, av_sym(f, S("av_part_post")), AV_VOID, AV_ARGS(pieces, av_int(f, AV_I32, npieces)));
+        av_ret(f, AV_NONE);
+        return;
+    }
+    av_val reply = av_local(f, av_array(m, AV_U8, I->rsize ? I->rsize : 1));
+    av_val got = av_call(f, av_sym(f, S("av_part_call")), AV_I32,
+                         AV_ARGS(pieces, av_int(f, AV_I32, npieces), reply, av_int(f, AV_I32, I->rsize)));
+    av_if(f, av_ne(f, got, av_int(f, AV_I32, I->rsize)));
+        av_unreachable(f);   // the transport broke its promise
+    av_end(f);
+    if (!av_isagg_(I->ret)) {
+        av_ret(f, av_load(f, I->ret, reply));
+        return;
+    }
+    av_val r = av_local(f, I->ret);
+    av_pcopy_(f, I->ret, r, reply, 1);
+    av_ret(f, av_load(f, I->ret, r));
+}
+
+// The handler of boundary function s placed here: i32 (msg, len, reply,
+// cap), as av_part_recv; the header is checked but for the kind.
+static void av_phandler_(av_module *m, i32 s, av_pwinfo *I, av_str hname)
+{
+    av_fn *f = av_func(m, hname, AV_I32);
+    av_symflags(m, hname, AV_STATIC);
+    av_val msg = av_param(f, AV_PTR), len = av_param(f, AV_I32);
+    av_val reply = av_param(f, AV_PTR), cap = av_param(f, AV_I32);
+    av_val no = av_int(f, AV_I32, -1);
+    av_if(f, av_ne(f, av_load(f, AV_U8, av_pat_(f, msg, 1)), av_int(f, AV_U8, I->ret == AV_VOID ? 1 : 2)));
+        av_ret(f, no);
+    av_end(f);
+    if (I->rsize) {
+        av_if(f, av_lt(f, cap, av_int(f, AV_I32, I->rsize)));
+            av_ret(f, no);
+        av_end(f);
+    }
+    av_type bt = av_partbytes(m);
+    av_val at = av_var(f, AV_I32);
+    av_set(f, at, av_int(f, AV_I32, 8));
+    av_val *args = NEW(m, I->n + 1, av_val);
+    char const *why = 0;
+    av_buf scratch = {0};
+    for (i32 i = 0; i < I->n; i++) {
+        av_type t = I->params[i];
+        scratch.len = 0;
+        i64 w = t == bt ? 4 : av_pwire_(m, &scratch, t, 0, &why);
+        av_if(f, av_lt(f, av_sub(f, len, at), av_int(f, AV_I32, w)));
+            av_ret(f, no);
+        av_end(f);
+        av_val src = av_index(f, msg, AV_U8, at);
+        av_set(f, at, av_add(f, at, av_int(f, AV_I32, w)));
+        if (t == bt) {
+            av_val n = av_load(f, AV_I32, src);
+            av_if(f, av_ugt(f, n, av_sub(f, len, at)));
+                av_ret(f, no);
+            av_end(f);
+            av_val b = av_local(f, bt);
+            av_store(f, av_field(f, b, bt, 0), av_index(f, msg, AV_U8, at));
+            av_store(f, av_field(f, b, bt, 1), av_ucast(f, AV_PTR, n));
+            av_set(f, at, av_add(f, at, n));
+            args[i] = av_load(f, bt, b);
+        } else if (av_isagg_(t)) {
+            av_val b = av_local(f, t);
+            av_pcopy_(f, t, b, src, 1);
+            args[i] = av_load(f, t, b);
+        } else {
+            args[i] = av_load(f, t, src);
+        }
+    }
+    av_if(f, av_ne(f, at, len));
+        av_ret(f, no);
+    av_end(f);
+    av_val r = av_call(f, av_sym(f, m->syms[s].name), I->ret, I->n, args);
+    if (I->ret == AV_VOID) {
+        av_ret(f, av_int(f, AV_I32, 0));
+        return;
+    }
+    if (av_isagg_(I->ret)) av_pcopy_(f, I->ret, av_addrof(f, r), reply, 0);
+    else av_store(f, reply, r);
+    av_ret(f, av_int(f, AV_I32, I->rsize));
+}
+
+// av_part_recv: the handler registered with the message's id, from
+// __start_av_parts to __stop_av_parts.
+static void av_precv_(av_module *m)
+{
+    av_fn *f = av_func(m, S("av_part_recv"), AV_I32);
+    av_symflags(m, S("av_part_recv"), AV_WEAK);
+    av_val msg = av_param(f, AV_PTR), len = av_param(f, AV_I32);
+    av_val reply = av_param(f, AV_PTR), cap = av_param(f, AV_I32);
+    av_val no = av_int(f, AV_I32, -1);
+    av_if(f, av_lt(f, len, av_int(f, AV_I32, 8)));
+        av_ret(f, no);
+    av_end(f);
+    av_if(f, av_ne(f, av_load(f, AV_U8, msg), av_int(f, AV_U8, AV_PART_ENCODING)));
+        av_ret(f, no);
+    av_end(f);
+    av_val id = av_load(f, AV_I32, av_pat_(f, msg, 4));
+    i64 ps = m->types[AV_PTR].size;
+    av_val e = av_var(f, AV_PTR), end = av_var(f, AV_PTR);
+    av_set(f, e, av_sym(f, S("__start_av_parts")));
+    av_set(f, end, av_sym(f, S("__stop_av_parts")));
+    av_loop(f);
+        av_breakif(f, av_uge(f, e, end));
+        av_if(f, av_eq(f, av_load(f, AV_I32, e), id));
+            av_val h = av_load(f, AV_PTR, av_pat_(f, e, ps));
+            av_ret(f, av_call(f, h, AV_I32, AV_ARGS(msg, len, reply, cap)));
+        av_end(f);
+        av_set(f, e, av_pat_(f, e, 2 * ps));
+    av_end(f);
+    av_ret(f, no);
+    if (m->target == AV_WASM32) {   // and where a JavaScript host may put messages
+        av_data *d = av_global(m, S("av_part_inbox_"), AV_WEAK);
+        av_dalign(d, 16);
+        av_dzero(d, AV_PART_INBOX);
+        av_fn *g = av_func(m, S("av_part_inbox"), AV_PTR);
+        av_symflags(m, S("av_part_inbox"), AV_WEAK);
+        av_ret(g, av_sym(g, S("av_part_inbox_")));
+        av_wasmexport(m, S("av_part_recv"), S(""));
+        av_wasmexport(m, S("av_part_inbox"), S(""));
+    }
+}
+
+// The symbols instruction ins of f refers to, into g->tmp; their count.
+static i32 av_prefs_(av_cg *g, av_fn *f, i32 ins)
+{
+    g->f = f;
+    i32 n = av_uses_(g, &f->ins[ins]), k = 0;
+    for (i32 i = 0; i < n; i++) {
+        i32 v = g->tmp[i];
+        if (v > 0 && v < f->nvals && f->vals[v].kind == V_SYM) g->tmp[k++] = f->vals[v].ref;
+    }
+    return k;
+}
+
+static void av_perr_(av_module *m, av_str func, i32 line, i32 file, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    av_adderr_(m, func, line ? 0 : -1, 0, line, file, fmt, ap);
+    va_end(ap);
+}
+
+// a string in JSON: quotes and backslashes escaped
+static void av_pjson_(av_module *m, av_buf *b, av_str s)
+{
+    av_put1_(m, b, '"');
+    for (iz i = 0; i < s.len; i++) {
+        if (s.data[i] == '"' || s.data[i] == '\\') av_put1_(m, b, '\\');
+        av_put1_(m, b, s.data[i]);
+    }
+    av_put1_(m, b, '"');
+}
+
+static b32 av_partsresolve_(av_module *m)
+{
+    struct av_parts *P = m->parts;
+    if (!P || !P->self.len || P->done) return !m->errors;
+    P->done = 1;
+    av_arena *outa = m->arena;
+    m->arena = m->home;
+    m->inplace = 1;
+    m->nest = AV_NESTALL;
+    i32 ns = m->nsyms;
+    i32 *plc = NEW(m, ns, i32);       // -1 nowhere, 0 here, k: part k
+    u8  *bnd = NEW(m, ns, u8);
+    u8  *kept = NEW(m, ns, u8);
+    u8  *refd = NEW(m, ns, u8);       // from what is kept
+    u8  *dref = NEW(m, ns, u8);       // from what is dropped
+    i32 *rfn = NEW(m, ns, i32);       // a boundary function's first use: function symbol + 1
+    i32 *rins = NEW(m, ns, i32);      // and instruction
+    i32 *work = NEW(m, ns, i32);
+    i32 nw = 0;
+    for (i32 s = 0; s < ns; s++) plc[s] = -1;
+    for (i32 i = 0; i < P->nfns; i++) {
+        plc[P->fns[i].sym] = P->fns[i].part;
+        bnd[P->fns[i].sym] = (u8)P->fns[i].boundary;
+    }
+    for (i32 s = 0; s < ns; s++) {
+        u8 k = m->syms[s].kind;
+        if (plc[s] >= 0 && k != SK_FUNC && k != SK_UNDEF) {
+            av_merr_(m, "%S is placed on a part (av_partfn) but is not a function", m->syms[s].name);
+        }
+        b32 root = k != SK_UNDEF && (plc[s] == 0 || (P->home && plc[s] < 0));
+        if (root) { kept[s] = 1; work[nw++] = s; }
+    }
+    for (i32 i = 0; i < m->nwexps; i++) {
+        i32 s = m->wexps[i].sym;
+        if (plc[s] < 0 && !kept[s] && m->syms[s].kind != SK_UNDEF) { kept[s] = 1; work[nw++] = s; }
+    }
+    // named-section data (constructors) of a part's own functions
+    for (av_data *d = m->datas; d; d = d->next) {
+        if (kept[d->sym] || !m->syms[d->sym].section.len) continue;
+        for (i32 r = 0; r < d->nrels; r++) {
+            if (plc[d->rels[r].sym] == 0) { kept[d->sym] = 1; work[nw++] = d->sym; break; }
+        }
+    }
+    av_cg g;
+    av_zero_(&g, (iz)sizeof g);
+    g.m = m;
+    i32 one[1];
+    while (nw) {
+        i32 s = work[--nw];
+        av_symbol *y = &m->syms[s];
+        // the references of a function, instruction by instruction, or a data object's
+        i32 nins = y->kind == SK_FUNC ? y->fn->nins : y->kind == SK_DATA ? y->data->nrels : 1;
+        for (i32 i = 0; i < nins; i++) {
+            i32 *rs = one, nrefs = 1;
+            if (y->kind == SK_FUNC) { nrefs = av_prefs_(&g, y->fn, i); rs = g.tmp; }
+            else if (y->kind == SK_DATA) one[0] = y->data->rels[i].sym;
+            else one[0] = y->alias;
+            for (i32 k = 0; k < nrefs; k++) {
+                i32 r = rs[k];
+                refd[r] = 1;
+                if (plc[r] > 0) {
+                    if (bnd[r]) {
+                        if (!rfn[r]) { rfn[r] = s + 1; rins[r] = y->kind == SK_FUNC ? i : -1; }
+                        continue;
+                    }
+                    av_str pn = P->names[plc[r]];
+                    if (y->kind == SK_FUNC) {
+                        g.f = y->fn;
+                        b32 call = y->fn->ins[i].op == O_CALL;
+                        av_cgerr_(&g, i, "%s %S, which runs on part %S and is not a boundary function "
+                                  "(only boundary functions are called across parts)",
+                                  call ? "calls" : "uses", m->syms[r].name, pn);
+                    } else {
+                        av_merr_(m, "%S holds the address of %S, which runs on part %S", y->name, m->syms[r].name, pn);
+                    }
+                    continue;
+                }
+                if (!kept[r] && m->syms[r].kind != SK_UNDEF) {
+                    kept[r] = 1;
+                    work[nw++] = r;
+                }
+            }
+        }
+    }
+    // the boundary functions: their signatures, checked; kept from definitions about to go
+    for (i32 i = 0; i < P->nfns; i++) {
+        i32 s = P->fns[i].sym;
+        if (!P->fns[i].boundary || (plc[s] == 0 && m->syms[s].kind != SK_FUNC)) continue;   // (defined in another object)
+        av_pwinfo I;
+        char const *why = 0;
+        i32 arg = 0;
+        if (av_pinfo_(m, s, &I, &why, &arg)) {
+            if (plc[s] > 0 && m->syms[s].kind == SK_FUNC) {
+                struct av_psig_ *q = PUSH(m, P->sigs, P->nsigs, P->csigs);
+                q->sym = s; q->ret = I.ret; q->n = I.n; q->params = I.params;
+            }
+            continue;
+        }
+        if (plc[s] > 0 && !rfn[s]) continue;   // not used here: its own part says what is wrong
+        av_buf b = {0};
+        av_pwhy_(m, &b, m->syms[s].name, why, arg);
+        av_str msg = av_bufstr_(m, &b);
+        if (plc[s] > 0 && rins[s] >= 0) {   // where this part calls it
+            g.f = m->syms[rfn[s] - 1].fn;
+            av_cgerr_(&g, rins[s], "calls boundary function %S on part %S: %S", m->syms[s].name, P->names[plc[s]], msg);
+        } else if (plc[s] > 0) {
+            av_merr_(m, "%S (used by %S, on part %S)", msg, m->syms[rfn[s] - 1].name, P->names[plc[s]]);
+        } else {
+            av_fn *f = m->syms[s].fn;
+            av_perr_(m, m->syms[s].name, f ? f->declline : 0, f ? f->declfile : 0, "boundary function: %S", msg);
+        }
+    }
+    if (m->errors) goto out;
+    // drop what this part does not keep, and note what only that refers to
+    for (i32 s = 0; s < ns; s++) {
+        av_symbol *y = &m->syms[s];
+        if (kept[s] || (y->kind != SK_FUNC && y->kind != SK_DATA && y->kind != SK_ALIAS)) continue;
+        if (y->kind == SK_FUNC) {
+            for (i32 i = 0; i < y->fn->nins; i++) {
+                i32 nrefs = av_prefs_(&g, y->fn, i);
+                for (i32 k = 0; k < nrefs; k++) dref[g.tmp[k]] = 1;
+            }
+        } else if (y->kind == SK_DATA) {
+            for (i32 r = 0; r < y->data->nrels; r++) dref[y->data->rels[r].sym] = 1;
+        }
+        y->kind = SK_UNDEF;
+        y->fn = 0;
+        y->data = 0;
+        dref[s] = 1;
+    }
+    {
+        av_fn **pf = &m->fns;
+        m->lastfn = 0;
+        for (av_fn *f = m->fns; f; f = f->next) {
+            if (m->syms[f->sym].fn != f) continue;
+            *pf = f;
+            pf = &f->next;
+            m->lastfn = f;
+        }
+        *pf = 0;
+        av_data **pd = &m->datas;
+        m->lastdata = 0;
+        for (av_data *d = m->datas; d; d = d->next) {
+            if (m->syms[d->sym].data != d) continue;
+            *pd = d;
+            pd = &d->next;
+            m->lastdata = d;
+        }
+        *pd = 0;
+        i32 nd = 0;
+        for (i32 i = 0; i < m->ndglobals; i++) {
+            if (m->syms[m->dglobals[i].sym].kind == SK_DATA) m->dglobals[nd++] = m->dglobals[i];
+        }
+        m->ndglobals = nd;
+    }
+    for (i32 s = 0; s < ns; s++) {
+        if (m->syms[s].kind == SK_UNDEF && dref[s] && !refd[s]) m->syms[s].used = 0;
+    }
+    // the stubs, the handlers, their table and av_part_recv
+    b32 stubs = 0, recv = 0;
+    for (i32 i = 0; i < P->nfns; i++) {
+        i32 s = P->fns[i].sym;
+        if (!P->fns[i].boundary || (plc[s] == 0 && m->syms[s].kind != SK_FUNC)) continue;   // (defined in another object)
+        av_pwinfo I;
+        char const *why = 0;
+        i32 arg = 0;
+        if (plc[s] > 0) {   // used here (checked above), or with a signature known: for the host's code
+            if (!av_pinfo_(m, s, &I, &why, &arg)) continue;
+            av_pstub_(m, s, &I);
+            stubs = 1;
+        } else if (plc[s] == 0 && m->syms[s].kind == SK_FUNC) {
+            av_pinfo_(m, s, &I, &why, &arg);
+            av_buf b = {0};
+            av_fmt_(m, &b, "av_part_h.%S", m->syms[s].name);
+            av_str hn = av_bufstr_(m, &b);
+            av_phandler_(m, s, &I, hn);
+            av_buf c = {0};
+            av_fmt_(m, &c, "av_part_e.%S", m->syms[s].name);
+            av_str en = av_bufstr_(m, &c);
+            av_data *d = av_global(m, en, AV_STATIC);
+            av_dalign(d, (i32)m->types[AV_PTR].size);
+            av_dint(d, AV_I32, (i32)I.id);
+            av_dzero(d, m->types[AV_PTR].size - 4);
+            av_daddr(d, hn, 0);
+            av_symsection(m, en, S("av_parts"));
+            recv = 1;
+        }
+    }
+    if (stubs) {
+        av_type ps[4] = {AV_PTR, AV_I32, AV_PTR, AV_I32};
+        av_extern(m, S("av_part_post"), AV_VOID, 2, ps, 0);
+        av_extern(m, S("av_part_call"), AV_I32, 4, ps, 0);
+    }
+    if (recv) av_precv_(m);
+out:
+    m->nest = 0;
+    m->inplace = 0;
+    m->arena = outa;
+    return !m->errors;
+}
+
+av_str av_partmanifest(av_arena *a, av_module *m)
+{
+    av_str none = {0, 0};
+    av_outbegin_(m);
+    if (!m || m->oom || m->errors || !a) return none;
+    struct av_parts *P = m->parts;
+    av_errstate es = av_errsave_(m);
+    av_arena *save = m->arena;
+    m->arena = a;
+    if (ANVIL_SETJMP(m->jb)) {
+        m->arena = save;
+        av_outfail_(m, es, 1);
+        return none;
+    }
+    av_buf b = {0};
+    av_fmt_(m, &b, "{\"encoding\": %d, \"part\": ", AV_PART_ENCODING);
+    av_pjson_(m, &b, P ? P->self : none);
+    av_fmt_(m, &b, ", \"inbox\": %d, \"functions\": [", AV_PART_INBOX);
+    i32 n = 0;
+    for (i32 i = 0; P && i < P->nfns; i++) {
+        if (!P->fns[i].boundary) continue;
+        i32 s = P->fns[i].sym;
+        av_pwinfo I;
+        char const *why = 0;
+        i32 arg = 0;
+        if (!av_pinfo_(m, s, &I, &why, &arg)) {
+            av_buf e = {0};
+            av_pwhy_(m, &e, m->syms[s].name, why, arg);
+            av_merr_(m, "av_partmanifest: %S", av_bufstr_(m, &e));
+            continue;
+        }
+        av_putstr_(m, &b, n++ ? S(",\n {\"name\": ") : S("\n {\"name\": "));
+        av_pjson_(m, &b, m->syms[s].name);
+        av_putstr_(m, &b, S(", \"part\": "));
+        av_pjson_(m, &b, P->names[P->fns[i].part]);
+        av_fmt_(m, &b, ", \"kind\": \"%s\", \"id\": %D, \"sig\": ", I.ret == AV_VOID ? "post" : "call", (i64)I.id);
+        av_pjson_(m, &b, I.sig);
+        av_put1_(m, &b, '}');
+    }
+    av_putstr_(m, &b, S("]}\n"));
+    m->arena = save;
+    if (m->errors) return none;
+    return av_bufstr_(m, &b);
 }
 
 // ----------------------------------------------------------------------

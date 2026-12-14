@@ -294,6 +294,20 @@ groups of 64 items per task on a thread pool; a barrier kernel's items
 are fibers; draws are rasterized in bands of rows with the top-left
 rule, perspective-correct interpolation and near-plane clipping.
 
+**Devices and parts** (`docs/parts.md`). A GPU device is a place a
+function runs, as a part is, but it shares memory and layout with its
+host: its functions are compiled from the host's own module (`av_gpu`
+clones them), with the host's layout, and a launch passes a pointer
+rather than encoded arguments. The two attribute families combine: a
+kernel or stage may also be `__client__` or `__server__`, and then its
+descriptor is made only in that part's build (a client's kernels run on
+WebGPU or WebGL2 through `gpu.js`, a server's on Vulkan or the CPU). A
+GPU function cannot be `__boundary__`: it is launched by a function of
+its own part, never called from another. Naming a device by `av_partfn`
+placement (a part whose functions `av_gpu` compiles and a launch calls)
+is the natural next step, not done yet; for now `av_gpu` needs no
+`av_module` field and the GPU and parts features share none.
+
 ## 8. Core3: gpu(for), pixels(), instances()
 
 Core (`LANGUAGE.md`, "The GPU") writes GPU work as loops:
