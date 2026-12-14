@@ -51,9 +51,10 @@ main () at .*dbg.c:19
 21	    printf
 22	    return !big(r);
 P
-check $exe "a mangled symbol's name, a _Bool" "break dbg.c:3" "run" "info symbol \$pc" "delete 1" "break big" "continue" "finish" <<'P'
+check $exe "a mangled symbol's name, a _Bool" "break dbg.c:3" "run" "info symbol \$pc" "delete 1" "break big" "continue" "finish" "info line nolines" <<'P'
 square (x=0) at .*dbg.c:3
 dbg.square
+No line number information available for address .* <nolines>
 big (r=14) at .*dbg.c:16
 Value returned is \$[0-9]* = true
 P

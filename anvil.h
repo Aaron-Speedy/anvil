@@ -20896,8 +20896,10 @@ static void av_debuginfo_(av_out *out, i32 sinfo, i32 sabbrev, i32 sline, i32 sl
     i32 file = 1, line = 1, col = 0;
     for (i32 i = 0; i < out->nrows; i++) {
         av_row *r = &out->rows[i];
-        if (!r->file || !r->line) continue;
-        if (r->file != file) {
+        // line 0: a function without source lines (gdb shows none, not
+        // the previous function's last line)
+        if (!r->file && r->line) continue;
+        if (r->file && r->file != file) {
             av_put1_(m, b, 4);
             av_putuleb_(m, b, (u64)r->file);
             file = r->file;

@@ -93,6 +93,9 @@ int main(int argc, char **argv)
     av_loc(bg, 16, 20);
     av_ret(bg, av_cast(bg, AV_U8, av_gt(bg, br, av_int(bg, AV_I32, 9))));
 
+    av_fn *nl = av_func(m, AV_S("nolines"), AV_I32);   // no source lines: line 0, not big's
+    av_ret(nl, av_int(nl, AV_I32, 0));
+
     av_type pt = av_struct(m, 2, (av_type[]){AV_F64, AV_F64});
     av_fn *mn = av_func(m, AV_S("main"), AV_I32);
     av_loc(mn, 17, 1);

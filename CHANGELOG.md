@@ -13,6 +13,9 @@ Added:
   the symbol table keeps the symbol. A debug scalar named `bool` or
   `_Bool` is DW_ATE_boolean in DWARF (gdb prints true and false), as the
   LLVM IR already had it.
+- A function without source lines (no `av_loc`) has line 0 in the DWARF
+  line table: gdb shows no line for it, where it showed the previous
+  function's last line.
 - `AV_C`, the C target: `av_object` writes the module as one C file in
   the common subset of C99 and C++11, warning-free at `-Wall -Wextra`
   under gcc, clang and tcc (C99, C11) and g++ and clang++ (C++11 to
