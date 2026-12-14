@@ -41,6 +41,17 @@ Added:
   functions), x87's `long double` (where it has one). avcc
   `-target c-windows` (experimental): the C against mingw-w64's headers
   (LLP64), for Windows' C compilers.
+- JavaScript target (`docs/js.md`): `av_target(m, AV_JS)` compiles as
+  wasm32 (its ABI, objects and libraries) and `av_link` translates the
+  linked module to one ES module of plain JavaScript, for engines and
+  pages without WebAssembly (iOS Lockdown, `--jitless`, CSPs without
+  `'wasm-unsafe-eval'`). `instantiate(imports)` returns what a
+  WebAssembly instance's exports would be; i64 as int32 pairs, memory
+  through a DataView, labelled blocks and loops, exceptions for setjmp;
+  a version 3 source map (`av_linkopts.jsmap`). `ANVIL_HAS_JS`. avcc
+  `-target js` (`-S` writes one file's module); `js/wasi.js`, WASI
+  preview 1 in JavaScript. Tests: `tests/js.sh`, with headless chromium
+  with and without its JIT.
 - AArch64 shared libraries: `av_link` with `shared` (from position-
   independent code) makes an ELF shared object, as for x86-64: imports
   called through 16-byte PLT stubs whose GOT slots are bound at load

@@ -60,6 +60,14 @@
 // their names (-fno-c-lines: the C's own lines, to debug the C itself).
 // Not on this target: inline assembly, vectors and x86 intrinsics, nested
 // functions, __builtin_setjmp, -run, -S.
+// -target js: JavaScript (anvil's AV_JS): compiled as for wasm32-wasi
+// (the same headers, libraries and ABI; -c makes the same objects, and
+// __ANVIL_JS__ is defined), linked by av_link into one ES module whose
+// instantiate(imports) returns the exports (docs/js.md; js/wasi.js runs
+// WASI programs). -g writes OUT.map, a source map of the C source. -S
+// writes NAME.js: the file alone, its global functions exported, what it
+// does not define imported from "env".
+//
 // -target llvm (x86-64 Linux; -target llvm-aarch64 for AArch64 Linux),
 // or -emit-llvm with any of those targets, as clang spells it: LLVM IR
 // through anvil's LLVM target (AV_LLVM, AV_LLVM_AARCH64). -S writes
@@ -108,6 +116,7 @@ static int quietty;     // sty: no error for a type it lacks, but 2
 static int cgen;        // -target c: C source (anvil's AV_C), for x86-64 Linux's headers and layout
 static int cnolines;    // -fno-c-lines: no #line directives in it (-g: the C names the source)
 static int jvm;         // -target jvm: the JVM (wasm is set too: the same ILP32 C ABI)
+static int js;          // -target js: JavaScript (AV_JS), otherwise as wasm32-wasi
 static int llvm;        // -target llvm, -emit-llvm: LLVM IR (anvil's AV_LLVM, AV_LLVM_AARCH64)
 static char *partname;  // -part server|client: build that part of the program (docs/parts.md)
 static char *manifest;  // -manifest file: its boundary functions, as JSON
@@ -6820,6 +6829,11 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
     if (rf) fclose(rf);
     else rt = 0;
     char *ld = useld ? useld : getenv("AVCC_WASMLD");
+    if (js && useld) {
+        fprintf(stderr, "avcc: -target js links with anvil's linker (no -fuse-ld)\n");
+        return 1;
+    }
+    if (js) ld = 0;
     if (!ld) {   // anvil's linker: the start file, the objects, then the libraries
         av_str *in = xalloc(sizeof *in * (size_t)(nob + libs->n + 8));
         int n = 0;
@@ -6845,9 +6859,15 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
         lo.nobjs = n;
         lo.shared = shared;
         lo.wasmkeepall = keepall;
+        av_str map = {0, 0};
+        if (js && gdebug) {   // -g: the source map, beside the module
+            char const *b = strrchr(o, '/');
+            lo.jsmap = &map;
+            lo.jsmapurl = avs(fmt("%s.map", b ? b + 1 : o));
+        }
         av_str w = av_link(aa, last, &lo);
         if (!w.data) return av_printerrors(last) ? 1 : 1;
-        if (!av_writefile(o, w, 0)) {
+        if (!av_writefile(o, w, 0) || (map.data && !av_writefile(fmt("%s.map", o), map, 0))) {
             fprintf(stderr, "avcc: cannot write %s\n", o);
             return 1;
         }
@@ -6999,8 +7019,9 @@ static int winlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Str
 // -target t: the flags of one target (avcc takes the last -target given)
 static int settarget(char const *t)
 {
-    win = wasm = cgen = jvm = llvm = a64 = 0;
-    if (!strcmp(t, "c") || !strcmp(t, "C") || !strncmp(t, "c-", 2)) {   // c-windows: for Windows' headers
+    win = wasm = cgen = jvm = llvm = js = a64 = 0;
+    if (!strcmp(t, "js") || !strcmp(t, "javascript")) wasm = js = 1;
+    else if (!strcmp(t, "c") || !strcmp(t, "C") || !strncmp(t, "c-", 2)) {   // c-windows: for Windows' headers
         a64 = 0;
         cgen = 1;
         win = t[1] && (strstr(t, "windows") || strstr(t, "mingw") || strstr(t, "win32"));
@@ -7022,7 +7043,7 @@ static int settarget(char const *t)
         a64 = 0;
         wasm = 1;
     } else {
-        fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64, wasm32-wasi, jvm, c, c-windows, llvm or llvm-aarch64)\n", t);
+        fprintf(stderr, "avcc: unsupported target %s (x86_64, x86_64-windows-gnu, aarch64, wasm32-wasi, js, jvm, c, c-windows, llvm or llvm-aarch64)\n", t);
         return 2;
     }
     return 0;
@@ -7289,11 +7310,13 @@ int main(int argc, char **argv)
         };
         for (int k = 0; ld[k]; k++) push(&ppargs, ld[k]);
         push(&ppargs, "-D__wasm_exception_handling__");   // setjmp: anvil throws as clang -mllvm -wasm-enable-sjlj does
+        if (js) push(&ppargs, "-D__ANVIL_JS__=1");   // the JavaScript target (otherwise wasm32-wasi's)
         int std = 0;   // C23 unless asked otherwise, as gcc's default (clang's is gnu17)
         for (int k = 0; k < ppargs.n; k++) std |= !strncmp(ppargs.v[k], "-std=", 5);
         if (!std) push(&ppargs, "-std=gnu23");
         if (run) {
-            fprintf(stderr, "avcc: -target wasm32-wasi makes objects and modules (no -run: use node or wasmtime)\n");
+            fprintf(stderr, js ? "avcc: -target js makes JavaScript modules (no -run: use node)\n"
+                            : "avcc: -target wasm32-wasi makes objects and modules (no -run: use node or wasmtime)\n");
             return 2;
         }
     } else if (win) {
@@ -7397,7 +7420,7 @@ int main(int argc, char **argv)
         if (a64) av_target(M, llvm ? AV_LLVM_AARCH64 : AV_AARCH64);
         if (llvm && !a64) av_target(M, AV_LLVM);
         if (win) av_target(M, AV_X86_64_WIN);
-        if (wasm) av_target(M, jvm ? AV_JVM : AV_WASM32);
+        if (wasm) av_target(M, jvm ? AV_JVM : js ? AV_JS : AV_WASM32);
         if (cgen) av_target(M, AV_C);
         if (cgen && cnolines) av_clines(M, 0);
         av_optlevel(M, getenv("AVCC_OPT") ? atoi(getenv("AVCC_OPT")) : optlevel);
@@ -7471,6 +7494,28 @@ int main(int argc, char **argv)
             mapclear(&memsmap);
             mapclear(&dtmap);
             free(cabase);
+            continue;
+        }
+        if (asmout && js) {   // -S: this file alone as a JavaScript module (its global functions exported)
+            char *name = out && srcs.n == 1 ? out : objname(srcs.v[i]);
+            if (!(out && srcs.n == 1)) {   // foo.c: foo.js
+                size_t k = strlen(name);
+                name = endswith(name, ".o") ? fmt("%.*s.js", (int)k - 2, name) : fmt("%s.js", name);
+            }
+            av_linkopts lo = {0};
+            lo.shared = 1;
+            av_str map = {0, 0};
+            if (gdebug) {
+                char const *b = strrchr(name, '/');
+                lo.jsmap = &map;
+                lo.jsmapurl = avs(fmt("%s.map", b ? b + 1 : name));
+            }
+            av_str w = av_link(&aa, M, &lo);
+            if (!w.data) return av_printerrors(M) ? 1 : 1;
+            if (!av_writefile(name, w, 0) || (map.data && !av_writefile(fmt("%s.map", name), map, 0))) {
+                fprintf(stderr, "avcc: cannot write %s\n", name);
+                return 1;
+            }
             continue;
         }
         if (asmout) {   // -S: the listing, then the file-scope asm
@@ -7605,7 +7650,7 @@ int main(int argc, char **argv)
         last = av_new(&aa);
         if (a64) av_target(last, AV_AARCH64);
         if (win) av_target(last, AV_X86_64_WIN);
-        if (wasm) av_target(last, jvm ? AV_JVM : AV_WASM32);
+        if (wasm) av_target(last, jvm ? AV_JVM : js ? AV_JS : AV_WASM32);
     }
     if (jvm) return jvmlink(&aa, last, objbytes, nob, out, nostart, shared, argv[0]);
     if (wasm) return wasmlink(&aa, last, objbytes, nob, &objs, ncomp, &libs, &ldirs, out, nostart, shared);

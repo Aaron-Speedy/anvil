@@ -15,7 +15,8 @@ machine, as class files and jars that `java -jar` runs, and C: source
 that C and C++ compilers build, with `#line` for their debuggers. And
 it writes textual LLVM IR (x86-64 and AArch64 Linux, the C ABI lowered
 as clang lowers it, with debug info) for opt, llc, lli or clang to
-finish.
+finish, and JavaScript: one ES module translated from the wasm32 code,
+for where WebAssembly is off (`docs/js.md`).
 
 There is no text IR to print and parse back. Values are handles,
 variables can be assigned any number of times, and control flow is
@@ -373,6 +374,12 @@ and leaves out the frame pointer where nothing needs it. See
   C++20) with no warning at `-Wall -Wextra`, each program's output the
   same as gcc's; gdb on `-g`'s C stopping on the source's lines with its
   variables' names.
+- JavaScript (`tests/js.sh`, with node, clang and wasi-libc; chromium
+  when there): avcc `-target js` on the language tests at -O0, -O1 and
+  -O2 against clang's wasm32 output, the random ABI tests and random
+  programs against clang's C halves, the API's modules run by the wasm32
+  host code, source maps in node's stack traces, and a headless page with
+  and without the JIT (`--jitless`: no WebAssembly).
 - LLVM IR (`tests/llvm.sh`, with opt and clang; lli, gdb and qemu when
   there): avcc `-target llvm` on the language tests at -O0 and -O2,
   each through `opt -passes=verify` and clang at -O0 and -O2, against
@@ -458,6 +465,12 @@ variable names, so the debugger of the compiled program shows `prog.c`;
     ./avcc -target c -O2 -c -o prog_c.c prog.c && g++ -std=c++11 -O2 -o prog prog_c.c
     ./avcc -g -target c -o prog prog.c && gdb ./prog
     ./avcc -target c-windows -O2 -c -o prog_w.c prog.c && x86_64-w64-mingw32-gcc -o prog.exe prog_w.c
+
+With `-target js` it makes JavaScript the same way (`docs/js.md`): a
+program is one ES module (`-g`: and a source map) that `js/wasi.js` runs
+in node or a page; `-S` makes one file's module:
+
+    ./avcc -target js -O2 -o prog.js prog.c
 
 With `-target llvm` (x86-64 Linux; `llvm-aarch64` for AArch64), or
 `-emit-llvm` as clang spells it, it writes LLVM IR: `-S` makes `prog.ll`,
@@ -577,10 +590,10 @@ version 50 (Java 6) with stack map frames by default
 
 ## Limits
 
-- Seven targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
+- Eight targets: x86-64 Linux (System V ABI), AArch64 Linux (AAPCS64),
   x86-64 Windows (Win64), WebAssembly (wasm32, clang's C ABI), the JVM
-  (wasm32's C ABI), C (x86-64 System V's layout) and LLVM IR (x86-64 and
-  AArch64 Linux). On
+  (wasm32's C ABI), C (x86-64 System V's layout), LLVM IR (x86-64 and
+  AArch64 Linux) and JavaScript (wasm32's). On
   AArch64: no
   JIT (it runs on the host, x86-64), static executables only (no dynamic
   linking or shared libraries), no inline assembly, no `long double`
@@ -613,6 +626,9 @@ version 50 (Java 6) with stack map frames by default
   static chains or `__builtin_setjmp`. MSVC is untested (no MSVC here):
   its dialect is checked by clang-cl with `__clang__` undefined, and the
   Windows build runs under wine through mingw-w64.
+- JavaScript (`AV_JS`): wasm32's limits, and memory up to 2 GiB, no
+  tail calls (a call and a return), 1.1x to 5x slower than WebAssembly with
+  a JIT and 2x to 3x its size gzipped (`docs/js.md`).
 - LLVM IR (`AV_LLVM`, `AV_LLVM_AARCH64`): triples
   `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, opaque
   pointers, no data layout (LLVM takes the triple's); tested with LLVM 23

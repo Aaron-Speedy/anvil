@@ -163,6 +163,10 @@ if [ -f "$CP" ]; then
     w=$(grep -h "^web tests:" $T/gpu | sed 's/web tests: //')
     case "$(last $T/gpu)" in "gpu: all ok") note "gpu (Vulkan, CPU, browsers)" "ok: ${r}; spirv-val: $v; web: $w";;
         *) note "gpu (Vulkan, CPU, browsers)" "FAIL"; grep -h "FAIL" $T/gpu | head -10;; esac
+    # JavaScript: avcc -target js under node and headless chromium (tests/js.sh)
+    NABIGEN=$((full ? 100 : 20)) NPROGEN=$((full ? 60 : 20)) tests/js.sh $T/avcc > $T/js 2>&1; r=$(last $T/js)
+    case "$r" in *skipped*) note "JavaScript (node)" "skipped: ${r#*skipped }";; *" 0 failed") note "JavaScript (node)" "ok: ${r#js tests: }";;
+        *) note "JavaScript" "$r"; head -10 $T/js;; esac
 else
     note "avcc" "skipped (no $CP)"
 fi
