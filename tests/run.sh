@@ -7,11 +7,14 @@
 #   CTS=dir       a c-testsuite checkout (for avcc)
 #   TCC=dir       a tcc source tree (its tests2, for avcc)
 #   CSMITH=dir    a csmith install (bin/csmith, include/), for avcc
-#   CPARSE_H=file another cparse.h to build avcc with (default ../cparse)
+#   CPARSE_H=file the cparse.h to build avcc with (default ../cparse/cparse.h)
 #   AVCC_WASI_SYSROOT=dir  wasi-libc (with node, clang, wasm-ld): wasm32
 cd "$(dirname "$0")/.." || exit 1
 full=0; [ "$1" = full ] && full=1
 T=${TMPDIR:-/tmp}/anvil-run.$$
+CP=${CPARSE_H:-../cparse/cparse.h}
+case "$CP" in /*) ;; *) CP=$PWD/$CP;; esac
+CPD="-DAVCC_CPARSE=\"$CP\""
 mkdir -p $T
 export TMPDIR=$T
 fail=0
@@ -26,8 +29,8 @@ for cc in gcc clang; do
     if $cc $W -O2 -c -x c -DANVIL_IMPLEMENTATION -DANVIL_HOSTED -o $T/a.o anvil.h 2>$T/err &&
        $cc $W -O0 -c -x c -DANVIL_IMPLEMENTATION -o $T/a.o anvil.h 2>>$T/err; then note "$cc -std=c99 -pedantic -W...: anvil.h" ok
     else note "$cc -std=c99 -pedantic -W...: anvil.h" "warnings"; head -5 $T/err; fi
-    if [ -f ../cparse/cparse.h ]; then
-        $cc ${W%-Werror} -O2 -c -o $T/avcc.o cc/avcc.c > $T/err 2>&1
+    if [ -f "$CP" ]; then
+        $cc ${W%-Werror} -O2 -c "$CPD" -o $T/avcc.o cc/avcc.c > $T/err 2>&1
         if grep -q '^cc/avcc.c:[0-9:]* warning' $T/err; then note "$cc -std=c99 -pedantic -W...: avcc.c" "warnings"; grep -A2 '^cc/avcc.c:[0-9:]* warning' $T/err | head -9
         else note "$cc -std=c99 -pedantic -W...: avcc.c" ok; fi
     fi
@@ -107,11 +110,10 @@ else
 fi
 
 # the C compiler demo
-if [ -f ../cparse/cparse.h ]; then
-    # CPARSE_H=path: build avcc against that cparse.h instead
-    cc -std=c99 -O2 -w ${CPARSE_H:+"-DAVCC_CPARSE=\"$CPARSE_H\""} -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
+if [ -f "$CP" ]; then
+    cc -std=c99 -O2 -w "$CPD" -o $T/avcc cc/avcc.c -lm && note "avcc build" ok || note "avcc build" FAIL
     # avcc and the random programs' generator under ASan and UBSan
-    if cc -std=c99 -O1 -g $SAN -w ${CPARSE_H:+"-DAVCC_CPARSE=\"$CPARSE_H\""} -o $T/avccs cc/avcc.c -lm 2>/dev/null; then
+    if cc -std=c99 -O1 -g $SAN -w "$CPD" -o $T/avccs cc/avcc.c -lm 2>/dev/null; then
         # avcc frees nothing at exit by design: no leak check, every other error fatal
         export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
         cc/tests/lang.sh $T/avccs > $T/langs 2>&1; r=$(last $T/langs); case "$r" in *" 0 failed") note "avcc (ASan): language tests" "ok: ${r#language tests: }";; *) note "avcc (ASan): language tests" "$r"; grep -v '^language' $T/langs | head;; esac
@@ -153,8 +155,16 @@ if [ -f ../cparse/cparse.h ]; then
     tests/jvm.sh $T/avcc > $T/jvm 2>&1; r=$(last $T/jvm)
     case "$r" in *skipped*) note "jvm (java)" "skipped: ${r#*skipped }";; *" 0 failed") note "jvm (java)" "ok: ${r#jvm tests: }";;
         *) note "jvm (java)" "$r"; head -10 $T/jvm;; esac
+    # GPU: kernels and draws on Vulkan and the CPU, spirv-val, the GLSL
+    # references, WebGPU and WebGL2 in headless Chromium (tests/gpu.sh)
+    tests/gpu.sh $T/avcc $((full ? 8 : 2)) > $T/gpu 2>&1
+    r=$(grep -h "gpu tests:" $T/gpu | sed 's/.*gpu tests: //' | tr '\n' ' ')
+    v=$(grep -h "spirv-val:" $T/gpu | tail -1 | sed 's/.*spirv-val: //')
+    w=$(grep -h "^web tests:" $T/gpu | sed 's/web tests: //')
+    case "$(last $T/gpu)" in "gpu: all ok") note "gpu (Vulkan, CPU, browsers)" "ok: ${r}; spirv-val: $v; web: $w";;
+        *) note "gpu (Vulkan, CPU, browsers)" "FAIL"; grep -h "FAIL" $T/gpu | head -10;; esac
 else
-    note "avcc" "skipped (no ../cparse/cparse.h)"
+    note "avcc" "skipped (no $CP)"
 fi
 rm -rf $T
 [ $fail = 0 ] && echo "all ok"

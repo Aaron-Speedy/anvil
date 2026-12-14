@@ -56,9 +56,13 @@ avcc -part client -target wasm32-wasi -nostdlib -shared -o client.wasm \
 A part is a module: `av_part` says which part the module is, and the
 module is built and output as any other (an object, an executable, a
 wasm module). The front end builds the whole program for each part, with
-the same placements, and each part keeps its own. Without `-part` avcc
-ignores the markers: the program is one native program, and boundary
-calls are plain calls.
+the same placements, and each part keeps its own. With `-part`, avcc's
+errors name the file and line (`av_srcfile` and `av_loc`, with
+`av_debuginfo(m, 0)` unless `-g`), and `-manifest` lists the boundary
+functions of every source the command compiles (a function two of them
+declare differently is an error; objects compiled apart carry no
+manifest). Without `-part` avcc ignores the markers: the program is one
+native program, and boundary calls are plain calls.
 
 ## 2. A program: a server and a browser part
 
@@ -87,13 +91,16 @@ static size_t decimal(char *out, int64_t v)
 
 // ---- the server
 static int64_t total;
+static int32_t seen;   // the browser's clicks, as it last said
 static char signer[32];
 
-__client__ __boundary__ void signed_by(av_bytes name, int64_t total);
+__client__ __boundary__ void signed_by(av_bytes name, int64_t total, int32_t clicks_seen);
+__client__ __boundary__ int32_t clicks(void);
 
 __server__ __boundary__ int64_t add(int32_t n)   // a call: the caller waits for the total
 {
-    total += clamp(n, -100, 100);
+    seen = clicks();                                 // a call back to the browser, which
+    total += clamp(n, -100, 100);                    // runs it while it waits for this one
     return total;
 }
 
@@ -101,30 +108,39 @@ __server__ __boundary__ void sign(av_bytes name)   // a post: the caller goes on
 {
     size_t n = name.len < sizeof signer ? name.len : sizeof signer;
     for (size_t i = 0; i < n; i++) signer[i] = name.data[i];
-    signed_by((av_bytes){signer, n}, total);         // a post back to the browser
+    signed_by((av_bytes){signer, n}, total, seen);   // a post back to the browser
 }
 
 // ---- the browser
+static int32_t nclicks;
+
 __client__ __boundary__ void clicked(int32_t n)   // the page's button
 {
     char b[24];
+    nclicks++;
     int64_t t = add(clamp(n, -10, 10));              // waits for the server
     page_set("total", b, decimal(b, t));
 }
+
+__client__ __boundary__ int32_t clicks(void) { return nclicks; }
 
 __client__ __boundary__ void signin(av_bytes name)
 {
     sign(name);
 }
 
-__client__ __boundary__ void signed_by(av_bytes name, int64_t t)
+__client__ __boundary__ void signed_by(av_bytes name, int64_t t, int32_t c)
 {
-    char b[64];
+    char b[96];
     size_t k = 0;
     for (size_t i = 0; i < name.len && k < 32; i++) b[k++] = name.data[i];
     b[k++] = ' ';
     b[k++] = '@';
     k += decimal(b + k, t);
+    b[k++] = ' ';
+    b[k++] = '(';
+    k += decimal(b + k, c);
+    for (char const *s = c == 1 ? " click)" : " clicks)"; *s;) b[k++] = *s++;
     page_set("who", b, k);
 }
 ```
@@ -132,14 +148,22 @@ __client__ __boundary__ void signed_by(av_bytes name, int64_t t)
 The server part is `server` (`app.c` and `examples/parts/serve.c`, its
 transport: frames on stdin and stdout, 80 lines). It has `add`, `sign`,
 `clamp`, the receiver, and stubs for the client's boundary functions. The
-client part is `client.wasm`, about 3 KB: `clicked`, `signin`, `signed_by`,
-`clamp`, `decimal`, the receiver, and stubs for `add` and `sign`; its
-imports are `page_set`, `av_part_post` and `av_part_call`.
-`examples/parts/index.html` is the page: it loads `client.wasm` with
-`parts/parts.js`, sends messages by `POST /m` (a call's reply is the
-response) and receives them on an `EventSource`. `tests/parts/browser.mjs`
-is a relay between it and the server program, and runs it in headless
-Chromium.
+client part is `client.wasm`, about 3 KB: `clicked`, `signin`, `clicks`,
+`signed_by`, `clamp`, `decimal`, the receiver, and stubs for `add` and
+`sign`; its imports are `page_set`, `av_part_post` and `av_part_call`.
+`add` calls `clicks` back while the browser waits for its reply: the
+browser runs it (a nested call) and answers.
+
+`examples/parts/index.html` is the page. It loads `client.wasm` with
+`parts/parts.js` (`client.js`, on its own thread or in a Worker,
+`worker.js`), sends messages by `POST /m` (a call's reply is the
+response; each POST carries its number, and the server takes them in
+that order, as HTTP requests may arrive out of it), receives the
+server's on an `EventSource`, and sends the replies to the server's
+calls by `POST /r`. `tests/parts/browser.mjs` is a relay between the page
+and the server program; it runs the page in headless Chromium, Firefox
+and WebKit (WebKitGTK), three ways each: as the browser is, without JSPI
+(in a Worker), and without JSPI or cross-origin isolation (posts only).
 
 ## 3. The rules
 
@@ -155,7 +179,7 @@ Chromium.
   function:
 
   ```
-  peek: @0, #0 (line 9): calls secret, which runs on part server and is
+  peek: @0, #0 (bad.c:9): calls secret, which runs on part server and is
   not a boundary function (only boundary functions are called across parts)
   ```
 
@@ -170,10 +194,10 @@ Chromium.
   error where the function is defined and where it is called:
 
   ```
-  pokes: @0, #1 (line 15): calls boundary function poke on part server:
+  pokes: @0, #1 (bad.c:15): calls boundary function poke on part server:
   poke: parameter 1 is a pointer, which cannot cross parts (send what it
   points to: av_bytes)
-  poke: @0, #0 (line 5): boundary function: poke: parameter 1 is a
+  poke: @0, #0 (bad.c:5): boundary function: poke: parameter 1 is a
   pointer, which cannot cross parts (send what it points to: av_bytes)
   ```
 
@@ -226,7 +250,7 @@ functions, one a line:
 
 ```json
 {"encoding": 1, "part": "client", "inbox": 65536, "functions": [
- {"name": "signed_by", "part": "client", "kind": "post", "id": 899029280, "sig": "signed_by(bytes,i64)"},
+ {"name": "signed_by", "part": "client", "kind": "post", "id": 3722773374, "sig": "signed_by(bytes,i64,i32)"},
  {"name": "add", "part": "server", "kind": "call", "id": 749934047, "sig": "add(i32)->i64"},
  ...]}
 ```
@@ -244,27 +268,57 @@ same module:
 - **JSPI** (JavaScript Promise Integration): `av_part_call` is a
   suspending import (`WebAssembly.Suspending`) and the receiver a
   promising export (`WebAssembly.promising`), so a `fetch` can carry the
-  call and the module resumes when it answers. Chromium has it (Chrome
-  137 and later); Safari does not, nor did Firefox by default when this
-  was written. `parts.js` uses it where it exists.
-- **A Worker**: the module runs in a Worker, whose `av_part_call` blocks
-  in `Atomics.wait` on a `SharedArrayBuffer` until the main thread writes
-  the reply. Every current browser has it, but a `SharedArrayBuffer`
-  needs the page to be cross-origin isolated (COOP and COEP headers),
-  which limits what the page may embed. Core3's bridge does this
-  (`design/web.md` there); `parts.js` takes a synchronous `call` for it.
+  call and the module resumes when it answers. The module stays on the
+  page's thread, and the page needs nothing special. Chromium has it
+  (137 and later), and so did the Firefox and WebKitGTK the tests ran;
+  a browser without it uses the Worker.
+- **A Worker**: the module runs in a Worker, whose `av_part_call` posts
+  the message to the page and blocks in `Atomics.wait` on a
+  `SharedArrayBuffer` until the page writes the reply. Every current
+  browser has `Atomics.wait` in a Worker, Safari included, but a
+  `SharedArrayBuffer` exists only on a **cross-origin isolated** page:
+  the server sends the page (and its scripts) the headers
+
+  ```
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  ```
+
+  and then the page may load from other origins only what they allow
+  (`Cross-Origin-Resource-Policy` or CORS), and windows it opens on other
+  origins are cut off from it. That is the cost, and the page's to
+  accept. The module's imports run in the Worker too, so what touches
+  the DOM goes to the page by `postMessage` (`worker.js`'s `page_set`).
+  WebKitGTK leaves `SharedArrayBuffer` out unless JavaScriptCore's
+  option `useSharedArrayBuffer` is set (the tests set
+  `JSC_useSharedArrayBuffer=1`); Safari has it on an isolated page.
+
+`parts.js` says which a page has (`hasJSPI`, `hasWorkerWait`), and
+`examples/parts/index.html` takes JSPI, else a Worker, else posts only,
+where a call fails at once, before anything is sent:
+
+```
+a call that waits for a reply needs JSPI, or a Worker (cross-origin isolation)
+```
 
 So the choice is the program's, function by function, and visible in
 the signature: a post works everywhere and costs one message; a call
-costs a round trip and, in a browser without JSPI, a Worker. The tests
-run both in headless Chromium: the call by JSPI, then the page with JSPI
-turned off, where posts go both ways and the call says it needs JSPI.
+costs a round trip and, in a browser without JSPI, a Worker and an
+isolated page.
 
-A message that arrives while a part waits in a call runs at once (that
-is how calls nest: a client calls the server, which calls the client
-back). Each message runs to its end; a host runs one message at a time
-per module (`parts.js` queues them), so a wasm part is never entered
-twice from two places.
+A message that arrives while a part waits in a call runs at once: that
+is how calls nest (the browser calls `add`, which calls `clicks` back).
+Otherwise each message runs to its end before the next starts: a host
+runs one message at a time per module, so a wasm part is never entered
+twice from two places. `parts.js` does this on both threads (`receive`).
+
+Calls nest; they must not cross. If both parts start a call at the same
+moment, each runs the other's while it waits, and each takes the first
+reply that comes for its own: a transport that lets both sides start
+calls on their own (not only inside a call they answer) numbers its
+calls and pairs the replies by number, around the messages. The
+example's server calls the browser only from inside the browser's
+calls, so its transport needs no numbers.
 
 ## 6. Hosts: C and JavaScript
 
@@ -286,7 +340,10 @@ const P = new Part(manifest, { post(bytes) { ... }, call(bytes) { ... } });
 const { instance } = await WebAssembly.instantiate(wasm, { env: { ...P.imports(), ...mine } });
 P.attach(instance);
 await P.call('clicked', 5);                     // a boundary function of this part
-socket.onmessage = e => P.deliver(new Uint8Array(e.data));
+socket.onmessage = async e => {                 // a message from the other part
+  const reply = await P.receive(new Uint8Array(e.data));
+  if (reply) socket.send(reply);                // it was a call
+};
 ```
 
 `call` returns the reply, or a promise of it (then JSPI is needed).
@@ -294,9 +351,37 @@ socket.onmessage = e => P.deliver(new Uint8Array(e.data));
 JavaScript calls the part's boundary functions as the other part would:
 numbers for 32-bit integers and floats, BigInts for 64-bit integers,
 Uint8Arrays or strings (as UTF-8) for bytes, arrays for structs and
-arrays. `deliver` copies a message into the module's inbox
-(`av_part_inbox`, 64 KiB, used as a stack so nested messages do not
-overwrite the one running) and runs it.
+arrays. `receive` runs a message from another part at once if the module
+waits in a call, else after what runs now, and gives its reply (a call)
+or null (a post). `deliver` runs a message now: it copies it into the
+module's inbox (`av_part_inbox`, 64 KiB, used as a stack so nested
+messages do not overwrite the one running) and runs it.
+
+In a Worker, the transport is a `WorkerChannel`, and the page talks to
+the Worker through a `PartWorker`, which holds the real transport (its
+`call` returns a promise) and has the same `call` and `receive`:
+
+```js
+// worker.js
+const ch = new WorkerChannel(manifest.inbox);
+const P = new Part(manifest, ch, false);        // its calls block: no JSPI
+... P.attach(instance);
+ch.serve(P);
+// the page
+const W = new PartWorker(new Worker('worker.js', { type: 'module' }), manifest, transport);
+await W.ready;
+await W.call('clicked', 5);
+socket.onmessage = async e => { const r = await W.receive(new Uint8Array(e.data)); if (r) socket.send(r); };
+```
+
+A call from the module posts the message to the page and waits on a
+slot in the `SharedArrayBuffer` (`[i32 state, i32 length, bytes]`). The
+page writes the reply there, or why the transport failed (the call
+throws in the Worker), or a message that arrived meanwhile, which the
+Worker runs and answers before it waits again. Messages while the
+module does not wait go by `postMessage` and run in turn. The program's
+own messages (no `part` field) pass through, to
+`WorkerChannel.onmessage` and `PartWorker.onmessage`.
 
 ## 7. How it works
 
@@ -359,4 +444,5 @@ glue for those calls; `bridge.js` would take the manifest. Stet stays
 the encoding where shapes evolve across versions (saved data, calls
 between programs of different ages): anvil's encoding is for parts built
 together, and its ids refuse a mismatch rather than convert it. c3c's
-JSPI-or-Worker choice is the same one described above.
+JSPI-or-Worker choice is the one described above, which `parts.js` now
+makes the same way.

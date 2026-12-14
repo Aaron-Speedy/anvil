@@ -12,8 +12,8 @@
 # -O2, progen at -O1 and anvil as wasm link through tests/wasmld.c, a
 # wasm-ld on av_link. Every module must pass
 # WebAssembly.validate (run.mjs checks). Needs node, wasm-ld, clang and a
-# wasi-libc sysroot (AVCC_WASI_SYSROOT, with libclang_rt.builtins.a in
-# lib/wasm32-wasip1); skips when one is missing.
+# wasi-libc sysroot (AVCC_WASI_SYSROOT) and compiler-rt's wasm32 builtins
+# (in the sysroot's lib/wasm32-wasip1 or clang's own); skips when one is missing.
 cd "$(dirname "$0")/.." || exit 1
 AVCC=${1:-$PWD/avcc}
 S=${AVCC_WASI_SYSROOT:-/usr/share/wasi-sysroot}
@@ -35,6 +35,8 @@ const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), was
 process.exit(wasi.start(inst));
 JS
 RT=$S/lib/wasm32-wasip1/libclang_rt.builtins.a
+[ -f "$RT" ] || RT=$(clang --target=wasm32-wasip1 -print-libgcc-file-name)   # clang's own (wasi-compiler-rt)
+[ -f "$RT" ] || { echo "wasm tests: skipped (no compiler-rt builtins for wasm32: $RT)"; exit 0; }
 CL="clang --target=wasm32-wasip1 --sysroot=$S -nodefaultlibs -w -std=gnu2x"
 run() { (cd $T && timeout 60 node --no-warnings $T/run.mjs "$@"); }   # files in $T
 pass=0 fail=0
@@ -180,11 +182,11 @@ done
 node -e "process.exit(WebAssembly.Module.imports(new WebAssembly.Module(require('fs').readFileSync('$T/bi.wasm'))).some(i => i.module == 'env') ? 1 : 0)" || r="$r env-import"
 $AVCC -target wasm32-wasi -c -o $T/rec.o $T/rec.c > $T/err 2>&1; grep -q 'error: incompatible types' $T/err && ! grep -q '^anvil:' $T/err || r="$r struct-from-int"
 if [ -n "$r" ]; then note "avcc builtins:$r"; else pass=$((pass+1)); fi
-# language tests, less those about x86, threads, long double and 64-bit
+# language tests, less those about x86, threads, long double (multidef too) and 64-bit
 # long (switch, overflow), and glibc's (vaargpack, sockets)
 for f in cc/tests/lang/*.c; do
     n=$(basename $f .c)
-    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow|vaargpack|sockets) continue;; esac
+    case $n in asm*|avx|sse|x87union|msasm|msvc|vector|threadasm|tls|unwind|atomics|frameaddr|builtin_setjmp|hasbuiltin|complex|blocks|nested|bitint_big|smallmem|mathops|switch|overflow|vaargpack|sockets|multidef) continue;; esac
     [ $n = int128 ] && { grep -v ld $f > $T/int128.c; f=$T/int128.c; }   # less its long double
     if head -1 $f | grep -q avcc-only; then cp cc/tests/lang/$n.out $T/want
     elif [ $n = initrange ] || [ $n = setjmp ]; then gcc -w -o $T/g $f && $T/g > $T/want   # GNU ranges; clang needs -mllvm -wasm-enable-sjlj

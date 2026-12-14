@@ -75,7 +75,9 @@ done
 # avcc -target x86_64-windows-gnu: the language tests mingw gcc builds
 # (static, for its reference output), but those printing long double
 # (UCRT's printf takes it as a double) or assuming an 8-byte long
-if [ -f ../cparse/cparse.h ] && cc -std=c99 -O1 -w -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
+CP=${CPARSE_H:-../cparse/cparse.h}   # (tests/run.sh's)
+case "$CP" in /*) ;; *) CP=$PWD/$CP;; esac
+if [ -f "$CP" ] && cc -std=c99 -O1 -w "-DAVCC_CPARSE=\"$CP\"" -o $T/avcc cc/avcc.c -lm 2>/dev/null; then
     for f in cc/tests/lang/*.c; do
         n=$(basename $f .c)
         case $n in asm|atomics|switch|unwind|complex|int128|msasm|asmsse|avx|sse|vaargpack|sockets) continue;; esac   # SIMD: x86-64 Linux only; vaargpack, sockets: glibc
