@@ -19,6 +19,13 @@ Added:
   llvm-aarch64` and `-emit-llvm`: `-S` writes IR, `-c` and links go
   through clang (`AVCC_LLVMCC`). Tests: `tests/llvm.sh`.
 
+- Shorthands, each one line over the calls it stands for: `av_i32`,
+  `av_i64`, `av_f32`, `av_f64` and `av_null` for constants,
+  `av_callsym(f, name, ...)` for `av_call(f, av_sym(f, name), ...)`,
+  `av_cstr` for an `av_str` of a C string, and (hosted) `av_printdump`,
+  which writes `av_dump` to stderr. `docs/tutorial.md`, a first hour with
+  the API; `examples/` has an expression JIT, a brainfuck JIT and a small
+  language compiled to executables.
 - wasm32 `av_link` links relocatable wasm objects and ar archives of them
   (`objs`, from avcc, clang or `av_object`) with the module, as wasm-ld
   does: symbols resolved across them, data, the function table, globals
@@ -45,6 +52,9 @@ Added:
 
 Fixed:
 
+- A construct left open (`av_loop` without `av_end`) crashed the
+  optimizer at output; it is the error it was meant to be, and the
+  message leaves out "at line 0" when there was no `av_loc`.
 - avcc: a struct from a non-struct (an undeclared function's int) is an
   "incompatible types" error, not an anvil crash.
 - avcc on wasm32: `__builtin_` names other than `__builtin_wasm_` lost
