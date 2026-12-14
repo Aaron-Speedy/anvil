@@ -70,6 +70,7 @@ if command -v x86_64-w64-mingw32-gcc > /dev/null && command -v wine > /dev/null;
     export WINEPREFIX=${ANVIL_WINEPREFIX:-${TMPDIR:-/tmp}/anvil-wineprefix} WINEDEBUG=-all
     export WINEDLLOVERRIDES="winedbg.exe=d;mscoree=d;mshtml=d"
     unset DISPLAY WAYLAND_DISPLAY
+    timeout 60 wine cmd /c exit > /dev/null 2>&1   # (a new prefix is made here, not in a check)
     EXTRA= check windows "timeout 30 wine" -target x86_64-windows-gnu
     wineserver -k > /dev/null 2>&1
 else
