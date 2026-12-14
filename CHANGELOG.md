@@ -18,7 +18,12 @@ Added:
   and column, its code as address ranges in `.debug_ranges`), nested as
   the calls were, so gdb's backtrace and `addr2line -i` show each inlined
   call with the line it was made from. An instruction keeps its inlined
-  call (4 more bytes an instruction while compiling).
+  call (8 more bytes an instruction while compiling, 40 to 48; Core3's
+  builds about 2% slower).
+- WebAssembly (`AV_WASM32`) with debug information (`av_srcfile`) has the
+  `anvil.lines` line table JavaScript had: a host's stack trace finds a
+  frame's file and line from its code offset. An inlined call's code is
+  at its call's line (WebAssembly's stacks have no frame for it).
 - A function without source lines (no `av_loc`) has line 0 in the DWARF
   line table: gdb shows no line for it, where it showed the previous
   function's last line.
