@@ -67,6 +67,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <dirent.h>
 
 // ---------------------------------------------------------------- utility
 
@@ -6570,6 +6571,28 @@ static char *findlib(Strs *ldirs, char const *dir, char const *name)
     return 0;
 }
 
+// compiler-rt's wasm32 builtins in clang's resource directory,
+// /usr/lib/clang/VERSION/lib/wasm32-unknown-wasip1 (Arch's wasi-compiler-rt,
+// Debian's libclang-rt-dev-wasm32), the newest version first; 0 if none.
+static char *clangrt(void)
+{
+    char *best = 0;
+    long bestv = -1;
+    DIR *d = opendir("/usr/lib/clang");
+    if (!d) return 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char *p = fmt("/usr/lib/clang/%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", e->d_name);
+        FILE *f = fopen(p, "rb");
+        if (!f) continue;
+        fclose(f);
+        long v = strtol(e->d_name, 0, 10);
+        if (v > bestv) bestv = v, best = p;
+    }
+    closedir(d);
+    return best;
+}
+
 static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, Strs *objs, int ncomp,
                     Strs *libs, Strs *ldirs, char *out, int nostart, int shared)
 {
@@ -6577,9 +6600,11 @@ static int wasmlink(av_arena *aa, av_module *last, av_str *objbytes, int nob, St
     char const *lib = fmt("%s/lib/wasm32-wasip1", wasiroot);
     char *rt = fmt("%s/libclang_rt.builtins.a", lib);
     FILE *rf = fopen(rt, "rb");
-    if (!rf) {   // clang's own, where installed
-        rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT") ? getenv("AVCC_WASMRT") : "/usr/lib/clang");
-        rf = fopen(rt, "rb");
+    if (!rf) {   // clang's own: AVCC_WASMRT, else clang's resource directory
+        if (getenv("AVCC_WASMRT")) {
+            rt = fmt("%s/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a", getenv("AVCC_WASMRT"));
+            rf = fopen(rt, "rb");
+        } else if ((rt = clangrt())) rf = fopen(rt, "rb");
     }
     if (rf) fclose(rf);
     else rt = 0;
