@@ -28543,15 +28543,25 @@ static i32 av_warm_(av_wcg *g, i32 const *tg, i32 lbl)
 static void av_wcodefrom_(av_wcg *g, i32 x, i32 from);
 static void av_wcode_(av_wcg *g, i32 x) { av_wcodefrom_(g, x, g->bstart[x]); }
 
-// A row of the line table for JavaScript's source map (m->js): the code
-// from here on is in->file's in->line.
+// A row of the line table (the anvil.lines section): for JavaScript's
+// source map (m->js), and for a WebAssembly module with debug info, where
+// a host's stack trace finds its lines (code offset in the function body
+// to file and line). The code from here on is in->file's in->line; in
+// WebAssembly, where a stack has no frame for an inlined call, its code is
+// at the line of the call in the function itself.
 static void av_wrow_(av_wcg *g, av_ins const *in)
 {
-    if (!g->m->js || !in->line || !in->file) return;
+    av_module *m = g->m;
+    if ((!m->js && (m->nodebug || !m->nfiles)) || !in->line || !in->file) return;
+    i32 file = in->file, line = in->line, col = in->col;
+    av_fn *f = g->f;
+    if (!m->js)
+        for (i32 k = in->inl; k > 0 && k <= f->ninls; k = f->inls[k - 1].parent < k ? f->inls[k - 1].parent : 0)
+            if (f->inls[k - 1].line && f->inls[k - 1].file) file = f->inls[k - 1].file, line = f->inls[k - 1].line, col = f->inls[k - 1].col;
     i32 n = g->nrows;   // ints: four a row
-    if (n && g->rows[n - 3] == in->file && g->rows[n - 2] == in->line && g->rows[n - 1] == in->col) return;
+    if (n && g->rows[n - 3] == file && g->rows[n - 2] == line && g->rows[n - 1] == col) return;
     if (n && g->rows[n - 4] == (i32)g->b.len) g->nrows = n -= 4;   // nothing between: replaced
-    i32 r[4] = {(i32)g->b.len, in->file, in->line, in->col};
+    i32 r[4] = {(i32)g->b.len, file, line, col};
     for (i32 k = 0; k < 4; k++) *PUSH(g->m, g->rows, g->nrows, g->crows) = r[k];
 }
 
@@ -29432,7 +29442,7 @@ static av_str av_wasmobj_(av_module *m)
     av_wsec_(m, &out, 0, &L);
     if (W.ncrel) av_wrelsec_(&W, &out, "reloc.CODE", codesec, W.crel, W.ncrel);
     if (ndrel) av_wrelsec_(&W, &out, "reloc.DATA", datasec, drel, ndrel);
-    if (W.nlines) {   // JavaScript's source map: the files, then the rows
+    if (W.nlines) {   // the line table (av_wrow_): the files, then the rows
         av_buf s = {0};
         av_wname_(m, &s, S("anvil.lines"));
         av_putuleb_(m, &s, (u64)m->nfiles);
